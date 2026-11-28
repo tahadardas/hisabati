@@ -43,6 +43,7 @@ import com.example.hesabati.core.smart.TransactionEntryDraft
 import com.example.hesabati.data.EditableTransactionPayload
 import com.example.hesabati.data.HesabatiRepository
 import com.example.hesabati.data.LedgerPostingService
+import com.example.hesabati.data.OperationRequestIdentity
 import com.example.hesabati.feature.dashboard.TransactionRowCard
 import com.example.hesabati.viewmodel.HesabatiUiState
 import com.example.hesabati.viewmodel.HesabatiViewModel
@@ -366,8 +367,12 @@ fun TransactionDetailSheet(
     }
 
     if (showReverseDialog) {
+        var reverseIdentity by remember(transaction.id) { mutableStateOf(OperationRequestIdentity()) }
+        var lastReverseSig by remember(transaction.id) { mutableStateOf<String?>(null) }
+        var isReversing by remember(transaction.id) { mutableStateOf(false) }
+
         AlertDialog(
-            onDismissRequest = { showReverseDialog = false },
+            onDismissRequest = { if (!isReversing) showReverseDialog = false },
             title = { Text("تأكيد إنشاء قيد عكسي") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -376,6 +381,7 @@ fun TransactionDetailSheet(
                         value = reverseReason,
                         onValueChange = { reverseReason = it },
                         label = { Text("سبب التصحيح / العكس") },
+                        enabled = !isReversing,
                         minLines = 2,
                         maxLines = 4,
                         modifier = Modifier.fillMaxWidth()
@@ -383,17 +389,199 @@ fun TransactionDetailSheet(
                 }
             },
             confirmButton = {
-                Button(onClick = {
-                    viewModel.runSafely("تم إنشاء القيد العكسي بنجاح") {
-                        viewModel.repository.reverseTransaction(transaction.id, reverseReason.ifBlank { "تصحيح محاسبي" })
+                Button(
+                    enabled = !isReversing,
+                    onClick = {
+                        val effectiveReason = reverseReason.ifBlank { "تصحيح محاسبي" }
+                        val sig = "${transaction.id}|$effectiveReason"
+                        if (lastReverseSig != null && lastReverseSig != sig) {
+                            reverseIdentity = OperationRequestIdentity()
+                        }
+                        lastReverseSig = sig
+                        val identity = reverseIdentity
+                        isReversing = true
+                        viewModel.runSafely(
+                            successMsg = "تم إنشاء القيد العكسي بنجاح",
+                            operationKey = "rev_tx_${identity.idempotencyKey}",
+                            onResult = { res ->
+                                isReversing = false
+                                if (res.isSuccess) {
+                                    showReverseDialog = false
+                                    onDismiss()
+                                }
+                            }
+                        ) {
+                            viewModel.repository.reverseTransaction(
+                                originalTransactionId = transaction.id,
+                                reason = effectiveReason,
+                                idempotencyKey = identity.idempotencyKey,
+                                reversalDateEpochMs = identity.operationDateEpochMs
+                            )
+                        }
                     }
-                    showReverseDialog = false
-                    onDismiss()
-                }) { Text("تأكيد العكس") }
+                ) {
+                    if (isReversing) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
+                        Spacer(Modifier.width(6.dp))
+                        Text("جاري العكس...")
+                    } else {
+                        Text("تأكيد العكس")
+                    }
+                }
             },
-            dismissButton = { TextButton(onClick = { showReverseDialog = false }) { Text("إلغاء") } }
+            dismissButton = {
+                TextButton(enabled = !isReversing, onClick = { showReverseDialog = false }) { Text("إلغاء") }
+            }
         )
     }
+}
+
+private data class QuickEntryInitialState(
+    val restoredFromDraft: Boolean,
+    val normalizedType: TransactionType,
+    val amountText: String,
+    val selectedWalletId: String,
+    val currencyCode: String,
+    val destWalletId: String,
+    val selectedCompanyId: String,
+    val selectedCustomerId: String?,
+    val customerManualName: String,
+    val customerManualPhone: String,
+    val selectedCategoryId: String,
+    val description: String,
+    val attachmentUri: String?,
+    val splitFromAdvance: String,
+    val splitFromCollection: String,
+    val splitFromPersonal: String,
+    val advSplitWalletId: String,
+    val colSplitWalletId: String,
+    val personalSplitWalletId: String,
+    val splitFromOtherCompany: String,
+    val otherCompanyLenderId: String,
+    val useMultiSource: Boolean,
+    val singleFundingSource: FundingSourceType,
+    val handoverSource: FundingSourceType,
+    val handoverRecipient: String,
+    val salaryFromCompanyCustody: Boolean,
+    val fxBoughtCurrency: String,
+    val fxBoughtAmount: String,
+    val fxCommission: String,
+    val requestIdentity: OperationRequestIdentity
+)
+
+private fun computeQuickEntryInitialState(
+    initialType: TransactionType,
+    uiState: HesabatiUiState,
+    editingTransaction: FinancialTransactionEntity?,
+    existingCollection: com.example.hesabati.core.database.CollectionEntity?,
+    existingExpenseSplits: List<com.example.hesabati.core.database.ExpenseFundingSplitEntity>,
+    existingHandover: com.example.hesabati.core.database.HandoverEntity?,
+    resumeDraft: Boolean
+): QuickEntryInitialState {
+    val draft = if (editingTransaction == null && resumeDraft) uiState.savedDraft else null
+    val rawType = editingTransaction?.transactionType ?: draft?.toTransactionType() ?: initialType
+    val normalizedType = when (rawType) {
+        TransactionType.PERSONAL_FUNDED_EXPENSE -> TransactionType.COMPANY_EXPENSE
+        TransactionType.ADVANCE_RETURN -> TransactionType.CASH_HANDOVER
+        else -> rawType
+    }
+    val walletIds = uiState.wallets.map { it.wallet.id }.toSet()
+    val walletId = editingTransaction?.walletId
+        ?: draft?.walletId?.takeIf { it in walletIds }
+        ?: uiState.prefs.lastWalletId.takeIf { it in walletIds }
+        ?: uiState.wallets.firstOrNull()?.wallet?.id.orEmpty()
+    val walletCur = uiState.wallets.firstOrNull { it.wallet.id == walletId }?.wallet?.defaultCurrencyCode
+    val currency = editingTransaction?.currencyCode
+        ?: draft?.currencyCode?.takeIf { it.isNotBlank() }
+        ?: walletCur
+        ?: uiState.prefs.lastCurrencyCode.ifBlank { uiState.evalCurrency }
+    val defaultDest = uiState.wallets.firstOrNull {
+        it.wallet.id != walletId && it.wallet.defaultCurrencyCode.equals(currency, true)
+    }?.wallet?.id.orEmpty()
+    val destId = editingTransaction?.destinationWalletId
+        ?: draft?.destWalletId?.takeIf { it in walletIds }
+        ?: defaultDest
+    val companyId = editingTransaction?.companyId
+        ?: draft?.companyId?.takeIf { it.isNotBlank() }
+        ?: uiState.prefs.lastCompanyId.ifBlank { uiState.companies.firstOrNull()?.id.orEmpty() }
+    val customerId = editingTransaction?.customerId
+        ?: draft?.customerId?.takeIf { it.isNotBlank() }
+    val manualName = if (editingTransaction != null) {
+        if (editingTransaction.customerId == null) existingCollection?.customerNameSnapshot.orEmpty() else ""
+    } else {
+        draft?.customerManualName.orEmpty()
+    }
+    val manualPhone = if (editingTransaction != null) {
+        if (editingTransaction.customerId == null) existingCollection?.customerPhoneSnapshot.orEmpty() else ""
+    } else {
+        draft?.customerManualPhone.orEmpty()
+    }
+    val categoryId = editingTransaction?.categoryId
+        ?: draft?.categoryId?.takeIf { it.isNotBlank() }
+        ?: uiState.prefs.lastCategoryId.ifBlank { uiState.categories.firstOrNull { !it.isIncome }?.id.orEmpty() }
+
+    val advSplit = existingExpenseSplits.firstOrNull { it.sourceType == FundingSourceType.COMPANY_ADVANCE }
+    val colSplit = existingExpenseSplits.firstOrNull { it.sourceType == FundingSourceType.CUSTOMER_COLLECTION }
+    val perSplit = existingExpenseSplits.firstOrNull { it.sourceType == FundingSourceType.PERSONAL_CASH }
+    val othSplit = existingExpenseSplits.firstOrNull { it.sourceType == FundingSourceType.OTHER_COMPANY_EXCEPTION }
+
+    val singleSource = existingExpenseSplits.firstOrNull()?.sourceType
+        ?: if (editingTransaction?.transactionType == TransactionType.PERSONAL_FUNDED_EXPENSE) FundingSourceType.PERSONAL_CASH
+        else draft?.toSingleFundingSource() ?: FundingSourceType.COMPANY_ADVANCE
+
+    val hSource = existingHandover?.sourceType
+        ?: if (editingTransaction?.transactionType == TransactionType.ADVANCE_RETURN) FundingSourceType.COMPANY_ADVANCE
+        else draft?.toHandoverSource() ?: FundingSourceType.CUSTOMER_COLLECTION
+
+    val salaryCustody = if (editingTransaction != null) {
+        editingTransaction.transactionType in listOf(TransactionType.SALARY, TransactionType.BONUS) && !editingTransaction.companyId.isNullOrBlank()
+    } else {
+        draft?.salaryFromCompanyCustody ?: false
+    }
+
+    val restoredKey = draft?.operationIdempotencyKey?.takeIf { it.isNotBlank() }
+    val restoredDate = draft?.operationDateEpochMs?.takeIf { it > 0L }
+    val identity = if (restoredKey != null && restoredDate != null) {
+        OperationRequestIdentity(restoredKey, restoredDate)
+    } else {
+        OperationRequestIdentity()
+    }
+
+    return QuickEntryInitialState(
+        restoredFromDraft = draft != null,
+        normalizedType = normalizedType,
+        amountText = editingTransaction?.amount?.stripTrailingZeros()?.toPlainString() ?: draft?.amountText.orEmpty(),
+        selectedWalletId = walletId,
+        currencyCode = currency,
+        destWalletId = destId,
+        selectedCompanyId = companyId,
+        selectedCustomerId = customerId,
+        customerManualName = manualName,
+        customerManualPhone = manualPhone,
+        selectedCategoryId = categoryId,
+        description = editingTransaction?.description ?: draft?.description.orEmpty(),
+        attachmentUri = editingTransaction?.attachmentUri ?: draft?.attachmentUri?.takeIf { it.isNotBlank() },
+        splitFromAdvance = advSplit?.amount?.stripTrailingZeros()?.toPlainString() ?: draft?.splitFromAdvance.orEmpty(),
+        splitFromCollection = colSplit?.amount?.stripTrailingZeros()?.toPlainString() ?: draft?.splitFromCollection.orEmpty(),
+        splitFromPersonal = perSplit?.amount?.stripTrailingZeros()?.toPlainString() ?: draft?.splitFromPersonal.orEmpty(),
+        advSplitWalletId = advSplit?.walletId ?: walletId,
+        colSplitWalletId = colSplit?.walletId ?: walletId,
+        personalSplitWalletId = perSplit?.walletId ?: walletId,
+        splitFromOtherCompany = othSplit?.amount?.stripTrailingZeros()?.toPlainString().orEmpty(),
+        otherCompanyLenderId = uiState.companies.firstOrNull { it.id != companyId }?.id.orEmpty(),
+        useMultiSource = if (editingTransaction != null) existingExpenseSplits.size > 1 else draft?.useMultiSource ?: false,
+        singleFundingSource = singleSource,
+        handoverSource = hSource,
+        handoverRecipient = existingHandover?.accountantName ?: draft?.handoverRecipient.orEmpty(),
+        salaryFromCompanyCustody = salaryCustody,
+        fxBoughtCurrency = editingTransaction?.secondaryCurrencyCode
+            ?: draft?.fxBoughtCurrency?.takeIf { it.isNotBlank() }
+            ?: if (currency == "USD") "SYP" else "USD",
+        fxBoughtAmount = editingTransaction?.secondaryAmount?.stripTrailingZeros()?.toPlainString()
+            ?: draft?.fxBoughtAmount.orEmpty(),
+        fxCommission = draft?.fxCommission.orEmpty(),
+        requestIdentity = identity
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -406,210 +594,78 @@ fun QuickTransactionEntrySheet(
     resumeDraft: Boolean = false,
     onDismiss: () -> Unit
 ) {
+    val editingTxId = editingTransaction?.id
     val isEditMode = editingTransaction != null
     val isFullEditSupported = editingTransaction == null || HesabatiRepository.isFullyEditableType(editingTransaction.transactionType)
-    val initialDraft = remember(editingTransaction?.id, resumeDraft) {
-        if (editingTransaction == null && resumeDraft) uiState.savedDraft else null
+
+    val existingCollection = remember(editingTxId, uiState.collections) {
+        if (editingTxId == null) null else uiState.collections.firstOrNull { it.transactionId == editingTxId }
     }
-    var restoredFromDraft by remember(editingTransaction?.id, resumeDraft) {
-        mutableStateOf(initialDraft != null)
+    val existingCompanyExpense = remember(editingTxId, uiState.companyExpenses) {
+        if (editingTxId == null) null else uiState.companyExpenses.firstOrNull { it.transactionId == editingTxId }
+    }
+    val existingCompanyExpenseId = existingCompanyExpense?.id
+    val existingExpenseSplits = remember(existingCompanyExpenseId, uiState.expenseSplits) {
+        if (existingCompanyExpenseId == null) emptyList() else uiState.expenseSplits.filter { it.companyExpenseId == existingCompanyExpenseId }
+    }
+    val existingHandover = remember(editingTxId, uiState.handovers) {
+        if (editingTxId == null) null else uiState.handovers.firstOrNull { it.transactionId == editingTxId }
     }
 
-    val existingCollection = remember(editingTransaction?.id, uiState.collections) {
-        editingTransaction?.let { tx -> uiState.collections.firstOrNull { it.transactionId == tx.id } }
-    }
-    val existingCompanyExpense = remember(editingTransaction?.id, uiState.companyExpenses) {
-        editingTransaction?.let { tx -> uiState.companyExpenses.firstOrNull { it.transactionId == tx.id } }
-    }
-    val existingExpenseSplits = remember(existingCompanyExpense?.id, uiState.expenseSplits) {
-        existingCompanyExpense?.let { exp -> uiState.expenseSplits.filter { it.companyExpenseId == exp.id } }.orEmpty()
-    }
-    val existingHandover = remember(editingTransaction?.id, uiState.handovers) {
-        editingTransaction?.let { tx -> uiState.handovers.firstOrNull { it.transactionId == tx.id } }
-    }
-
-    val normalizedInitialType = when (editingTransaction?.transactionType ?: initialDraft?.toTransactionType() ?: initialType) {
-        TransactionType.PERSONAL_FUNDED_EXPENSE -> TransactionType.COMPANY_EXPENSE
-        TransactionType.ADVANCE_RETURN -> TransactionType.CASH_HANDOVER
-        else -> editingTransaction?.transactionType ?: initialDraft?.toTransactionType() ?: initialType
-    }
-
-    var selectedType by remember(editingTransaction?.id, resumeDraft) { mutableStateOf(normalizedInitialType) }
-    var amountText by remember(editingTransaction?.id, resumeDraft) {
-        mutableStateOf(
-            editingTransaction?.amount?.stripTrailingZeros()?.toPlainString()
-                ?: initialDraft?.amountText.orEmpty()
-        )
-    }
-    var selectedWalletId by remember(editingTransaction?.id, resumeDraft) {
-        mutableStateOf(
-            editingTransaction?.walletId
-                ?: initialDraft?.walletId?.takeIf { id -> uiState.wallets.any { it.wallet.id == id } }
-                ?: uiState.prefs.lastWalletId.takeIf { id -> uiState.wallets.any { it.wallet.id == id } }
-                ?: uiState.wallets.firstOrNull()?.wallet?.id.orEmpty()
-        )
-    }
-    var currencyCode by remember(editingTransaction?.id, resumeDraft) {
-        val walletCur = uiState.wallets.firstOrNull { it.wallet.id == selectedWalletId }?.wallet?.defaultCurrencyCode
-        mutableStateOf(
-            editingTransaction?.currencyCode
-                ?: initialDraft?.currencyCode?.takeIf { it.isNotBlank() }
-                ?: walletCur
-                ?: uiState.prefs.lastCurrencyCode.ifBlank { uiState.evalCurrency }
-        )
-    }
-    var destWalletId by remember(editingTransaction?.id, resumeDraft) {
-        val defaultDest = uiState.wallets.firstOrNull {
-            it.wallet.id != selectedWalletId && it.wallet.defaultCurrencyCode.equals(currencyCode, true)
-        }?.wallet?.id ?: ""
-        mutableStateOf(
-            editingTransaction?.destinationWalletId
-                ?: initialDraft?.destWalletId?.takeIf { id -> uiState.wallets.any { it.wallet.id == id } }
-                ?: defaultDest
-        )
-    }
-    var selectedCompanyId by remember(editingTransaction?.id, resumeDraft) {
-        mutableStateOf(
-            editingTransaction?.companyId
-                ?: initialDraft?.companyId?.takeIf { it.isNotBlank() }
-                ?: uiState.prefs.lastCompanyId.ifBlank { uiState.companies.firstOrNull()?.id.orEmpty() }
-        )
-    }
-    var selectedCustomerId by remember(editingTransaction?.id, resumeDraft) {
-        mutableStateOf(
-            editingTransaction?.customerId
-                ?: initialDraft?.customerId?.takeIf { it.isNotBlank() }
-        )
-    }
-    var customerManualName by remember(editingTransaction?.id, resumeDraft) {
-        mutableStateOf(
-            if (editingTransaction != null) {
-                if (editingTransaction.customerId == null) existingCollection?.customerNameSnapshot.orEmpty() else ""
-            } else {
-                initialDraft?.customerManualName.orEmpty()
-            }
-        )
-    }
-    var customerManualPhone by remember(editingTransaction?.id, resumeDraft) {
-        mutableStateOf(
-            if (editingTransaction != null) {
-                if (editingTransaction.customerId == null) existingCollection?.customerPhoneSnapshot.orEmpty() else ""
-            } else {
-                initialDraft?.customerManualPhone.orEmpty()
-            }
-        )
-    }
-    var selectedCategoryId by remember(editingTransaction?.id, resumeDraft) {
-        mutableStateOf(
-            editingTransaction?.categoryId
-                ?: initialDraft?.categoryId?.takeIf { it.isNotBlank() }
-                ?: uiState.prefs.lastCategoryId.ifBlank { uiState.categories.firstOrNull { !it.isIncome }?.id.orEmpty() }
-        )
-    }
-    var description by remember(editingTransaction?.id, resumeDraft) {
-        mutableStateOf(editingTransaction?.description ?: initialDraft?.description.orEmpty())
-    }
-    var attachmentUri by remember(editingTransaction?.id, resumeDraft) {
-        mutableStateOf(editingTransaction?.attachmentUri ?: initialDraft?.attachmentUri?.takeIf { it.isNotBlank() })
-    }
-
-    var splitFromAdvance by remember(editingTransaction?.id, resumeDraft) {
-        mutableStateOf(
-            existingExpenseSplits.firstOrNull { it.sourceType == FundingSourceType.COMPANY_ADVANCE }?.amount?.stripTrailingZeros()?.toPlainString()
-                ?: initialDraft?.splitFromAdvance.orEmpty()
-        )
-    }
-    var splitFromCollection by remember(editingTransaction?.id, resumeDraft) {
-        mutableStateOf(
-            existingExpenseSplits.firstOrNull { it.sourceType == FundingSourceType.CUSTOMER_COLLECTION }?.amount?.stripTrailingZeros()?.toPlainString()
-                ?: initialDraft?.splitFromCollection.orEmpty()
-        )
-    }
-    var splitFromPersonal by remember(editingTransaction?.id, resumeDraft) {
-        mutableStateOf(
-            existingExpenseSplits.firstOrNull { it.sourceType == FundingSourceType.PERSONAL_CASH }?.amount?.stripTrailingZeros()?.toPlainString()
-                ?: initialDraft?.splitFromPersonal.orEmpty()
-        )
-    }
-    var advSplitWalletId by remember(editingTransaction?.id, resumeDraft) {
-        mutableStateOf(existingExpenseSplits.firstOrNull { it.sourceType == FundingSourceType.COMPANY_ADVANCE }?.walletId ?: selectedWalletId)
-    }
-    var colSplitWalletId by remember(editingTransaction?.id, resumeDraft) {
-        mutableStateOf(existingExpenseSplits.firstOrNull { it.sourceType == FundingSourceType.CUSTOMER_COLLECTION }?.walletId ?: selectedWalletId)
-    }
-    var personalSplitWalletId by remember(editingTransaction?.id, resumeDraft) {
-        mutableStateOf(existingExpenseSplits.firstOrNull { it.sourceType == FundingSourceType.PERSONAL_CASH }?.walletId ?: selectedWalletId)
-    }
-    var splitFromOtherCompany by remember(editingTransaction?.id, resumeDraft) {
-        mutableStateOf(
-            existingExpenseSplits.firstOrNull { it.sourceType == FundingSourceType.OTHER_COMPANY_EXCEPTION }?.amount?.stripTrailingZeros()?.toPlainString().orEmpty()
-        )
-    }
-    var otherCompanyLenderId by remember(editingTransaction?.id, resumeDraft) {
-        mutableStateOf(
-            uiState.companies.firstOrNull { it.id != selectedCompanyId }?.id.orEmpty()
-        )
-    }
-    var otherCompanyLenderSource by remember(editingTransaction?.id, resumeDraft) {
-        mutableStateOf(FundingSourceType.COMPANY_ADVANCE)
-    }
-    var otherCompanySplitWalletId by remember(editingTransaction?.id, resumeDraft) {
-        mutableStateOf(selectedWalletId)
-    }
-    var useMultiSource by remember(editingTransaction?.id, resumeDraft) {
-        mutableStateOf(if (editingTransaction != null) existingExpenseSplits.size > 1 else initialDraft?.useMultiSource ?: false)
-    }
-    var singleFundingSource by remember(editingTransaction?.id, resumeDraft) {
-        mutableStateOf(
-            existingExpenseSplits.firstOrNull()?.sourceType
-                ?: if (editingTransaction?.transactionType == TransactionType.PERSONAL_FUNDED_EXPENSE) FundingSourceType.PERSONAL_CASH
-                else initialDraft?.toSingleFundingSource() ?: FundingSourceType.COMPANY_ADVANCE
+    val initState = remember(editingTxId, resumeDraft) {
+        computeQuickEntryInitialState(
+            initialType = initialType,
+            uiState = uiState,
+            editingTransaction = editingTransaction,
+            existingCollection = existingCollection,
+            existingExpenseSplits = existingExpenseSplits,
+            existingHandover = existingHandover,
+            resumeDraft = resumeDraft
         )
     }
 
-    var handoverSource by remember(editingTransaction?.id, resumeDraft) {
-        mutableStateOf(
-            existingHandover?.sourceType
-                ?: if (editingTransaction?.transactionType == TransactionType.ADVANCE_RETURN) FundingSourceType.COMPANY_ADVANCE
-                else initialDraft?.toHandoverSource() ?: FundingSourceType.CUSTOMER_COLLECTION
-        )
-    }
-    var handoverRecipient by remember(editingTransaction?.id, resumeDraft) {
-        mutableStateOf(existingHandover?.accountantName ?: initialDraft?.handoverRecipient.orEmpty())
-    }
-    var salaryFromCompanyCustody by remember(editingTransaction?.id, resumeDraft) {
-        mutableStateOf(
-            if (editingTransaction != null) {
-                editingTransaction.transactionType in listOf(TransactionType.SALARY, TransactionType.BONUS) && !editingTransaction.companyId.isNullOrBlank()
-            } else {
-                initialDraft?.salaryFromCompanyCustody ?: false
-            }
-        )
-    }
+    var restoredFromDraft by remember(editingTxId, resumeDraft) { mutableStateOf(initState.restoredFromDraft) }
+    var selectedType by remember(editingTxId, resumeDraft) { mutableStateOf(initState.normalizedType) }
+    var amountText by remember(editingTxId, resumeDraft) { mutableStateOf(initState.amountText) }
+    var selectedWalletId by remember(editingTxId, resumeDraft) { mutableStateOf(initState.selectedWalletId) }
+    var currencyCode by remember(editingTxId, resumeDraft) { mutableStateOf(initState.currencyCode) }
+    var destWalletId by remember(editingTxId, resumeDraft) { mutableStateOf(initState.destWalletId) }
+    var selectedCompanyId by remember(editingTxId, resumeDraft) { mutableStateOf(initState.selectedCompanyId) }
+    var selectedCustomerId by remember(editingTxId, resumeDraft) { mutableStateOf(initState.selectedCustomerId) }
+    var customerManualName by remember(editingTxId, resumeDraft) { mutableStateOf(initState.customerManualName) }
+    var customerManualPhone by remember(editingTxId, resumeDraft) { mutableStateOf(initState.customerManualPhone) }
+    var selectedCategoryId by remember(editingTxId, resumeDraft) { mutableStateOf(initState.selectedCategoryId) }
+    var description by remember(editingTxId, resumeDraft) { mutableStateOf(initState.description) }
+    var attachmentUri by remember(editingTxId, resumeDraft) { mutableStateOf(initState.attachmentUri) }
 
-    var fxBoughtCurrency by remember(editingTransaction?.id, resumeDraft) {
-        mutableStateOf(
-            editingTransaction?.secondaryCurrencyCode
-                ?: initialDraft?.fxBoughtCurrency?.takeIf { it.isNotBlank() }
-                ?: if (currencyCode == "USD") "SYP" else "USD"
-        )
-    }
-    var fxBoughtAmount by remember(editingTransaction?.id, resumeDraft) {
-        mutableStateOf(
-            editingTransaction?.secondaryAmount?.stripTrailingZeros()?.toPlainString()
-                ?: initialDraft?.fxBoughtAmount.orEmpty()
-        )
-    }
-    var fxCommission by remember(editingTransaction?.id, resumeDraft) {
-        mutableStateOf(initialDraft?.fxCommission.orEmpty())
-    }
+    var splitFromAdvance by remember(editingTxId, resumeDraft) { mutableStateOf(initState.splitFromAdvance) }
+    var splitFromCollection by remember(editingTxId, resumeDraft) { mutableStateOf(initState.splitFromCollection) }
+    var splitFromPersonal by remember(editingTxId, resumeDraft) { mutableStateOf(initState.splitFromPersonal) }
+    var advSplitWalletId by remember(editingTxId, resumeDraft) { mutableStateOf(initState.advSplitWalletId) }
+    var colSplitWalletId by remember(editingTxId, resumeDraft) { mutableStateOf(initState.colSplitWalletId) }
+    var personalSplitWalletId by remember(editingTxId, resumeDraft) { mutableStateOf(initState.personalSplitWalletId) }
+    var splitFromOtherCompany by remember(editingTxId, resumeDraft) { mutableStateOf(initState.splitFromOtherCompany) }
+    var otherCompanyLenderId by remember(editingTxId, resumeDraft) { mutableStateOf(initState.otherCompanyLenderId) }
+    var otherCompanyLenderSource by remember(editingTxId, resumeDraft) { mutableStateOf(FundingSourceType.COMPANY_ADVANCE) }
+    var otherCompanySplitWalletId by remember(editingTxId, resumeDraft) { mutableStateOf(initState.selectedWalletId) }
+    var useMultiSource by remember(editingTxId, resumeDraft) { mutableStateOf(initState.useMultiSource) }
+    var singleFundingSource by remember(editingTxId, resumeDraft) { mutableStateOf(initState.singleFundingSource) }
 
-    var idempotencyKey by remember(editingTransaction?.id) { mutableStateOf(UUID.randomUUID().toString()) }
+    var handoverSource by remember(editingTxId, resumeDraft) { mutableStateOf(initState.handoverSource) }
+    var handoverRecipient by remember(editingTxId, resumeDraft) { mutableStateOf(initState.handoverRecipient) }
+    var salaryFromCompanyCustody by remember(editingTxId, resumeDraft) { mutableStateOf(initState.salaryFromCompanyCustody) }
+
+    var fxBoughtCurrency by remember(editingTxId, resumeDraft) { mutableStateOf(initState.fxBoughtCurrency) }
+    var fxBoughtAmount by remember(editingTxId, resumeDraft) { mutableStateOf(initState.fxBoughtAmount) }
+    var fxCommission by remember(editingTxId, resumeDraft) { mutableStateOf(initState.fxCommission) }
+
+    var requestIdentity by remember(editingTxId, resumeDraft) { mutableStateOf(initState.requestIdentity) }
+    var lastAttemptedPayloadSig by remember(editingTxId) { mutableStateOf<String?>(null) }
     var isSaving by remember { mutableStateOf(false) }
     var showExitGuardDialog by remember { mutableStateOf(false) }
     var wasExplicitlyDiscarded by remember { mutableStateOf(false) }
     var wasSubmittedSuccessfully by remember { mutableStateOf(false) }
-    var autoDraftSavedVisible by remember { mutableStateOf(initialDraft != null) }
+    var autoDraftSavedVisible by remember { mutableStateOf(initState.restoredFromDraft) }
     var savingsProtectionMessage by remember { mutableStateOf<String?>(null) }
     var savingsProtectionAddAnother by remember { mutableStateOf(false) }
 
@@ -637,7 +693,9 @@ fun QuickTransactionEntrySheet(
         fxBoughtCurrency = fxBoughtCurrency,
         fxBoughtAmount = fxBoughtAmount,
         fxCommission = fxCommission,
-        savedAtEpochMs = System.currentTimeMillis()
+        savedAtEpochMs = System.currentTimeMillis(),
+        operationIdempotencyKey = requestIdentity.idempotencyKey,
+        operationDateEpochMs = requestIdentity.operationDateEpochMs
     )
 
     fun applyDraft(draft: TransactionEntryDraft) {
@@ -672,6 +730,10 @@ fun QuickTransactionEntrySheet(
         if (draft.fxBoughtCurrency.isNotBlank()) fxBoughtCurrency = draft.fxBoughtCurrency
         fxBoughtAmount = draft.fxBoughtAmount
         fxCommission = draft.fxCommission
+        if (draft.operationIdempotencyKey.isNotBlank() && draft.operationDateEpochMs > 0L) {
+            requestIdentity = OperationRequestIdentity(draft.operationIdempotencyKey, draft.operationDateEpochMs)
+        }
+        lastAttemptedPayloadSig = null
         restoredFromDraft = true
     }
 
@@ -735,18 +797,21 @@ fun QuickTransactionEntrySheet(
                             walletId = otherCompanySplitWalletId.ifBlank { selectedWalletId },
                             ownerId = lenderComp.ownerId,
                             amount = it,
+                            otherCompanyId = lenderComp.id,
+                            allowIntercompanyException = true,
                             lenderSourceType = otherCompanyLenderSource
                         )
                     )
                 }
             }
         } else {
+            val lenderComp = if (singleFundingSource == FundingSourceType.OTHER_COMPANY_EXCEPTION) {
+                uiState.companies.firstOrNull { c -> c.id == otherCompanyLenderId }
+                    ?: throw IllegalArgumentException("يرجى اختيار الشركة المموّلة")
+            } else null
             val owner = when (singleFundingSource) {
                 FundingSourceType.PERSONAL_CASH -> PERSONAL_OWNER_ID
-                FundingSourceType.OTHER_COMPANY_EXCEPTION -> {
-                    uiState.companies.firstOrNull { c -> c.id == otherCompanyLenderId }?.ownerId
-                        ?: throw IllegalArgumentException("يرجى اختيار الشركة المموّلة")
-                }
+                FundingSourceType.OTHER_COMPANY_EXCEPTION -> lenderComp!!.ownerId
                 else -> comp.ownerId
             }
             listOf(
@@ -755,7 +820,9 @@ fun QuickTransactionEntrySheet(
                     walletId = selectedWalletId,
                     ownerId = owner,
                     amount = totalAmt,
-                    lenderSourceType = if (singleFundingSource == FundingSourceType.OTHER_COMPANY_EXCEPTION) otherCompanyLenderSource else null
+                    otherCompanyId = lenderComp?.id,
+                    allowIntercompanyException = singleFundingSource == FundingSourceType.OTHER_COMPANY_EXCEPTION,
+                    lenderSourceType = otherCompanyLenderSource
                 )
             )
         }
@@ -775,9 +842,21 @@ fun QuickTransactionEntrySheet(
         fxBoughtAmount = ""
         fxCommission = ""
         attachmentUri = null
-        idempotencyKey = UUID.randomUUID().toString()
+        requestIdentity = OperationRequestIdentity()
+        lastAttemptedPayloadSig = null
         isSaving = false
     }
+
+    fun computeCurrentFormSignature(): String = listOf(
+        selectedType.name, amountText.trim(), currencyCode.uppercase(), selectedWalletId, destWalletId,
+        selectedCompanyId, selectedCustomerId.orEmpty(), customerManualName.trim(), customerManualPhone.trim(),
+        selectedCategoryId, description.trim(), attachmentUri.orEmpty(), useMultiSource.toString(),
+        singleFundingSource.name, splitFromAdvance.trim(), splitFromCollection.trim(), splitFromPersonal.trim(),
+        splitFromOtherCompany.trim(), otherCompanyLenderId, otherCompanyLenderSource.name,
+        advSplitWalletId, colSplitWalletId, personalSplitWalletId, otherCompanySplitWalletId,
+        handoverSource.name, handoverRecipient.trim(), salaryFromCompanyCustody.toString(),
+        fxBoughtCurrency.uppercase(), fxBoughtAmount.trim(), fxCommission.trim()
+    ).joinToString("|")
 
     fun submit(addAnother: Boolean, allowAutoReleaseSavings: Boolean = false) {
         if (isSaving) return
@@ -807,12 +886,22 @@ fun QuickTransactionEntrySheet(
                 return
             }
         }
+        val formSig = computeCurrentFormSignature()
+        if (lastAttemptedPayloadSig != null && lastAttemptedPayloadSig != formSig) {
+            requestIdentity = OperationRequestIdentity()
+        }
+        lastAttemptedPayloadSig = formSig
+        val currentIdentity = requestIdentity
+        val currentKey = currentIdentity.idempotencyKey
+        val currentDateEpochMs = currentIdentity.operationDateEpochMs
+        val opKey = if (editingTransaction != null) "edit_tx_${editingTransaction.id}" else "post_tx_$currentKey"
+        if (viewModel.isOperationInFlight(opKey)) return
         isSaving = true
-        val currentKey = idempotencyKey
 
         if (editingTransaction != null) {
             viewModel.runSafely(
                 successMsg = "تم تعديل الحركة قبل إغلاق اليوم بنجاح",
+                operationKey = opKey,
                 onResult = { res ->
                     isSaving = false
                     if (res.isSuccess) {
@@ -860,6 +949,7 @@ fun QuickTransactionEntrySheet(
         }
         viewModel.runSafely(
             successMsg = "تم حفظ وترحيل القيد المحاسبي بنجاح",
+            operationKey = opKey,
             onResult = { res ->
                 isSaving = false
                 if (res.isSuccess) {
@@ -891,6 +981,7 @@ fun QuickTransactionEntrySheet(
                         currencyCode = currencyCode,
                         description = description,
                         attachmentUri = attachmentUri,
+                        dateEpochMs = currentDateEpochMs,
                         idempotencyKey = currentKey
                     )
                 }
@@ -907,6 +998,7 @@ fun QuickTransactionEntrySheet(
                         currencyCode = currencyCode,
                         description = description,
                         attachmentUri = attachmentUri,
+                        dateEpochMs = currentDateEpochMs,
                         idempotencyKey = currentKey
                     )
                 }
@@ -923,6 +1015,7 @@ fun QuickTransactionEntrySheet(
                         splits = splits,
                         description = description.ifBlank { "مصروف شركة" },
                         attachmentUri = attachmentUri,
+                        dateEpochMs = currentDateEpochMs,
                         idempotencyKey = currentKey,
                         allowAutoReleaseSavings = allowAutoReleaseSavings
                     )
@@ -937,6 +1030,7 @@ fun QuickTransactionEntrySheet(
                         currencyCode = currencyCode,
                         accountantName = handoverRecipient,
                         notes = description,
+                        dateEpochMs = currentDateEpochMs,
                         idempotencyKey = currentKey
                     )
                 }
@@ -948,6 +1042,7 @@ fun QuickTransactionEntrySheet(
                         amount = validAmt,
                         currencyCode = currencyCode,
                         description = description,
+                        dateEpochMs = currentDateEpochMs,
                         idempotencyKey = currentKey
                     )
                 }
@@ -961,6 +1056,7 @@ fun QuickTransactionEntrySheet(
                         fromCompanyId = if (salaryFromCompanyCustody) selectedCompanyId.takeIf { it.isNotBlank() } else null,
                         fromCompanyWalletId = if (salaryFromCompanyCustody) selectedWalletId else null,
                         fromCompanySourceType = if (salaryFromCompanyCustody) handoverSource else null,
+                        dateEpochMs = currentDateEpochMs,
                         idempotencyKey = currentKey
                     )
                 }
@@ -971,6 +1067,7 @@ fun QuickTransactionEntrySheet(
                         currencyCode = currencyCode,
                         categoryId = selectedCategoryId.takeIf { it.isNotBlank() },
                         description = description,
+                        dateEpochMs = currentDateEpochMs,
                         idempotencyKey = currentKey
                     )
                 }
@@ -982,6 +1079,7 @@ fun QuickTransactionEntrySheet(
                         categoryId = selectedCategoryId.takeIf { it.isNotBlank() },
                         description = description,
                         attachmentUri = attachmentUri,
+                        dateEpochMs = currentDateEpochMs,
                         idempotencyKey = currentKey,
                         allowAutoReleaseSavings = allowAutoReleaseSavings
                     )
@@ -999,6 +1097,7 @@ fun QuickTransactionEntrySheet(
                         amount = validAmt,
                         currencyCode = currencyCode,
                         description = description,
+                        dateEpochMs = currentDateEpochMs,
                         idempotencyKey = currentKey
                     )
                 }
@@ -1017,6 +1116,7 @@ fun QuickTransactionEntrySheet(
                         functionalValue = null,
                         isBuy = selectedType == TransactionType.FX_BUY,
                         description = description,
+                        dateEpochMs = currentDateEpochMs,
                         idempotencyKey = currentKey,
                         allowAutoReleaseSavings = allowAutoReleaseSavings
                     )
@@ -1033,6 +1133,7 @@ fun QuickTransactionEntrySheet(
                         amount = validAmt,
                         currencyCode = currencyCode,
                         description = description,
+                        dateEpochMs = currentDateEpochMs,
                         idempotencyKey = currentKey
                     )
                 }

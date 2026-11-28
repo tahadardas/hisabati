@@ -1,13 +1,14 @@
 package com.example
 
+import android.net.Uri
 import android.os.Bundle
 import android.view.WindowManager
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.viewModels
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -18,6 +19,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -36,11 +39,13 @@ import com.example.hesabati.feature.transactions.QuickTransactionEntrySheet
 import com.example.hesabati.feature.transactions.TransactionDetailSheet
 import com.example.hesabati.feature.transactions.TransactionsScreen
 import com.example.hesabati.viewmodel.HesabatiViewModel
+import kotlinx.coroutines.launch
 
 class MainActivity : FragmentActivity() {
 
     private var backgroundedAtMs: Long = 0L
     private var activeViewModel: HesabatiViewModel? = null
+    private var activeGeneration: Long = -1L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -49,8 +54,29 @@ class MainActivity : FragmentActivity() {
         val app = application as HesabatiApplication
 
         setContent {
+            val recoveryError by app.recoveryErrorState.collectAsStateWithLifecycle()
+            val recoveryBanner by app.recoveryBannerMessage.collectAsStateWithLifecycle()
             val dbGeneration by app.databaseGeneration.collectAsStateWithLifecycle()
+
+            // FIX 09 & 11: Fail-closed Recovery Error Screen when startup recovery or rollback fails.
+            if (recoveryError != null || !app.isDatabaseReady) {
+                HesabatiTheme(darkTheme = false) {
+                    RecoveryErrorScreen(
+                        errorMessage = recoveryError ?: "قاعدة البيانات غير جاهزة حالياً — يلزم إتمام التعافي أولاً.",
+                        onRetryRecovery = { app.retryStartupRecovery() },
+                        onRestoreBackupUri = { uri, pass -> app.recoverByRestoringBackupUri(uri, pass) }
+                    )
+                }
+                return@setContent
+            }
+
+            // FIX 12: On database generation change (e.g. after verified restore), clear ViewModelStore
+            // so old ViewModels, coroutines, and Flow observers are actually cancelled and replaced!
             val viewModel = remember(dbGeneration) {
+                if (activeGeneration != -1L && activeGeneration != dbGeneration) {
+                    viewModelStore.clear()
+                }
+                activeGeneration = dbGeneration
                 androidx.lifecycle.ViewModelProvider(
                     this@MainActivity,
                     HesabatiViewModel.Factory(app.repository, app.securityManager, app.backupEngine)
@@ -74,6 +100,14 @@ class MainActivity : FragmentActivity() {
 
             HesabatiTheme(darkTheme = uiState.prefs.darkMode) {
                 val snackbarHostState = remember { SnackbarHostState() }
+
+                LaunchedEffect(recoveryBanner) {
+                    val banner = recoveryBanner
+                    if (!banner.isNullOrBlank()) {
+                        snackbarHostState.showSnackbar(banner, duration = SnackbarDuration.Long)
+                        app.clearRecoveryBanner()
+                    }
+                }
 
                 LaunchedEffect(uiState.snackbarMessage) {
                     val msg = uiState.snackbarMessage
@@ -131,11 +165,14 @@ class MainActivity : FragmentActivity() {
                     }
 
                     else -> {
-                        HesabatiMainShell(
-                            uiState = uiState,
-                            viewModel = viewModel,
-                            snackbarHostState = snackbarHostState
-                        )
+                        // FIX 12: Keying shell by dbGeneration resets all open financial forms/sheets on restore!
+                        key(dbGeneration) {
+                            HesabatiMainShell(
+                                uiState = uiState,
+                                viewModel = viewModel,
+                                snackbarHostState = snackbarHostState
+                            )
+                        }
                     }
                 }
             }
@@ -158,6 +195,165 @@ class MainActivity : FragmentActivity() {
                 vm.lockSession()
             }
         }
+    }
+}
+
+@Composable
+private fun RecoveryErrorScreen(
+    errorMessage: String,
+    onRetryRecovery: suspend () -> Boolean,
+    onRestoreBackupUri: suspend (Uri, String) -> Result<String>
+) {
+    val scope = rememberCoroutineScope()
+    var isBusy by remember { mutableStateOf(false) }
+    var statusMessage by remember { mutableStateOf<String?>(null) }
+    var selectedUri by remember { mutableStateOf<Uri?>(null) }
+    var passphrase by remember { mutableStateOf("") }
+
+    val openBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            selectedUri = uri
+            statusMessage = null
+        }
+    }
+
+    Scaffold(
+        contentWindowInsets = WindowInsets.systemBars
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .padding(24.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Icon(
+                imageVector = Icons.Filled.WarningAmber,
+                contentDescription = "حالة تعافي مطلوبة",
+                tint = MaterialTheme.colorScheme.error,
+                modifier = Modifier.size(64.dp)
+            )
+            Spacer(Modifier.height(16.dp))
+            Text(
+                text = "وضع حماية البيانات والتعافي",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(12.dp))
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = errorMessage,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier.padding(16.dp)
+                )
+            }
+            if (!statusMessage.isNullOrBlank()) {
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    text = statusMessage!!,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    textAlign = TextAlign.Center
+                )
+            }
+            Spacer(Modifier.height(24.dp))
+            Button(
+                onClick = {
+                    if (isBusy) return@Button
+                    isBusy = true
+                    statusMessage = null
+                    scope.launch {
+                        val ok = onRetryRecovery()
+                        isBusy = false
+                        if (!ok) {
+                            statusMessage = "لم ينجح التعافي التلقائي بعد — يمكنك الاستعادة من ملف نسخة احتياطية سليمة."
+                        }
+                    }
+                },
+                enabled = !isBusy,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("recovery_retry_button")
+            ) {
+                Icon(Icons.Filled.Refresh, contentDescription = null)
+                Spacer(Modifier.width(8.dp))
+                Text("إعادة محاولة التعافي التلقائي")
+            }
+            Spacer(Modifier.height(12.dp))
+            OutlinedButton(
+                onClick = { openBackupLauncher.launch(arrayOf("*/*")) },
+                enabled = !isBusy,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("recovery_select_backup_button")
+            ) {
+                Icon(Icons.Filled.Restore, contentDescription = null)
+                Spacer(Modifier.width(8.dp))
+                Text("استعادة من ملف نسخة احتياطية (.hesabati-backup)")
+            }
+            if (isBusy) {
+                Spacer(Modifier.height(16.dp))
+                CircularProgressIndicator()
+            }
+        }
+    }
+
+    selectedUri?.let { uri ->
+        AlertDialog(
+            onDismissRequest = { if (!isBusy) selectedUri = null },
+            title = { Text("أدخل كلمة الاستعادة") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "سيتم التحقق الكامل من التشفير وChecksum وسلامة قاعدة البيانات قبل الاستبدال.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    OutlinedTextField(
+                        value = passphrase,
+                        onValueChange = { passphrase = it },
+                        label = { Text("مفتاح الاستعادة") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !isBusy && passphrase.length >= 6,
+                    onClick = {
+                        isBusy = true
+                        scope.launch {
+                            val res = onRestoreBackupUri(uri, passphrase)
+                            isBusy = false
+                            selectedUri = null
+                            passphrase = ""
+                            statusMessage = res.fold(
+                                onSuccess = { it },
+                                onFailure = { it.message ?: "فشلت الاستعادة من الملف المحدد" }
+                            )
+                        }
+                    }
+                ) {
+                    Text("استعادة")
+                }
+            },
+            dismissButton = {
+                TextButton(enabled = !isBusy, onClick = { selectedUri = null }) {
+                    Text("إلغاء")
+                }
+            }
+        )
     }
 }
 

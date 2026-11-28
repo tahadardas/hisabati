@@ -263,7 +263,8 @@ sealed class PostingCommand {
         val functionalCurrency: String,
         val soldFunctionalValue: BigDecimal,
         val commissionFunctionalValue: BigDecimal = BigDecimal.ZERO,
-        val isBuy: Boolean = true
+        val isBuy: Boolean = true,
+        val functionalCurrencyScale: Int = com.example.hesabati.core.money.IsoCurrencies.defaultScale(functionalCurrency)
     ) : PostingCommand()
 
     data class GoldPurchase(
@@ -285,7 +286,9 @@ sealed class PostingCommand {
         val personalWallet: WalletDescriptor,
         val proceeds: Money,
         val costBasis: Money,
-        val fxRateFromCostToProceeds: BigDecimal? = null
+        val fxRateFromCostToProceeds: BigDecimal? = null,
+        val proceedsCurrencyScale: Int = com.example.hesabati.core.money.IsoCurrencies.defaultScale(proceeds.currencyCode),
+        val overrideConvertedCostInProceeds: BigDecimal? = null
     ) : PostingCommand()
 
     data class DebtOperation(
@@ -579,7 +582,8 @@ object AccountingPostingRules {
                 }
                 requireWalletOwner(command.fromWallet, command.ownerId)
                 requireWalletOwner(command.toWallet, command.ownerId)
-                val funcVal = command.soldFunctionalValue.setScale(2, RoundingMode.HALF_UP)
+                val funcScale = command.functionalCurrencyScale.coerceIn(0, 6)
+                val funcVal = command.soldFunctionalValue.setScale(funcScale, RoundingMode.HALF_UP)
                 if (funcVal <= BigDecimal.ZERO) {
                     throw AccountingException("القيمة الوظيفية لعملية الصرافة غير صالحة أو مفقودة — يرجى إدخال سعر صرف صحيح")
                 }
@@ -617,13 +621,13 @@ object AccountingPostingRules {
                 )
                 if (command.commissionInSoldCurrency > BigDecimal.ZERO) {
                     val commFuncVal = if (command.commissionFunctionalValue > BigDecimal.ZERO) {
-                        command.commissionFunctionalValue.setScale(2, RoundingMode.HALF_UP)
+                        command.commissionFunctionalValue.setScale(funcScale, RoundingMode.HALF_UP)
                     } else {
-                        funcVal.multiply(command.commissionInSoldCurrency)
-                            .divide(command.soldMoney.normalizedAmount, 2, RoundingMode.HALF_UP)
+                        funcVal.multiply(command.commissionInSoldCurrency, Money.MONEY_MATH_CONTEXT)
+                            .divide(command.soldMoney.normalizedAmount, funcScale, RoundingMode.HALF_UP)
                     }
                     if (commFuncVal <= BigDecimal.ZERO) {
-                        throw AccountingException("القيمة الوظيفية لعمولة الصرافة غير صالحة")
+                        throw AccountingException("القيمة الوظيفية لعمولة الصرافة غير صالحة — القيمة صغيرة جداً أو غير متوافقة مع دقة العملة")
                     }
                     lines += JournalLineDraft(
                         accountId = AccountRole.INTEREST_AND_FEES.accountId(command.ownerId),
@@ -667,6 +671,7 @@ object AccountingPostingRules {
                 requirePositive(command.costBasis.normalizedAmount)
                 requireWalletOwner(command.personalWallet, PERSONAL_OWNER_ID)
                 val sameCurrency = command.proceeds.currencyCode.equals(command.costBasis.currencyCode, ignoreCase = true)
+                val proceedsScale = command.proceedsCurrencyScale.coerceIn(0, 6)
                 val lines = mutableListOf<JournalLineDraft>()
                 if (sameCurrency) {
                     val diff = command.proceeds - command.costBasis
@@ -684,11 +689,14 @@ object AccountingPostingRules {
                         )
                     }
                     val proceedsCur = command.proceeds.currencyCode
-                    val convertedCostInProceeds = command.costBasis.normalizedAmount.multiply(fxRate).setScale(2, RoundingMode.HALF_UP)
+                    val convertedCostInProceeds = (command.overrideConvertedCostInProceeds
+                        ?: command.costBasis.normalizedAmount.multiply(fxRate, Money.MONEY_MATH_CONTEXT))
+                        .setScale(proceedsScale, RoundingMode.HALF_UP)
                     if (convertedCostInProceeds <= BigDecimal.ZERO) {
                         throw AccountingException("القيمة المعادلة لتكلفة الذهب بعملة البيع غير صالحة")
                     }
-                    val diff = command.proceeds.normalizedAmount.subtract(convertedCostInProceeds).setScale(2, RoundingMode.HALF_UP)
+                    val proceedsAmount = command.proceeds.normalizedAmount.setScale(proceedsScale, RoundingMode.HALF_UP)
+                    val diff = proceedsAmount.subtract(convertedCostInProceeds).setScale(proceedsScale, RoundingMode.HALF_UP)
                     // Debit Cash in proceeds currency (functional = proceedsCur)
                     lines += JournalLineDraft(
                         accountId = AccountRole.CASH.accountId(PERSONAL_OWNER_ID),
@@ -697,9 +705,9 @@ object AccountingPostingRules {
                         walletId = command.personalWallet.walletId,
                         fundingSourceType = FundingSourceType.PERSONAL_CASH,
                         currencyCode = proceedsCur,
-                        debit = command.proceeds.normalizedAmount,
+                        debit = proceedsAmount,
                         functionalCurrencyCode = proceedsCur,
-                        functionalDebit = command.proceeds.normalizedAmount,
+                        functionalDebit = proceedsAmount,
                         memo = command.description
                     )
                     // Credit Gold Asset in original acquisition currency with functional value in proceeds currency
@@ -716,8 +724,8 @@ object AccountingPostingRules {
                         memo = "تكلفة ذهب مباع (${command.costBasis.currencyCode} بسعر صرف $fxRate)"
                     )
                     when {
-                        diff > BigDecimal.ZERO -> lines += creditLine(AccountRole.GOLD_REALIZED_GAIN, PERSONAL_OWNER_ID, null, FundingSourceType.PERSONAL_CASH, Money(diff, proceedsCur), "ربح بيع ذهب محقق")
-                        diff < BigDecimal.ZERO -> lines += debitLine(AccountRole.GOLD_REALIZED_LOSS, PERSONAL_OWNER_ID, null, FundingSourceType.PERSONAL_CASH, Money(diff.abs(), proceedsCur), "خسارة بيع ذهب محققة")
+                        diff > BigDecimal.ZERO -> lines += creditLine(AccountRole.GOLD_REALIZED_GAIN, PERSONAL_OWNER_ID, null, FundingSourceType.PERSONAL_CASH, Money(diff, proceedsCur, proceedsScale), "ربح بيع ذهب محقق")
+                        diff < BigDecimal.ZERO -> lines += debitLine(AccountRole.GOLD_REALIZED_LOSS, PERSONAL_OWNER_ID, null, FundingSourceType.PERSONAL_CASH, Money(diff.abs(), proceedsCur, proceedsScale), "خسارة بيع ذهب محققة")
                     }
                 }
                 TransactionType.GOLD_SALE to lines

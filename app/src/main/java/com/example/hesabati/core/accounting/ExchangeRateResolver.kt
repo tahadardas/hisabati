@@ -1,13 +1,18 @@
 package com.example.hesabati.core.accounting
 
 import com.example.hesabati.core.database.ExchangeRateEntity
+import com.example.hesabati.core.money.IsoCurrencies
 import java.math.BigDecimal
+import java.math.MathContext
 import java.math.RoundingMode
 import java.util.ArrayDeque
 
 /**
  * Deterministic Offline Manual Exchange Rate Resolver.
  * Supports Direct, Inverse, and Cross-Rate (via pivot currency) resolution strictly from user-entered rates.
+ * Preserves high-precision intermediate MathContext (16 significant digits) so tiny inverse rates
+ * (e.g., SYP/IQD/LBP -> USD) never collapse to zero, and rounds final outputs strictly according to
+ * target currency decimalPlaces (e.g., KWD/JOD=3, USD/EUR=2, SYP/IQD/LBP=0).
  * NEVER fabricates or guesses exchange rates when manual rates are missing.
  */
 object ExchangeRateResolver {
@@ -47,10 +52,11 @@ object ExchangeRateResolver {
     }
 
     private val PREFERRED_PIVOTS = listOf("USD", "EUR", "SAR", "AED", "SYP", "TRY")
+    private val RATE_MATH_CONTEXT = MathContext(16, RoundingMode.HALF_UP)
 
     /**
      * Resolves the conversion multiplier such that `amountInFrom * rate = amountInTo`.
-     * Returns `null` if no valid manual direct, inverse, or cross-rate path exists.
+     * Returns `null` if no valid manual direct, inverse, or cross-rate path exists as of [asOfEpochMs].
      */
     fun resolveRate(
         fromCurrency: String,
@@ -94,16 +100,18 @@ object ExchangeRateResolver {
             )
         }
 
-        // 2. Inverse rate
+        // 2. Inverse rate (high-precision significant digits so tiny rates never truncate to 0)
         latestByPair[to to from]?.let { inv ->
-            val invRate = BigDecimal.ONE.divide(inv.rate, 8, RoundingMode.HALF_UP)
-            return ResolvedRate(
-                fromCurrency = from,
-                toCurrency = to,
-                rate = invRate,
-                kind = ResolutionKind.INVERSE,
-                effectiveDateEpochMs = inv.effectiveDateEpochMs
-            )
+            val invRate = BigDecimal.ONE.divide(inv.rate, RATE_MATH_CONTEXT)
+            if (invRate > BigDecimal.ZERO) {
+                return ResolvedRate(
+                    fromCurrency = from,
+                    toCurrency = to,
+                    rate = invRate,
+                    kind = ResolutionKind.INVERSE,
+                    effectiveDateEpochMs = inv.effectiveDateEpochMs
+                )
+            }
         }
 
         // 3. Cross rate via pivot currency (single intermediate hop preferred, deterministic pivot order)
@@ -111,8 +119,10 @@ object ExchangeRateResolver {
         for ((pair, entity) in latestByPair) {
             val (a, b) = pair
             adjacency.getOrPut(a) { mutableListOf() } += b to (entity.rate to entity.effectiveDateEpochMs)
-            val invRate = BigDecimal.ONE.divide(entity.rate, 10, RoundingMode.HALF_UP)
-            adjacency.getOrPut(b) { mutableListOf() } += a to (invRate to entity.effectiveDateEpochMs)
+            val invRate = BigDecimal.ONE.divide(entity.rate, RATE_MATH_CONTEXT)
+            if (invRate > BigDecimal.ZERO) {
+                adjacency.getOrPut(b) { mutableListOf() } += a to (invRate to entity.effectiveDateEpochMs)
+            }
         }
 
         // Try preferred pivots first for deterministic 1-hop cross rate (e.g. SYP -> USD -> EUR)
@@ -121,7 +131,7 @@ object ExchangeRateResolver {
             if (pivot == from || pivot == to) continue
             val leg1 = fromNeighbors[pivot] ?: continue
             val leg2 = adjacency[pivot].orEmpty().firstOrNull { it.first == to }?.second ?: continue
-            val crossRate = leg1.first.multiply(leg2.first).setScale(8, RoundingMode.HALF_UP)
+            val crossRate = leg1.first.multiply(leg2.first, RATE_MATH_CONTEXT)
             if (crossRate > BigDecimal.ZERO) {
                 return ResolvedRate(
                     fromCurrency = from,
@@ -148,7 +158,7 @@ object ExchangeRateResolver {
             val edges = adjacency[cur].orEmpty()
             for ((next, edgeInfo) in edges) {
                 if (next in visited) continue
-                val nextRate = accRate.multiply(edgeInfo.first).setScale(8, RoundingMode.HALF_UP)
+                val nextRate = accRate.multiply(edgeInfo.first, RATE_MATH_CONTEXT)
                 val nextTs = minOf(minTs, edgeInfo.second)
                 if (next == to && nextRate > BigDecimal.ZERO) {
                     return ResolvedRate(
@@ -171,19 +181,20 @@ object ExchangeRateResolver {
     }
 
     /**
-     * Converts a single amount to [targetCurrency], returning null when no manual rate exists.
+     * Converts a single amount to [targetCurrency] respecting [scale] (defaulting to ISO decimalPlaces),
+     * returning null when no manual rate exists.
      */
     fun convertOrNull(
         amount: BigDecimal,
         fromCurrency: String,
         targetCurrency: String,
         rates: List<ExchangeRateEntity>,
-        scale: Int = 2,
+        scale: Int = IsoCurrencies.defaultScale(targetCurrency),
         asOfEpochMs: Long? = null
     ): BigDecimal? {
-        if (amount.compareTo(BigDecimal.ZERO) == 0) return BigDecimal.ZERO
+        if (amount.compareTo(BigDecimal.ZERO) == 0) return BigDecimal.ZERO.setScale(scale.coerceIn(0, 6), RoundingMode.HALF_UP)
         val resolved = resolveRate(fromCurrency, targetCurrency, rates, asOfEpochMs) ?: return null
-        return amount.multiply(resolved.rate).setScale(scale, RoundingMode.HALF_UP)
+        return amount.multiply(resolved.rate, RATE_MATH_CONTEXT).setScale(scale.coerceIn(0, 6), RoundingMode.HALF_UP)
     }
 
     /**
@@ -194,9 +205,11 @@ object ExchangeRateResolver {
         balancesByCurrency: Map<String, BigDecimal>,
         targetCurrency: String,
         rates: List<ExchangeRateEntity>,
-        asOfEpochMs: Long? = null
+        asOfEpochMs: Long? = null,
+        currencyScales: Map<String, Int> = emptyMap()
     ): ValuationResult {
         val target = targetCurrency.trim().uppercase()
+        val targetScale = IsoCurrencies.resolveScale(target, currencyScales)
         var convertedTotal = BigDecimal.ZERO
         val missing = linkedSetOf<String>()
         val unconverted = linkedMapOf<String, BigDecimal>()
@@ -204,7 +217,7 @@ object ExchangeRateResolver {
         for ((rawCur, amount) in balancesByCurrency) {
             if (amount.compareTo(BigDecimal.ZERO) == 0) continue
             val cur = rawCur.trim().uppercase()
-            val converted = convertOrNull(amount, cur, target, rates, scale = 2, asOfEpochMs = asOfEpochMs)
+            val converted = convertOrNull(amount, cur, target, rates, scale = targetScale, asOfEpochMs = asOfEpochMs)
             if (converted != null) {
                 convertedTotal = convertedTotal.add(converted)
             } else {
@@ -215,7 +228,7 @@ object ExchangeRateResolver {
 
         return ValuationResult(
             targetCurrency = target,
-            convertedTotal = convertedTotal.setScale(2, RoundingMode.HALF_UP),
+            convertedTotal = convertedTotal.setScale(targetScale, RoundingMode.HALF_UP),
             missingCurrencies = missing.toList(),
             unconvertedBalances = unconverted,
             isComplete = missing.isEmpty()
@@ -224,13 +237,15 @@ object ExchangeRateResolver {
 
     /**
      * Merges multiple ValuationResults (e.g., cash + gold + receivables - liabilities)
-     * preserving complete missing-rate visibility.
+     * preserving complete missing-rate visibility and target currency precision.
      */
     fun combineCompleteness(
         targetCurrency: String,
         convertedTotal: BigDecimal,
-        parts: List<ValuationResult>
+        parts: List<ValuationResult>,
+        currencyScales: Map<String, Int> = emptyMap()
     ): ValuationResult {
+        val targetScale = IsoCurrencies.resolveScale(targetCurrency, currencyScales)
         val missing = linkedSetOf<String>()
         val unconverted = linkedMapOf<String, BigDecimal>()
         for (p in parts) {
@@ -241,10 +256,23 @@ object ExchangeRateResolver {
         }
         return ValuationResult(
             targetCurrency = targetCurrency,
-            convertedTotal = convertedTotal.setScale(2, RoundingMode.HALF_UP),
+            convertedTotal = convertedTotal.setScale(targetScale, RoundingMode.HALF_UP),
             missingCurrencies = missing.toList(),
             unconvertedBalances = unconverted,
             isComplete = missing.isEmpty()
         )
     }
+
+    /**
+     * Convenience overload that sums [parts] converted totals while merging missing-rate metadata.
+     */
+    fun combineCompleteness(
+        targetCurrency: String,
+        parts: List<ValuationResult>,
+        currencyScales: Map<String, Int> = emptyMap()
+    ): ValuationResult {
+        val sum = parts.fold(BigDecimal.ZERO) { acc, p -> acc.add(p.convertedTotal) }
+        return combineCompleteness(targetCurrency, sum, parts, currencyScales)
+    }
 }
+

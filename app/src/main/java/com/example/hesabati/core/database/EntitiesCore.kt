@@ -353,7 +353,8 @@ data class OperationExecutionEntity(
         Index("transactionId"),
         Index("allocationKind"),
         Index("advanceId"),
-        Index("collectionId")
+        Index("collectionId"),
+        Index(value = ["allocationKind", "referenceId"])
     ]
 )
 data class TransactionAllocationEntity(
@@ -365,7 +366,34 @@ data class TransactionAllocationEntity(
     val sourceType: FundingSourceType? = null,
     val advanceId: String? = null,
     val collectionId: String? = null,
+    val referenceId: String? = null,
     val amount: BigDecimal,
     val createdAtEpochMs: Long = System.currentTimeMillis()
 )
 
+/**
+ * Durable integrity conflict registry recording migration anomalies, legacy duplicate IDs,
+ * ambiguous gold weights, custody allocation gaps, or unresolvable legacy states so they are
+ * surfaced explicitly to the user and FinancialIntegrityChecker instead of silently mutated.
+ */
+@Entity(
+    tableName = "integrity_conflicts",
+    indices = [
+        Index("conflictType"),
+        Index("isResolved"),
+        Index("tableName"),
+        Index(value = ["tableName", "recordId"])
+    ]
+)
+data class IntegrityConflictEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val conflictType: String,
+    val tableName: String,
+    val recordId: String,
+    val relatedId: String? = null,
+    val descriptionAr: String,
+    val isResolved: Boolean = false,
+    val resolutionNote: String = "",
+    val detectedAtEpochMs: Long = System.currentTimeMillis(),
+    val resolvedAtEpochMs: Long? = null
+)

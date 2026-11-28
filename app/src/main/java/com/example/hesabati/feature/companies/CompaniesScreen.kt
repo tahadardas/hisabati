@@ -37,6 +37,7 @@ import com.example.hesabati.core.database.CustomerImportBatchEntity
 import com.example.hesabati.core.database.ExpenseFundingSplitEntity
 import com.example.hesabati.core.database.IntercompanyFinancingEntity
 import com.example.hesabati.core.database.ReportSnapshotEntity
+import com.example.hesabati.core.database.SettlementEntity
 import com.example.hesabati.core.designsystem.*
 import com.example.hesabati.core.model.*
 import com.example.hesabati.core.money.ArabicTextUtils
@@ -45,6 +46,7 @@ import com.example.hesabati.core.reporting.ArabicPdfGenerator
 import com.example.hesabati.core.reporting.ReportingEngine
 import com.example.hesabati.core.reporting.ShareManager
 import com.example.hesabati.core.reporting.XlsxCsvEngine
+import com.example.hesabati.data.OperationRequestIdentity
 import com.example.hesabati.integration.ContactsImporter
 import com.example.hesabati.viewmodel.CompanyDashboardUi
 import com.example.hesabati.viewmodel.HesabatiUiState
@@ -234,6 +236,7 @@ private fun CompanyDetailScreen(
     var settlingSplit by remember { mutableStateOf<ExpenseFundingSplitEntity?>(null) }
     var approvingIntercompany by remember { mutableStateOf<IntercompanyFinancingEntity?>(null) }
     var settlingIntercompany by remember { mutableStateOf<IntercompanyFinancingEntity?>(null) }
+    var reversingApprovalSettlement by remember { mutableStateOf<SettlementEntity?>(null) }
     var showAddCustomerDialog by remember { mutableStateOf(false) }
     var customerSearch by remember { mutableStateOf("") }
     var importedContactsPreview by remember { mutableStateOf<List<ContactsImporter.DeviceContactCandidate>?>(null) }
@@ -516,9 +519,12 @@ private fun CompanyDetailScreen(
 
             3 -> {
                 // Settlement Center (strictly separates accounting approval vs cash reimbursement + Intercompany)
+                // FIX 25: OTHER_COMPANY_EXCEPTION splits are approved exclusively through activeIntercompany below.
                 val pendingSplits = compSplits.filter {
-                    it.pendingApprovalAmount > BigDecimal.ZERO ||
-                        (it.sourceType == FundingSourceType.PERSONAL_CASH && it.remainingToReimburse > BigDecimal.ZERO)
+                    it.sourceType != FundingSourceType.OTHER_COMPANY_EXCEPTION && (
+                        it.pendingApprovalAmount > BigDecimal.ZERO ||
+                            (it.sourceType == FundingSourceType.PERSONAL_CASH && it.remainingToReimburse > BigDecimal.ZERO)
+                        )
                 }
                 val activeIntercompany = compIntercompany.filter {
                     it.remainingToApprove > BigDecimal.ZERO || it.remainingToSettle > BigDecimal.ZERO
@@ -636,13 +642,32 @@ private fun CompanyDetailScreen(
                         SectionHeader("سجل التسويات المعتمدة (${compSettlements.size})")
                     }
                     items(compSettlements, key = { it.id }) { s ->
+                        val canReverseApproval = !s.isReversed && s.transactionId == null && (
+                            s.settlementType == SettlementType.INTERCOMPANY_APPROVAL ||
+                                s.settlementType == SettlementType.PERSONAL_EXPENSE_APPROVAL
+                            )
                         HesabatiCard {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
                                 Column(Modifier.weight(1f)) {
                                     Text(s.settlementType.labelAr, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                                     Text("المحاسب: ${s.accountantName} • قيد خارجي: ${s.externalEntryNumber.ifBlank { "-" }}", style = MaterialTheme.typography.labelSmall, color = semantic.textSecondary)
                                 }
-                                Text(fmt(s.approvedAmount), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = semantic.income)
+                                Column(horizontalAlignment = Alignment.End) {
+                                    Text(fmt(s.approvedAmount), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = semantic.income)
+                                    if (canReverseApproval) {
+                                        TextButton(
+                                            onClick = { reversingApprovalSettlement = s },
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                            modifier = Modifier.testTag("reverse_approval_${s.id}")
+                                        ) {
+                                            Text("إلغاء الاعتماد", color = semantic.expense, style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -859,14 +884,18 @@ private fun CompanyDetailScreen(
         )
     }
 
-    // Expense Split Approval / Partial Settlement Dialog
+    // Expense Split Approval / Partial Settlement Dialog (FIX 19 & FIX 48)
     settlingSplit?.let { split ->
         val focusManager = LocalFocusManager.current
         var approveAmt by remember(split.id) { mutableStateOf(split.pendingApprovalAmount.stripTrailingZeros().toPlainString()) }
         var accName by remember(split.id) { mutableStateOf(company.primaryAccountantName) }
         var extRef by remember(split.id) { mutableStateOf("") }
+        var requestIdentity by remember(split.id) { mutableStateOf(OperationRequestIdentity()) }
+        var lastAttemptSig by remember(split.id) { mutableStateOf<String?>(null) }
+        var isSubmitting by remember(split.id) { mutableStateOf(false) }
+
         AlertDialog(
-            onDismissRequest = { settlingSplit = null },
+            onDismissRequest = { if (!isSubmitting) settlingSplit = null },
             title = { Text("اعتماد وتسوية مصروف (${split.sourceType.labelAr})") },
             text = {
                 Column(
@@ -887,6 +916,7 @@ private fun CompanyDetailScreen(
                         value = accName,
                         onValueChange = { accName = it },
                         label = { Text("اسم المحاسب المعتمد") },
+                        enabled = !isSubmitting,
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                         keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
                         singleLine = true
@@ -895,6 +925,7 @@ private fun CompanyDetailScreen(
                         value = extRef,
                         onValueChange = { extRef = it },
                         label = { Text("رقم القيد المحاسبي الخارجي (اختياري)") },
+                        enabled = !isSubmitting,
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                         keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
                         singleLine = true
@@ -902,28 +933,63 @@ private fun CompanyDetailScreen(
                 }
             },
             confirmButton = {
-                Button(onClick = {
-                    val bd = approveAmt.toBigDecimalOrNull() ?: BigDecimal.ZERO
-                    viewModel.runSafely(
-                        successMsg = "تم اعتماد التسوية المحاسبية بنجاح",
-                        onResult = { res -> if (res.isSuccess) settlingSplit = null }
-                    ) {
-                        viewModel.repository.settleCompanyExpenseSplit(split.id, bd, accName, extRef)
+                Button(
+                    enabled = !isSubmitting,
+                    onClick = {
+                        val bd = approveAmt.toBigDecimalOrNull() ?: BigDecimal.ZERO
+                        val sig = "${split.id}|${approveAmt.trim()}|${accName.trim()}|${extRef.trim()}"
+                        if (lastAttemptSig != null && lastAttemptSig != sig) {
+                            requestIdentity = OperationRequestIdentity()
+                        }
+                        lastAttemptSig = sig
+                        val identity = requestIdentity
+                        val opKey = "settle_split_${identity.idempotencyKey}"
+                        if (viewModel.isOperationInFlight(opKey)) return@Button
+                        isSubmitting = true
+                        viewModel.runSafely(
+                            successMsg = "تم اعتماد التسوية المحاسبية بنجاح",
+                            operationKey = opKey,
+                            onResult = { res ->
+                                isSubmitting = false
+                                if (res.isSuccess) settlingSplit = null
+                            }
+                        ) {
+                            viewModel.repository.settleCompanyExpenseSplit(
+                                expenseSplitId = split.id,
+                                approveAmount = bd,
+                                accountantName = accName,
+                                externalEntryNumber = extRef,
+                                approvalDateEpochMs = identity.operationDateEpochMs,
+                                idempotencyKey = identity.idempotencyKey
+                            )
+                        }
                     }
-                }) { Text("اعتماد نهائي") }
+                ) {
+                    if (isSubmitting) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
+                        Spacer(Modifier.width(6.dp))
+                        Text("جاري الاعتماد...")
+                    } else {
+                        Text("اعتماد نهائي")
+                    }
+                }
             },
-            dismissButton = { TextButton(onClick = { settlingSplit = null }) { Text("إلغاء") } }
+            dismissButton = { TextButton(enabled = !isSubmitting, onClick = { settlingSplit = null }) { Text("إلغاء") } }
         )
     }
 
-    // Intercompany Financing Approval Dialog
+    // Intercompany Financing Approval Dialog (FIX 19 & FIX 48)
     approvingIntercompany?.let { ic ->
         val focusManager = LocalFocusManager.current
         var amtText by remember(ic.id) { mutableStateOf(ic.remainingToApprove.stripTrailingZeros().toPlainString()) }
         var accName by remember(ic.id) { mutableStateOf(company.primaryAccountantName) }
         var extRef by remember(ic.id) { mutableStateOf("") }
+        var requestIdentity by remember(ic.id) { mutableStateOf(OperationRequestIdentity()) }
+        var lastAttemptSig by remember(ic.id) { mutableStateOf<String?>(null) }
+        var isSubmitting by remember(ic.id) { mutableStateOf(false) }
+
         AlertDialog(
-            onDismissRequest = { approvingIntercompany = null },
+            onDismissRequest = { if (!isSubmitting) approvingIntercompany = null },
             title = { Text("اعتماد تمويل بين الشركات") },
             text = {
                 Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -932,6 +998,7 @@ private fun CompanyDetailScreen(
                         value = accName,
                         onValueChange = { accName = it },
                         label = { Text("اسم المحاسب") },
+                        enabled = !isSubmitting,
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                         keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
                         singleLine = true
@@ -940,6 +1007,7 @@ private fun CompanyDetailScreen(
                         value = extRef,
                         onValueChange = { extRef = it },
                         label = { Text("مرجع القيد الخارجي (اختياري)") },
+                        enabled = !isSubmitting,
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                         keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
                         singleLine = true
@@ -947,21 +1015,52 @@ private fun CompanyDetailScreen(
                 }
             },
             confirmButton = {
-                Button(onClick = {
-                    val bd = amtText.toBigDecimalOrNull() ?: BigDecimal.ZERO
-                    viewModel.runSafely(
-                        successMsg = "تم اعتماد التمويل بين الشركات بنجاح",
-                        onResult = { res -> if (res.isSuccess) approvingIntercompany = null }
-                    ) {
-                        viewModel.repository.approveIntercompanyFinancing(ic.id, bd, accName, extRef)
+                Button(
+                    enabled = !isSubmitting,
+                    onClick = {
+                        val bd = amtText.toBigDecimalOrNull() ?: BigDecimal.ZERO
+                        val sig = "${ic.id}|${amtText.trim()}|${accName.trim()}|${extRef.trim()}"
+                        if (lastAttemptSig != null && lastAttemptSig != sig) {
+                            requestIdentity = OperationRequestIdentity()
+                        }
+                        lastAttemptSig = sig
+                        val identity = requestIdentity
+                        val opKey = "approve_ic_${identity.idempotencyKey}"
+                        if (viewModel.isOperationInFlight(opKey)) return@Button
+                        isSubmitting = true
+                        viewModel.runSafely(
+                            successMsg = "تم اعتماد التمويل بين الشركات بنجاح",
+                            operationKey = opKey,
+                            onResult = { res ->
+                                isSubmitting = false
+                                if (res.isSuccess) approvingIntercompany = null
+                            }
+                        ) {
+                            viewModel.repository.approveIntercompanyFinancing(
+                                financingId = ic.id,
+                                approveAmount = bd,
+                                accountantName = accName,
+                                externalEntryNumber = extRef,
+                                approvalDateEpochMs = identity.operationDateEpochMs,
+                                idempotencyKey = identity.idempotencyKey
+                            )
+                        }
                     }
-                }) { Text("اعتماد") }
+                ) {
+                    if (isSubmitting) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
+                        Spacer(Modifier.width(6.dp))
+                        Text("جاري الاعتماد...")
+                    } else {
+                        Text("اعتماد")
+                    }
+                }
             },
-            dismissButton = { TextButton(onClick = { approvingIntercompany = null }) { Text("إلغاء") } }
+            dismissButton = { TextButton(enabled = !isSubmitting, onClick = { approvingIntercompany = null }) { Text("إلغاء") } }
         )
     }
 
-    // Intercompany Cash Settlement Dialog
+    // Intercompany Cash Settlement Dialog (FIX 19 & FIX 48)
     settlingIntercompany?.let { ic ->
         val icWallets = uiState.wallets.filter { it.wallet.defaultCurrencyCode.equals(ic.currencyCode, ignoreCase = true) }
         var amtText by remember(ic.id) { mutableStateOf(ic.remainingToSettle.stripTrailingZeros().toPlainString()) }
@@ -969,8 +1068,12 @@ private fun CompanyDetailScreen(
         var creditorWalletId by remember(ic.id) { mutableStateOf(icWallets.firstOrNull()?.wallet?.id.orEmpty()) }
         var debtorSource by remember(ic.id) { mutableStateOf(FundingSourceType.COMPANY_ADVANCE) }
         var notes by remember(ic.id) { mutableStateOf("") }
+        var requestIdentity by remember(ic.id) { mutableStateOf(OperationRequestIdentity()) }
+        var lastAttemptSig by remember(ic.id) { mutableStateOf<String?>(null) }
+        var isSubmitting by remember(ic.id) { mutableStateOf(false) }
+
         AlertDialog(
-            onDismissRequest = { settlingIntercompany = null },
+            onDismissRequest = { if (!isSubmitting) settlingIntercompany = null },
             title = { Text("تسوية نقدية بين الشركتين") },
             text = {
                 Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -994,6 +1097,7 @@ private fun CompanyDetailScreen(
                         value = notes,
                         onValueChange = { notes = it },
                         label = { Text("ملاحظات التسوية (اختياري)") },
+                        enabled = !isSubmitting,
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -1001,12 +1105,25 @@ private fun CompanyDetailScreen(
             },
             confirmButton = {
                 Button(
-                    enabled = debtorWalletId.isNotBlank() && creditorWalletId.isNotBlank(),
+                    enabled = !isSubmitting && debtorWalletId.isNotBlank() && creditorWalletId.isNotBlank(),
                     onClick = {
                         val bd = amtText.toBigDecimalOrNull() ?: BigDecimal.ZERO
+                        val sig = "${ic.id}|${amtText.trim()}|$debtorWalletId|$creditorWalletId|${debtorSource.name}|${notes.trim()}"
+                        if (lastAttemptSig != null && lastAttemptSig != sig) {
+                            requestIdentity = OperationRequestIdentity()
+                        }
+                        lastAttemptSig = sig
+                        val identity = requestIdentity
+                        val opKey = "settle_ic_${identity.idempotencyKey}"
+                        if (viewModel.isOperationInFlight(opKey)) return@Button
+                        isSubmitting = true
                         viewModel.runSafely(
                             successMsg = "تم ترحيل التسوية النقدية بين الشركتين بنجاح",
-                            onResult = { res -> if (res.isSuccess) settlingIntercompany = null }
+                            operationKey = opKey,
+                            onResult = { res ->
+                                isSubmitting = false
+                                if (res.isSuccess) settlingIntercompany = null
+                            }
                         ) {
                             viewModel.repository.settleIntercompanyFinancing(
                                 financingId = ic.id,
@@ -1014,13 +1131,85 @@ private fun CompanyDetailScreen(
                                 creditorWalletId = creditorWalletId,
                                 debtorSourceType = debtorSource,
                                 amount = bd,
-                                notes = notes
+                                notes = notes,
+                                dateEpochMs = identity.operationDateEpochMs,
+                                idempotencyKey = identity.idempotencyKey
                             )
                         }
                     }
-                ) { Text("ترحيل التسوية") }
+                ) {
+                    if (isSubmitting) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
+                        Spacer(Modifier.width(6.dp))
+                        Text("جاري الترحيل...")
+                    } else {
+                        Text("ترحيل التسوية")
+                    }
+                }
             },
-            dismissButton = { TextButton(onClick = { settlingIntercompany = null }) { Text("إلغاء") } }
+            dismissButton = { TextButton(enabled = !isSubmitting, onClick = { settlingIntercompany = null }) { Text("إلغاء") } }
+        )
+    }
+
+    // FIX 24: Reverse Non-Transactional Approval Dialog (Intercompany / Personal-Funded)
+    reversingApprovalSettlement?.let { st ->
+        var revReason by remember(st.id) { mutableStateOf("") }
+        var revIdentity by remember(st.id) { mutableStateOf(OperationRequestIdentity()) }
+        var lastRevSig by remember(st.id) { mutableStateOf<String?>(null) }
+        var isReversing by remember(st.id) { mutableStateOf(false) }
+
+        AlertDialog(
+            onDismissRequest = { if (!isReversing) reversingApprovalSettlement = null },
+            title = { Text("إلغاء اعتماد محاسبي") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "سيتم إلغاء الاعتماد المحاسبي فقط وإعادة المبلغ إلى المتبقي للاعتماد دون المساس بأي أرصدة نقدية، وتوثيق ذلك في سجل التدقيق.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    OutlinedTextField(
+                        value = revReason,
+                        onValueChange = { revReason = it },
+                        label = { Text("سبب إلغاء الاعتماد (إلزامي)") },
+                        enabled = !isReversing,
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !isReversing && revReason.trim().isNotBlank(),
+                    onClick = {
+                        val reasonClean = revReason.trim()
+                        val sig = "${st.id}|$reasonClean"
+                        if (lastRevSig != null && lastRevSig != sig) {
+                            revIdentity = OperationRequestIdentity()
+                        }
+                        lastRevSig = sig
+                        val key = revIdentity.idempotencyKey
+                        isReversing = true
+                        val callback: (Result<Unit>) -> Unit = { res ->
+                            isReversing = false
+                            if (res.isSuccess) reversingApprovalSettlement = null
+                        }
+                        if (st.settlementType == SettlementType.INTERCOMPANY_APPROVAL) {
+                            viewModel.reverseIntercompanyApproval(st.id, reasonClean, key, callback)
+                        } else {
+                            viewModel.reversePersonalExpenseApproval(st.id, reasonClean, key, callback)
+                        }
+                    }
+                ) {
+                    if (isReversing) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
+                        Spacer(Modifier.width(6.dp))
+                        Text("جاري الإلغاء...")
+                    } else {
+                        Text("تأكيد إلغاء الاعتماد")
+                    }
+                }
+            },
+            dismissButton = { TextButton(enabled = !isReversing, onClick = { reversingApprovalSettlement = null }) { Text("إلغاء") } }
         )
     }
 

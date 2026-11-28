@@ -35,7 +35,9 @@ data class TransactionEntryDraft(
     val fxBoughtCurrency: String = "",
     val fxBoughtAmount: String = "",
     val fxCommission: String = "",
-    val savedAtEpochMs: Long = System.currentTimeMillis()
+    val savedAtEpochMs: Long = System.currentTimeMillis(),
+    val operationIdempotencyKey: String = "",
+    val operationDateEpochMs: Long = 0L
 ) {
     fun toTransactionType(): TransactionType =
         runCatching { TransactionType.valueOf(transactionTypeName) }.getOrDefault(TransactionType.PERSONAL_EXPENSE)
@@ -94,7 +96,9 @@ data class TransactionEntryDraft(
             "fxc" to fxBoughtCurrency,
             "fxa" to fxBoughtAmount,
             "fxm" to fxCommission,
-            "ts" to savedAtEpochMs.toString()
+            "ts" to savedAtEpochMs.toString(),
+            "ik" to operationIdempotencyKey,
+            "od" to operationDateEpochMs.toString()
         )
         return entries.joinToString("\n") { (k, v) -> "$k=${escape(v)}" }
     }
@@ -161,7 +165,9 @@ data class TransactionEntryDraft(
                 fxBoughtCurrency = map["fxc"] ?: "",
                 fxBoughtAmount = map["fxa"] ?: "",
                 fxCommission = map["fxm"] ?: "",
-                savedAtEpochMs = map["ts"]?.toLongOrNull() ?: 0L
+                savedAtEpochMs = map["ts"]?.toLongOrNull() ?: 0L,
+                operationIdempotencyKey = map["ik"] ?: "",
+                operationDateEpochMs = map["od"]?.toLongOrNull() ?: 0L
             )
             return draft.takeIf { it.hasMeaningfulContent() }
         }

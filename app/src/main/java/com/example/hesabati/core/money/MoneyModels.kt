@@ -150,9 +150,9 @@ data class ExchangeRate(
         id = "${id}_inv",
         fromCurrency = toCurrency,
         toCurrency = fromCurrency,
-        rate = BigDecimal.ONE.divide(rate, 8, RoundingMode.HALF_UP),
-        buyRate = sellRate?.let { if (it > BigDecimal.ZERO) BigDecimal.ONE.divide(it, 8, RoundingMode.HALF_UP) else null },
-        sellRate = buyRate?.let { if (it > BigDecimal.ZERO) BigDecimal.ONE.divide(it, 8, RoundingMode.HALF_UP) else null },
+        rate = BigDecimal.ONE.divide(rate, Money.MONEY_MATH_CONTEXT),
+        buyRate = sellRate?.let { if (it > BigDecimal.ZERO) BigDecimal.ONE.divide(it, Money.MONEY_MATH_CONTEXT) else null },
+        sellRate = buyRate?.let { if (it > BigDecimal.ZERO) BigDecimal.ONE.divide(it, Money.MONEY_MATH_CONTEXT) else null },
         effectiveDateEpochMs = effectiveDateEpochMs,
         sourceNote = sourceNote,
         createdAtEpochMs = createdAtEpochMs
@@ -338,6 +338,20 @@ object IsoCurrencies {
     private val scaleMap: Map<String, Int> = defaultCurrencies.associate { it.code to it.decimalPlaces }
 
     fun defaultScale(code: String): Int = scaleMap[code.uppercase(Locale.ROOT)] ?: 2
+
+    fun resolveScale(code: String, customScales: Map<String, Int> = emptyMap()): Int {
+        val normalized = code.trim().uppercase(Locale.ROOT)
+        return (customScales[normalized] ?: defaultScale(normalized)).coerceIn(0, 6)
+    }
+
+    fun round(amount: BigDecimal, scale: Int): BigDecimal {
+        return amount.setScale(scale.coerceIn(0, 6), RoundingMode.HALF_UP)
+    }
+
+    fun round(amount: BigDecimal, code: String, customScales: Map<String, Int> = emptyMap()): BigDecimal {
+        val scale = resolveScale(code, customScales)
+        return amount.setScale(scale, RoundingMode.HALF_UP)
+    }
 
     fun find(code: String): CurrencyDef? = defaultCurrencies.firstOrNull { it.code.equals(code, ignoreCase = true) }
 }

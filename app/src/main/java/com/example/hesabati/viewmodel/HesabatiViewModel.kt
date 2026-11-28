@@ -170,7 +170,9 @@ data class HesabatiUiState(
     val savedDraft: TransactionEntryDraft? = null,
     val operationState: OperationState = OperationState.Idle,
     val integrityReport: FinancialIntegrityChecker.IntegrityReport? = null,
+    val integrityConflicts: List<IntegrityConflictEntity> = emptyList(),
     val isRunningIntegrityCheck: Boolean = false,
+    val inFlightOperationKeys: Set<String> = emptySet(),
     val snackbarMessage: String? = null
 ) {
     fun getSourceBalance(walletId: String, ownerId: String, sourceType: FundingSourceType, currencyCode: String): BigDecimal {
@@ -189,8 +191,15 @@ class HesabatiViewModel(
     private val _operationState = MutableStateFlow<OperationState>(OperationState.Idle)
     private val _integrityReport = MutableStateFlow<FinancialIntegrityChecker.IntegrityReport?>(null)
     private val _isRunningIntegrityCheck = MutableStateFlow(false)
+    // FIX 47: Atomic Single-Flight Operation Guard (synchronously checked BEFORE launching coroutine)
+    private val activeOperationKeysLock = Any()
+    private val activeOperationKeys = mutableSetOf<String>()
+    private val _inFlightOperationKeys = MutableStateFlow<Set<String>>(emptySet())
     private val draftMutex = Mutex()
     private var draftOperationJob: Job? = null
+
+    fun isOperationInFlight(operationKey: String): Boolean =
+        synchronized(activeOperationKeysLock) { operationKey in activeOperationKeys }
 
     private val coreBundle = combine(
         securityManager.preferencesFlow,
@@ -200,7 +209,7 @@ class HesabatiViewModel(
         repository.walletAllowedOwners
     ) { prefs, owners, companies, wallets, walletOwners ->
         CoreBundle(prefs, owners, companies, wallets, walletOwners)
-    }
+    }.distinctUntilChanged()
 
     private val ledgerBundle = combine(
         repository.transactions,
@@ -210,7 +219,7 @@ class HesabatiViewModel(
         repository.fiscalYears
     ) { txs, lines, currencies, rates, fys ->
         LedgerBundle(txs, lines, currencies, rates, fys)
-    }
+    }.distinctUntilChanged()
 
     private val profBundle = combine(
         repository.customers,
@@ -220,7 +229,7 @@ class HesabatiViewModel(
         repository.companyExpenses
     ) { customers, links, advances, collections, compExpenses ->
         ProfBundle(customers, links, advances, collections, compExpenses)
-    }
+    }.distinctUntilChanged()
 
     private val profBundle2 = combine(
         repository.expenseSplits,
@@ -230,7 +239,7 @@ class HesabatiViewModel(
         repository.obligations
     ) { splits, handovers, settlements, cats, obs ->
         ProfBundle2(splits, handovers, settlements, cats, obs)
-    }
+    }.distinctUntilChanged()
 
     private val wealthBundle = combine(
         repository.budgets,
@@ -240,7 +249,7 @@ class HesabatiViewModel(
         repository.goldDisposals
     ) { budgets, goals, projects, lots, disposals ->
         WealthBundle(budgets, goals, projects, lots, disposals)
-    }
+    }.distinctUntilChanged()
 
     private val systemBundle = combine(
         repository.goldPrices,
@@ -250,7 +259,7 @@ class HesabatiViewModel(
         repository.reportSnapshots
     ) { goldPrices, debts, recs, dailyClosings, reports ->
         SystemBundle(goldPrices, debts, recs, dailyClosings, reports)
-    }
+    }.distinctUntilChanged()
 
     private val extraBundle = combine(
         repository.yearClosings,
@@ -264,7 +273,7 @@ class HesabatiViewModel(
         ) { dp, icf, ics -> Triple(dp, icf, ics) }
     ) { ycs, logs, backups, favs, extraTriple ->
         ExtraBundle(ycs, logs, backups, favs, extraTriple.first, extraTriple.second, extraTriple.third)
-    }
+    }.distinctUntilChanged()
 
     private val computedStateFlow: Flow<HesabatiUiState> = combine(
         combine(coreBundle, ledgerBundle, profBundle) { a, b, c -> Triple(a, b, c) },
@@ -276,16 +285,26 @@ class HesabatiViewModel(
         )
     }
         .flowOn(Dispatchers.Default)
+        .distinctUntilChanged()
 
     private val transientStateFlow = combine(
-        _snackbar,
-        _isUnlockedSession,
-        _operationState,
-        _integrityReport,
-        _isRunningIntegrityCheck
-    ) { snackbar, unlocked, opState, integrity, runningIntegrity ->
-        TransientUiState(snackbar, unlocked, opState, integrity, runningIntegrity)
-    }
+        combine(_snackbar, _isUnlockedSession, _operationState) { snackbar, unlocked, opState ->
+            Triple(snackbar, unlocked, opState)
+        },
+        combine(_integrityReport, _isRunningIntegrityCheck, _inFlightOperationKeys, repository.integrityConflicts) { report, running, inFlight, conflicts ->
+            Quad(report, running, inFlight, conflicts)
+        }
+    ) { a, b ->
+        TransientUiState(
+            snackbar = a.first,
+            unlocked = a.second,
+            operationState = a.third,
+            integrityReport = b.first,
+            isRunningIntegrityCheck = b.second,
+            inFlightOperationKeys = b.third,
+            integrityConflicts = b.fourth
+        )
+    }.distinctUntilChanged()
 
     // Fast outer combine: snackbar, unlock, operation state, and integrity checks NEVER trigger full ledger recomputation
     val uiState: StateFlow<HesabatiUiState> = combine(
@@ -296,7 +315,9 @@ class HesabatiViewModel(
             isLocked = base.prefs.pinEnabled && !transient.unlocked,
             operationState = transient.operationState,
             integrityReport = transient.integrityReport,
+            integrityConflicts = transient.integrityConflicts,
             isRunningIntegrityCheck = transient.isRunningIntegrityCheck,
+            inFlightOperationKeys = transient.inFlightOperationKeys,
             snackbarMessage = transient.snackbar
         )
     }
@@ -484,21 +505,39 @@ class HesabatiViewModel(
         )
         val goldAssetValueEval = goldSummary.estimatedMarketValue ?: goldSummary.totalCostBasis
 
-        // Multi-currency PERSONAL_RECEIVABLE_FROM_COMPANY across ALL companies & ALL currencies (Phase 03 #15!)
+        // FIX 40: Derive Personal Receivables & Liabilities strictly from the Double-Entry Ledger!
+        // Includes historical legacy company-typed debts that were posted into personal ledger accounts
+        // (LOAN_RECEIVABLE / DEBT_PAYABLE) without ever double-counting DebtEntity + Ledger balances.
         val compReceivablesByCur = linkedMapOf<String, BigDecimal>()
-        draftLines.filter { it.accountRole == AccountRole.PERSONAL_RECEIVABLE_FROM_COMPANY }.forEach { l ->
+        val loanReceivablesByCur = linkedMapOf<String, BigDecimal>()
+        val debtPayablesByCur = linkedMapOf<String, BigDecimal>()
+
+        for (l in draftLines) {
             val cur = l.currencyCode.uppercase()
-            compReceivablesByCur[cur] = (compReceivablesByCur[cur] ?: BigDecimal.ZERO).add(l.debit).subtract(l.credit)
+            when (l.accountRole) {
+                AccountRole.PERSONAL_RECEIVABLE_FROM_COMPANY -> {
+                    compReceivablesByCur[cur] = (compReceivablesByCur[cur] ?: BigDecimal.ZERO)
+                        .add(l.debit).subtract(l.credit)
+                }
+                AccountRole.LOAN_RECEIVABLE -> {
+                    if (l.ownerId == PERSONAL_OWNER_ID) {
+                        loanReceivablesByCur[cur] = (loanReceivablesByCur[cur] ?: BigDecimal.ZERO)
+                            .add(l.debit).subtract(l.credit)
+                    }
+                }
+                AccountRole.DEBT_PAYABLE -> {
+                    if (l.ownerId == PERSONAL_OWNER_ID) {
+                        debtPayablesByCur[cur] = (debtPayablesByCur[cur] ?: BigDecimal.ZERO)
+                            .add(l.credit).subtract(l.debit)
+                    }
+                }
+                else -> Unit
+            }
         }
         val positiveCompReceivablesByCur = compReceivablesByCur.filterValues { it > BigDecimal.ZERO }
-
-        val personalDebtReceivablesByCur = linkedMapOf<String, BigDecimal>()
-        sys.debts.filter { !it.isReversed && it.direction == DebtDirection.LENT && it.status != DebtStatus.PAID }.forEach { d ->
-            val cur = d.currencyCode.uppercase()
-            personalDebtReceivablesByCur[cur] = (personalDebtReceivablesByCur[cur] ?: BigDecimal.ZERO).add(d.remainingAmount)
-        }
+        val positiveLoanReceivablesByCur = loanReceivablesByCur.filterValues { it > BigDecimal.ZERO }
         val totalReceivablesByCur = linkedMapOf<String, BigDecimal>()
-        personalDebtReceivablesByCur.forEach { (cur, amt) ->
+        positiveLoanReceivablesByCur.forEach { (cur, amt) ->
             totalReceivablesByCur[cur] = (totalReceivablesByCur[cur] ?: BigDecimal.ZERO).add(amt)
         }
         positiveCompReceivablesByCur.forEach { (cur, amt) ->
@@ -506,11 +545,7 @@ class HesabatiViewModel(
         }
         val receivablesEval = evalMap(totalReceivablesByCur)
 
-        val liabilitiesByCur = linkedMapOf<String, BigDecimal>()
-        sys.debts.filter { !it.isReversed && it.direction == DebtDirection.BORROWED && it.status != DebtStatus.PAID }.forEach { d ->
-            val cur = d.currencyCode.uppercase()
-            liabilitiesByCur[cur] = (liabilitiesByCur[cur] ?: BigDecimal.ZERO).add(d.remainingAmount)
-        }
+        val liabilitiesByCur = debtPayablesByCur.filterValues { it > BigDecimal.ZERO }
         val liabilitiesEval = evalMap(liabilitiesByCur)
 
         val netWorthEval = personalCashEval.add(goldAssetValueEval).add(receivablesEval).subtract(liabilitiesEval)
@@ -722,15 +757,31 @@ class HesabatiViewModel(
     fun lockSession() { _isUnlockedSession.value = false }
 
     /**
-     * Typed, cancellation-safe async executor with explicit OperationState classification
-     * and Main-thread callback so UI sheets can stay open and preserve form state on error.
+     * FIX 47: Typed, cancellation-safe async executor with an atomic Single-Flight Operation Guard.
+     * Reserves [operationKey] synchronously BEFORE launching the coroutine so concurrent/double-tap
+     * submissions for the same key are rejected without starting a duplicate coroutine or mutating
+     * the first operation's state. Always releases the reservation inside `finally`.
      */
     fun runSafely(
         successMsg: String? = null,
         loadingLabel: String = "جاري الحفظ...",
+        operationKey: String? = null,
         onResult: ((Result<Unit>) -> Unit)? = null,
         block: suspend () -> Unit
     ) {
+        if (operationKey != null) {
+            val acquired = synchronized(activeOperationKeysLock) {
+                if (operationKey in activeOperationKeys) {
+                    false
+                } else {
+                    activeOperationKeys.add(operationKey)
+                    _inFlightOperationKeys.value = activeOperationKeys.toSet()
+                    true
+                }
+            }
+            if (!acquired) return
+        }
+
         viewModelScope.launch(Dispatchers.IO) {
             _operationState.value = OperationState.Loading(loadingLabel)
             try {
@@ -753,6 +804,7 @@ class HesabatiViewModel(
                     is IllegalArgumentException -> OperationState.ValidationError(msg)
                     is AccountingException -> OperationState.AccountingError(msg)
                     is BackupException -> OperationState.BackupError(msg)
+                    is StaleDatabaseGenerationException -> OperationState.DatabaseError(msg)
                     is SQLiteException -> OperationState.DatabaseError("خطأ في قاعدة البيانات المحلية: $msg")
                     else -> OperationState.DatabaseError(msg)
                 }
@@ -760,20 +812,43 @@ class HesabatiViewModel(
                 if (onResult != null) {
                     withContext(Dispatchers.Main) { onResult(Result.failure(e)) }
                 }
+            } finally {
+                if (operationKey != null) {
+                    synchronized(activeOperationKeysLock) {
+                        activeOperationKeys.remove(operationKey)
+                        _inFlightOperationKeys.value = activeOperationKeys.toSet()
+                    }
+                }
             }
         }
     }
 
     fun runFinancialIntegrityCheck() {
+        val opKey = "integrity_audit"
+        val acquired = synchronized(activeOperationKeysLock) {
+            if (opKey in activeOperationKeys) false
+            else {
+                activeOperationKeys.add(opKey)
+                _inFlightOperationKeys.value = activeOperationKeys.toSet()
+                true
+            }
+        }
+        if (!acquired) return
+
         viewModelScope.launch(Dispatchers.IO) {
             _isRunningIntegrityCheck.value = true
             try {
                 val report = repository.runIntegrityAudit()
                 _integrityReport.value = report
-                _snackbar.value = if (report.isHealthy) {
-                    "فحص السلامة: جميع القواعد المحاسبية سليمة (${report.passedChecks}/${report.totalChecks})"
-                } else {
-                    "فحص السلامة: تم اكتشاف ${report.criticalCount} مشكلة حرجة و ${report.warningCount} تنبيه"
+                _snackbar.value = when (report.status) {
+                    FinancialIntegrityChecker.AuditStatus.HEALTHY ->
+                        "فحص السلامة: جميع القواعد المحاسبية سليمة (${report.passedChecks}/${report.executedChecks})"
+                    FinancialIntegrityChecker.AuditStatus.HEALTHY_WITH_WARNINGS ->
+                        "فحص السلامة: سليم مع ${report.warningCount} تحذير يتطلب المراجعة (${report.passedChecks}/${report.executedChecks})"
+                    FinancialIntegrityChecker.AuditStatus.CRITICAL_ERRORS ->
+                        "فحص السلامة: تم اكتشاف ${report.criticalCount} مشكلة حرجة و ${report.warningCount} تنبيه"
+                    FinancialIntegrityChecker.AuditStatus.INCOMPLETE_AUDIT ->
+                        "فحص السلامة غير مكتمل — تعذر التحقق من جميع القواعد المحاسبية"
                 }
             } catch (ce: CancellationException) {
                 throw ce
@@ -781,6 +856,10 @@ class HesabatiViewModel(
                 _snackbar.value = e.message ?: "تعذر إتمام فحص سلامة البيانات"
             } finally {
                 _isRunningIntegrityCheck.value = false
+                synchronized(activeOperationKeysLock) {
+                    activeOperationKeys.remove(opKey)
+                    _inFlightOperationKeys.value = activeOperationKeys.toSet()
+                }
             }
         }
     }
@@ -848,14 +927,68 @@ class HesabatiViewModel(
     }
 
     fun setBackupSafUri(uri: String?) = runSafely(
-        if (uri != null) "تم ربط مجلد/ملف التصدير الخارجي للنسخ الاحتياطي" else "تم إلغاء ربط المسار الخارجي"
+        if (uri != null) "تم ربط مجلد التصدير الخارجي للنسخ الاحتياطي التلقائي" else "تم إلغاء ربط مجلد التصدير الخارجي"
     ) {
         securityManager.setBackupSafUri(uri)
+        securityManager.setBackupSafLastError(null)
+    }
+
+    fun closeFiscalYearWithBackup(
+        fiscalYearId: String,
+        fiscalYearLabel: String,
+        recoveryPassphrase: String,
+        onResult: ((Result<Unit>) -> Unit)? = null
+    ) = runSafely(
+        successMsg = "تم إنشاء النسخة الموثّقة وإغلاق $fiscalYearLabel وفتح السنة المالية الجديدة بنجاح",
+        loadingLabel = "جاري التدقيق والنسخ الاحتياطي وإغلاق السنة...",
+        operationKey = "close_fy_$fiscalYearId",
+        onResult = onResult
+    ) {
+        repository.closeFiscalYearWithBackup(
+            fiscalYearId = fiscalYearId,
+            recoveryPassphrase = recoveryPassphrase,
+            backupEngine = backupEngine
+        )
+    }
+
+    fun reverseIntercompanyApproval(
+        settlementId: String,
+        reason: String,
+        idempotencyKey: String,
+        onResult: ((Result<Unit>) -> Unit)? = null
+    ) = runSafely(
+        successMsg = "تم إلغاء اعتماد التمويل بين الشركات وتحديث الرصيد غير المعتمد بنجاح",
+        operationKey = "rev_ic_app_$idempotencyKey",
+        onResult = onResult
+    ) {
+        repository.reverseIntercompanyApproval(
+            settlementId = settlementId,
+            reason = reason,
+            idempotencyKey = idempotencyKey
+        )
+    }
+
+    fun reversePersonalExpenseApproval(
+        settlementId: String,
+        reason: String,
+        idempotencyKey: String,
+        onResult: ((Result<Unit>) -> Unit)? = null
+    ) = runSafely(
+        successMsg = "تم إلغاء الاعتماد المحاسبي للمصروف الشخصي بنجاح",
+        operationKey = "rev_pers_app_$idempotencyKey",
+        onResult = onResult
+    ) {
+        repository.reversePersonalExpenseApproval(
+            settlementId = settlementId,
+            reason = reason,
+            idempotencyKey = idempotencyKey
+        )
     }
 
     fun restoreBackupFromUri(uri: Uri, passphrase: String, onRestored: () -> Unit) = runSafely(
         successMsg = "تم استعادة النسخة الاحتياطية والتحقق من سلامتها بنجاح",
         loadingLabel = "جاري فحص واستعادة النسخة الاحتياطية...",
+        operationKey = "restore_backup",
         onResult = { res -> if (res.isSuccess) onRestored() }
     ) {
         backupEngine.restoreFromUri(uri, passphrase)
@@ -973,7 +1106,9 @@ class HesabatiViewModel(
         val unlocked: Boolean,
         val operationState: OperationState,
         val integrityReport: FinancialIntegrityChecker.IntegrityReport?,
-        val isRunningIntegrityCheck: Boolean
+        val isRunningIntegrityCheck: Boolean,
+        val inFlightOperationKeys: Set<String>,
+        val integrityConflicts: List<IntegrityConflictEntity>
     )
     private data class CoreBundle(
         val prefs: AppPreferencesState,

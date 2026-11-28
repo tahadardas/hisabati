@@ -52,9 +52,10 @@ class HesabatiRepositoryRobolectricTest {
         val wallet = repo.createWallet("الجيب المشترك", WalletType.POCKET_CASH, WalletAccessMode.SHARED, "SYP", listOf(PERSONAL_OWNER_ID))
         val company = repo.createCompany("شركة النور", "NOR", "SYP", "محاسب النور", "+963999111222")
 
-        // Idempotency guard: calling twice with same key creates ONLY ONE transaction
-        val tx1 = repo.postCompanyAdvance(company.id, wallet.id, bd("10000"), "SYP", "سلفة أولى", idempotencyKey = "IDEM_ADV_1")
-        val tx1Dup = repo.postCompanyAdvance(company.id, wallet.id, bd("10000"), "SYP", "سلفة أولى", idempotencyKey = "IDEM_ADV_1")
+        // Idempotency guard: calling twice with same key & identical payload creates ONLY ONE transaction
+        val advDate = System.currentTimeMillis()
+        val tx1 = repo.postCompanyAdvance(company.id, wallet.id, bd("10000"), "SYP", "سلفة أولى", dateEpochMs = advDate, idempotencyKey = "IDEM_ADV_1")
+        val tx1Dup = repo.postCompanyAdvance(company.id, wallet.id, bd("10000"), "SYP", "سلفة أولى", dateEpochMs = advDate, idempotencyKey = "IDEM_ADV_1")
         assertEquals(tx1.id, tx1Dup.id)
 
         // Expense 3,000 from Advance
@@ -115,12 +116,20 @@ class HesabatiRepositoryRobolectricTest {
         val splitId = repo.expenseSplits.first().first().id
         val currentFy = db.coreAdminDao().getOpenFiscalYear()!!
 
-        // Close Fiscal Year
-        repo.closeFiscalYear(currentFy.id, "/backups/pre_close.hesabati-backup")
+        // Close Fiscal Year (FIX 02/32 requires an actual existing non-empty backup file on disk)
+        val preCloseBackup = java.io.File.createTempFile("pre_close_", ".hesabati-backup").apply {
+            writeBytes("HESABATI_TEST_BACKUP_FILE".toByteArray())
+            deleteOnExit()
+        }
+        val preCloseBackup2 = java.io.File.createTempFile("pre_close_2_", ".hesabati-backup").apply {
+            writeBytes("HESABATI_TEST_BACKUP_FILE_2".toByteArray())
+            deleteOnExit()
+        }
+        repo.closeFiscalYear(currentFy.id, preCloseBackup.absolutePath)
 
         // Second closing of SAME fiscal year MUST fail (Idempotency guard!)
         try {
-            repo.closeFiscalYear(currentFy.id, "/backups/pre_close_2.hesabati-backup")
+            repo.closeFiscalYear(currentFy.id, preCloseBackup2.absolutePath)
             fail("Expected AccountingException on double fiscal year closing")
         } catch (_: AccountingException) { /* expected */ }
 
@@ -133,7 +142,11 @@ class HesabatiRepositoryRobolectricTest {
         assertEquals(0, BigDecimal.ZERO.compareTo(LedgerBalanceCalculator.computeAccountBalance(AccountRole.PERSONAL_EXPENSE, PERSONAL_OWNER_ID, "USD", afterLines)))
 
         // Prior-year unsettled company expense can be approved seamlessly in the NEW open fiscal year!
-        repo.settleCompanyExpenseSplit(splitId, bd("150"), "محاسب الشرق", "NEW-YR-SET-1")
+        val nextFy = db.coreAdminDao().getOpenFiscalYear()!!
+        repo.settleCompanyExpenseSplit(
+            splitId, bd("150"), "محاسب الشرق", "NEW-YR-SET-1",
+            approvalDateEpochMs = nextFy.startDateEpochMs + 86_400_000L
+        )
         val finalLines = repo.getAllPostedLinesSnapshot().map { it.toDraft() }
         assertTrue(JournalValidator.isTrialBalanceBalanced(finalLines))
         assertEquals(0, BigDecimal.ZERO.compareTo(LedgerBalanceCalculator.computeAccountBalance(AccountRole.PENDING_ADVANCE_EXPENSE, company.ownerId, "USD", finalLines)))
@@ -416,10 +429,12 @@ class HesabatiRepositoryRobolectricTest {
             personalWalletId = wallet.id,
             amount = bd("80"),
             currencyCode = "USD",
-            description = "استرداد مصاريف الضيافة"
+            description = "استرداد مصاريف الضيافة",
+            approveIfUnapproved = true
         )
         val personalCompExpAfter = db.professionalDao().getCompanyExpenseByTransactionId(personalExpTx.id)!!
         val personalSplitsAfter = db.professionalDao().getSplitsForExpense(personalCompExp.id)
+        assertEquals(0, BigDecimal.ZERO.compareTo(personalSplitsAfter.first().remainingToReimburse))
         assertEquals(0, BigDecimal.ZERO.compareTo(personalCompExpAfter.unapprovedAmount))
         assertEquals(0, BigDecimal.ZERO.compareTo(personalSplitsAfter.first().pendingSettlementAmount))
 
@@ -444,10 +459,43 @@ class HesabatiRepositoryRobolectricTest {
         assertEquals(0, bd("150").compareTo(ledgerRemainingAdvCash))
 
         // 4. Multi-lot gold sale with non-divisible proceeds (3 lots x 1g, sold for 100.00 -> zero rounding drift!)
-        repo.postGoldPurchase(wallet.id, bd("1"), bd("25"), BigDecimal.ZERO, "USD", "21K", "ليرة 1")
-        repo.postGoldPurchase(wallet.id, bd("1"), bd("25"), BigDecimal.ZERO, "USD", "21K", "ليرة 2")
-        repo.postGoldPurchase(wallet.id, bd("1"), bd("25"), BigDecimal.ZERO, "USD", "21K", "ليرة 3")
-        repo.postGoldSale(wallet.id, bd("3"), bd("100"), "USD", "21K", "بيع 3 غرام")
+        repo.postGoldPurchase(
+            personalWalletId = wallet.id,
+            label = "ليرة 1",
+            assetType = GoldAssetType.GOLD_COIN,
+            karat = bd("21"),
+            grossWeightGrams = bd("1"),
+            purchasePrice = bd("25"),
+            currencyCode = "USD",
+            isDivisible = true
+        )
+        repo.postGoldPurchase(
+            personalWalletId = wallet.id,
+            label = "ليرة 2",
+            assetType = GoldAssetType.GOLD_COIN,
+            karat = bd("21"),
+            grossWeightGrams = bd("1"),
+            purchasePrice = bd("25"),
+            currencyCode = "USD",
+            isDivisible = true
+        )
+        repo.postGoldPurchase(
+            personalWalletId = wallet.id,
+            label = "ليرة 3",
+            assetType = GoldAssetType.GOLD_COIN,
+            karat = bd("21"),
+            grossWeightGrams = bd("1"),
+            purchasePrice = bd("25"),
+            currencyCode = "USD",
+            isDivisible = true
+        )
+        repo.postGoldSale(
+            personalWalletId = wallet.id,
+            sellGrossWeightGrams = bd("3"),
+            saleProceeds = bd("100"),
+            currencyCode = "USD",
+            notes = "بيع 3 غرام"
+        )
 
         // 5. Ledger-based opening cash calculation for future timestamp reflects current 150 USD advance cash
         val futureEpoch = System.currentTimeMillis() + 86_400_000L
@@ -457,7 +505,7 @@ class HesabatiRepositoryRobolectricTest {
 
         // 6. Update company accountant & build isolated WhatsApp transaction voucher
         repo.updateCompanyAccountant(company.id, "الأستاذ سامي", "+963911223344")
-        val updatedComp = db.professionalDao().getCompanyById(company.id)!!
+        val updatedComp = db.coreAdminDao().getCompanyById(company.id)!!
         assertEquals("الأستاذ سامي", updatedComp.primaryAccountantName)
         assertEquals("+963911223344", updatedComp.primaryAccountantWhatsapp)
 

@@ -33,6 +33,7 @@ import com.example.hesabati.core.money.MoneyFormatter
 import com.example.hesabati.core.smart.GoldValuationEngine
 import com.example.hesabati.core.smart.SmartSalaryAllocationEngine
 import com.example.hesabati.data.LedgerPostingService
+import com.example.hesabati.data.OperationRequestIdentity
 import com.example.hesabati.viewmodel.HesabatiUiState
 import com.example.hesabati.viewmodel.HesabatiViewModel
 import java.math.BigDecimal
@@ -871,10 +872,13 @@ private fun GoldPortfolioTab(
         var price by remember { mutableStateOf("") }
         var crafting by remember { mutableStateOf("0") }
         var isDivisible by remember { mutableStateOf(assetType.divisibleByDefault) }
-        val buyIdempotencyKey = remember { UUID.randomUUID().toString() }
+        var buyIdentity by remember { mutableStateOf(OperationRequestIdentity()) }
+        var lastBuySig by remember { mutableStateOf<String?>(null) }
+        var isBuying by remember { mutableStateOf(false) }
         var savingsWarnMsg by remember { mutableStateOf<String?>(null) }
 
         fun submitGoldBuy(allowReleaseSavings: Boolean) {
+            if (isBuying) return
             val matchingWallet = uiState.wallets.firstOrNull {
                 it.wallet.defaultCurrencyCode.equals(buyCur, ignoreCase = true)
             }?.wallet
@@ -887,9 +891,20 @@ private fun GoldPortfolioTab(
             val p = price.toBigDecimalOrNull() ?: BigDecimal.ZERO
             val c = crafting.toBigDecimalOrNull() ?: BigDecimal.ZERO
             val k = karat.toBigDecimalOrNull() ?: BigDecimal(24)
+            val sig = listOf(matchingWallet.id, label.trim(), assetType.name, k, w, nw, p, c, buyCur.uppercase(), isDivisible).joinToString("|")
+            if (lastBuySig != null && lastBuySig != sig) {
+                buyIdentity = OperationRequestIdentity()
+            }
+            lastBuySig = sig
+            val identity = buyIdentity
+            val opKey = "gold_buy_${identity.idempotencyKey}"
+            if (viewModel.isOperationInFlight(opKey)) return
+            isBuying = true
             viewModel.runSafely(
                 successMsg = "تم تسجيل شراء الذهب كأصل استثماري",
+                operationKey = opKey,
                 onResult = { res ->
+                    isBuying = false
                     if (res.isSuccess) {
                         showBuyDialog = false
                     } else {
@@ -911,7 +926,8 @@ private fun GoldPortfolioTab(
                     craftingFee = c,
                     commission = BigDecimal.ZERO,
                     currencyCode = buyCur,
-                    idempotencyKey = buyIdempotencyKey,
+                    dateEpochMs = identity.operationDateEpochMs,
+                    idempotencyKey = identity.idempotencyKey,
                     isDivisible = isDivisible,
                     allowAutoReleaseSavings = allowReleaseSavings
                 )
@@ -919,7 +935,7 @@ private fun GoldPortfolioTab(
         }
 
         AlertDialog(
-            onDismissRequest = { showBuyDialog = false },
+            onDismissRequest = { if (!isBuying) showBuyDialog = false },
             title = { Text("شراء مقتنى ذهبي") },
             text = {
                 val focusManager = LocalFocusManager.current
@@ -928,6 +944,7 @@ private fun GoldPortfolioTab(
                         value = label,
                         onValueChange = { label = it },
                         label = { Text("الوصف (سبيكة 10غ، ليرة...)") },
+                        enabled = !isBuying,
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                         keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) })
@@ -947,6 +964,7 @@ private fun GoldPortfolioTab(
                         value = weight,
                         onValueChange = { weight = it },
                         label = { Text("الوزن الإجمالي بالغرام") },
+                        enabled = !isBuying,
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Next),
                         keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) })
@@ -955,12 +973,13 @@ private fun GoldPortfolioTab(
                         value = nonGoldWeight,
                         onValueChange = { nonGoldWeight = it },
                         label = { Text("وزن الإضافات/الفصوص غير الذهبية (غ - اختياري)") },
+                        enabled = !isBuying,
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Next),
                         keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) })
                     )
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = isDivisible, onCheckedChange = { isDivisible = it })
+                        Checkbox(checked = isDivisible, onCheckedChange = { isDivisible = it }, enabled = !isBuying)
                         Text("قابل للتجزئة عند البيع (أزل التحديد للقطع/الليرات الكاملة)", style = MaterialTheme.typography.bodySmall)
                     }
                     AmountFieldWithCalculator(price, { price = it }, "ثمن الشراء", buyCur, imeAction = ImeAction.Next)
@@ -968,9 +987,17 @@ private fun GoldPortfolioTab(
                 }
             },
             confirmButton = {
-                Button(onClick = { submitGoldBuy(allowReleaseSavings = false) }) { Text("تأكيد الشراء") }
+                Button(enabled = !isBuying, onClick = { submitGoldBuy(allowReleaseSavings = false) }) {
+                    if (isBuying) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
+                        Spacer(Modifier.width(6.dp))
+                        Text("جاري الشراء...")
+                    } else {
+                        Text("تأكيد الشراء")
+                    }
+                }
             },
-            dismissButton = { TextButton(onClick = { showBuyDialog = false }) { Text("إلغاء") } }
+            dismissButton = { TextButton(enabled = !isBuying, onClick = { showBuyDialog = false }) { Text("إلغاء") } }
         )
 
         savingsWarnMsg?.let { msg ->
@@ -979,7 +1006,7 @@ private fun GoldPortfolioTab(
                 title = { Text("حماية أموال المدخرات") },
                 text = { Text("$msg\n\nهل تريد تحرير الجزء الناقص من المدخرات وإتمام شراء الذهب؟") },
                 confirmButton = {
-                    Button(onClick = {
+                    Button(enabled = !isBuying, onClick = {
                         savingsWarnMsg = null
                         submitGoldBuy(allowReleaseSavings = true)
                     }) { Text("تحرير وإتمام الشراء") }
@@ -997,13 +1024,16 @@ private fun GoldPortfolioTab(
         var sellGrams by remember { mutableStateOf("") }
         var proceeds by remember { mutableStateOf("") }
         var manualFxRate by remember { mutableStateOf("") }
+        var sellIdentity by remember { mutableStateOf(OperationRequestIdentity()) }
+        var lastSellSig by remember { mutableStateOf<String?>(null) }
+        var isSelling by remember { mutableStateOf(false) }
 
         val targetLot = activeSellLots.firstOrNull { it.id == selectedLotId }
         val acqCur = if (method == GoldDisposalMethod.SPECIFIC_LOT) targetLot?.currencyCode else activeSellLots.firstOrNull()?.currencyCode
         val needsFx = acqCur != null && !acqCur.equals(sellCur, ignoreCase = true)
 
         AlertDialog(
-            onDismissRequest = { showSellDialog = false },
+            onDismissRequest = { if (!isSelling) showSellDialog = false },
             title = { Text("بيع ذهب") },
             text = {
                 val focusManager = LocalFocusManager.current
@@ -1042,6 +1072,7 @@ private fun GoldPortfolioTab(
                         value = sellGrams,
                         onValueChange = { sellGrams = it },
                         label = { Text("الوزن المباع بالغرام") },
+                        enabled = !isSelling,
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Next),
                         keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) })
@@ -1057,6 +1088,7 @@ private fun GoldPortfolioTab(
                             value = manualFxRate,
                             onValueChange = { manualFxRate = it },
                             label = { Text("سعر الصرف: 1 $acqCur = كم $sellCur (اختياري)") },
+                            enabled = !isSelling,
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Done),
                             keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() })
@@ -1065,35 +1097,62 @@ private fun GoldPortfolioTab(
                 }
             },
             confirmButton = {
-                Button(onClick = {
-                    val matchingWallet = uiState.wallets.firstOrNull {
-                        it.wallet.defaultCurrencyCode.equals(sellCur, ignoreCase = true)
-                    }?.wallet
-                    if (matchingWallet == null) {
-                        viewModel.showMessage("لا توجد محفظة بعملة $sellCur لاستلام مبلغ بيع الذهب. أنشئ محفظة بعملة $sellCur أولاً.")
-                        return@Button
+                Button(
+                    enabled = !isSelling,
+                    onClick = {
+                        val matchingWallet = uiState.wallets.firstOrNull {
+                            it.wallet.defaultCurrencyCode.equals(sellCur, ignoreCase = true)
+                        }?.wallet
+                        if (matchingWallet == null) {
+                            viewModel.showMessage("لا توجد محفظة بعملة $sellCur لاستلام مبلغ بيع الذهب. أنشئ محفظة بعملة $sellCur أولاً.")
+                            return@Button
+                        }
+                        val g = sellGrams.toBigDecimalOrNull() ?: BigDecimal.ZERO
+                        val pr = proceeds.toBigDecimalOrNull() ?: BigDecimal.ZERO
+                        val fx = manualFxRate.toBigDecimalOrNull()?.takeIf { it > BigDecimal.ZERO }
+                        val lotArg = if (method == GoldDisposalMethod.SPECIFIC_LOT) selectedLotId.ifBlank { null } else null
+                        val sig = listOf(matchingWallet.id, method.name, lotArg.orEmpty(), sellCur.uppercase(), g, pr, acqCur.orEmpty(), fx?.toPlainString().orEmpty()).joinToString("|")
+                        if (lastSellSig != null && lastSellSig != sig) {
+                            sellIdentity = OperationRequestIdentity()
+                        }
+                        lastSellSig = sig
+                        val identity = sellIdentity
+                        val opKey = "gold_sell_${identity.idempotencyKey}"
+                        if (viewModel.isOperationInFlight(opKey)) return@Button
+                        isSelling = true
+                        viewModel.runSafely(
+                            successMsg = "تم تسجيل بيع الذهب وحساب الربح/الخسارة المحققة",
+                            operationKey = opKey,
+                            onResult = { res ->
+                                isSelling = false
+                                if (res.isSuccess) showSellDialog = false
+                            }
+                        ) {
+                            viewModel.repository.postGoldSale(
+                                personalWalletId = matchingWallet.id,
+                                sellGrossWeightGrams = g,
+                                saleProceeds = pr,
+                                currencyCode = sellCur,
+                                method = method,
+                                specificLotId = lotArg,
+                                dateEpochMs = identity.operationDateEpochMs,
+                                idempotencyKey = identity.idempotencyKey,
+                                acquisitionCurrencyCode = acqCur,
+                                manualFxRateToProceeds = fx
+                            )
+                        }
                     }
-                    val g = sellGrams.toBigDecimalOrNull() ?: BigDecimal.ZERO
-                    val pr = proceeds.toBigDecimalOrNull() ?: BigDecimal.ZERO
-                    val fx = manualFxRate.toBigDecimalOrNull()?.takeIf { it > BigDecimal.ZERO }
-                    viewModel.runSafely(
-                        successMsg = "تم تسجيل بيع الذهب وحساب الربح/الخسارة المحققة",
-                        onResult = { res -> if (res.isSuccess) showSellDialog = false }
-                    ) {
-                        viewModel.repository.postGoldSale(
-                            personalWalletId = matchingWallet.id,
-                            sellGrossWeightGrams = g,
-                            saleProceeds = pr,
-                            currencyCode = sellCur,
-                            method = method,
-                            specificLotId = if (method == GoldDisposalMethod.SPECIFIC_LOT) selectedLotId.ifBlank { null } else null,
-                            acquisitionCurrencyCode = acqCur,
-                            manualFxRateToProceeds = fx
-                        )
+                ) {
+                    if (isSelling) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
+                        Spacer(Modifier.width(6.dp))
+                        Text("جاري البيع...")
+                    } else {
+                        Text("تأكيد البيع")
                     }
-                }) { Text("تأكيد البيع") }
+                }
             },
-            dismissButton = { TextButton(onClick = { showSellDialog = false }) { Text("إلغاء") } }
+            dismissButton = { TextButton(enabled = !isSelling, onClick = { showSellDialog = false }) { Text("إلغاء") } }
         )
     }
 

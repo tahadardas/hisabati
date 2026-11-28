@@ -7,11 +7,10 @@ import com.example.hesabati.core.accounting.FinancialIntegrityChecker
 import com.example.hesabati.core.accounting.JournalEntryDraft
 import com.example.hesabati.core.accounting.JournalLineDraft
 import com.example.hesabati.core.accounting.JournalValidator
-import com.example.hesabati.core.accounting.PERSONAL_OWNER_ID
 import com.example.hesabati.core.accounting.PostingCommand
 import com.example.hesabati.core.database.*
 import com.example.hesabati.core.model.FiscalYearStatus
-import com.example.hesabati.core.model.FundingSourceType
+import com.example.hesabati.core.model.TransactionStatus
 import java.io.File
 import java.math.BigDecimal
 import java.time.Instant
@@ -20,8 +19,11 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 /**
- * Handles Daily Closing, Reopening, Fiscal Year Closing, and Cash Reconciliation
- * with strict accounting invariants and integrity pre-checks.
+ * Handles Daily Closing and Fiscal Year Closing with strict accounting invariants:
+ * - Daily Closing ALWAYS computes opening/closing summaries & as-of-date pending items from DB (FIX 34).
+ * - Finalized Daily Closings are strictly immutable — reopening is prohibited by policy (FIX 34).
+ * - Fiscal Year Closing requires a verified encrypted backup, runs full integrity audit inside lock (FIX 02 & 32),
+ *   and closes temporary accounts preserving BOTH original & historical functional currencies (FIX 33).
  */
 internal class ClosingService(
     private val db: HesabatiDatabase,
@@ -32,12 +34,16 @@ internal class ClosingService(
     private val postingService: LedgerPostingService
 ) {
 
+    /**
+     * Finalizes a Daily Closing strictly computing all figures from the authoritative DB state (FIX 34).
+     * Caller-supplied summary/count parameters are ignored to guarantee UI snapshots can never spoof closing figures.
+     */
     suspend fun saveDailyClosing(
         scopeKey: String,
         dateKey: String,
-        openingSummary: String = "",
-        closingSummary: String = "",
-        pendingCount: Int = -1
+        @Suppress("UNUSED_PARAMETER") openingSummary: String = "",
+        @Suppress("UNUSED_PARAMETER") closingSummary: String = "",
+        @Suppress("UNUSED_PARAMETER") pendingCount: Int = -1
     ): DailyClosingEntity {
         val parsedDate = try {
             LocalDate.parse(dateKey, DateTimeFormatter.ISO_LOCAL_DATE)
@@ -56,17 +62,16 @@ internal class ClosingService(
             throw AccountingException("تم إغلاق يوم $dateKey لنطاق ($scopeKey) مسبقاً — يمنع الكتابة فوق إغلاق نهائي")
         }
 
-        // Compute real opening/closing summaries & pending items from ledger when caller leaves defaults blank
-        val resolvedOpening = if (openingSummary.isNotBlank()) openingSummary else computeBalanceSummaryBefore(scopeKey, dayStartMs)
-        val resolvedClosing = if (closingSummary.isNotBlank()) closingSummary else computeBalanceSummaryBefore(scopeKey, nextDayStartMs)
-        val resolvedPending = if (pendingCount >= 0) pendingCount else computePendingItemsCount(scopeKey)
+        // FIX 34: ALWAYS compute opening/closing summaries & as-of-date pending count strictly from DB
+        val resolvedOpening = computeBalanceSummaryBefore(scopeKey, dayStartMs)
+        val resolvedClosing = computeBalanceSummaryBefore(scopeKey, nextDayStartMs)
+        val resolvedPending = computePendingItemsCountAsOf(scopeKey, nextDayStartMs)
 
         val entity = (existing?.copy(
             openingBalanceSummary = resolvedOpening,
             closingBalanceSummary = resolvedClosing,
             pendingItemsCount = resolvedPending,
             isFinalized = true,
-            reopenedReason = null,
             closedAtEpochMs = System.currentTimeMillis()
         )) ?: DailyClosingEntity(
             scopeKey = scopeKey,
@@ -82,72 +87,47 @@ internal class ClosingService(
                 action = "DAILY_CLOSING",
                 entityType = "CLOSING",
                 entityId = entity.id,
-                summary = "إغلاق يومي نهائي ($dateKey) للنطاق $scopeKey — معلقات: $resolvedPending"
+                summary = "إغلاق يومي نهائي ($dateKey) للنطاق $scopeKey — افتتاحي: $resolvedOpening | ختامي: $resolvedClosing | معلقات: $resolvedPending"
             )
         )
         return entity
     }
 
+    /**
+     * FIX 34: Reopening a finalized daily closing is strictly prohibited by accounting immutability policy.
+     * Historical records with `reopenedReason` remain readable in DB/UI for audit history.
+     */
     suspend fun reopenDailyClosing(
         scopeKey: String,
         dateKey: String,
         reason: String
     ): DailyClosingEntity {
-        val cleanReason = reason.trim()
-        if (cleanReason.isBlank()) {
-            throw AccountingException("سبب إعادة فتح اليوم مطلوب للتوثيق في سجل التدقيق")
-        }
-        val parsedDate = try {
-            LocalDate.parse(dateKey, DateTimeFormatter.ISO_LOCAL_DATE)
-        } catch (e: Exception) {
-            throw AccountingException("صيغة تاريخ الإغلاق غير صالحة ($dateKey)")
-        }
-        val dayStartMs = parsedDate.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
-        postingService.requireOpenFiscalYear(dayStartMs)
-
-        val existing = closingDao.getDailyClosing(scopeKey, dateKey)
-            ?: throw AccountingException("لا يوجد إغلاق يومي مسجل بتاريخ $dateKey للنطاق $scopeKey")
-        if (!existing.isFinalized) {
-            throw AccountingException("يوم $dateKey مفتوح بالفعل")
-        }
-
-        val reopened = existing.copy(
-            isFinalized = false,
-            reopenedReason = cleanReason
+        throw AccountingException(
+            "إعادة فتح اليوم المغلق ($dateKey / $scopeKey) متوقفة وفق سياسة السلامة المحاسبية — استخدم قيداً عكسياً أو تصحيحياً في يوم مفتوح"
         )
-        closingDao.upsertDailyClosing(reopened)
-        adminDao.insertAuditLog(
-            AuditLogEntity(
-                action = "REOPEN_DAILY_CLOSING",
-                entityType = "CLOSING",
-                entityId = reopened.id,
-                summary = "إعادة فتح اليوم ($dateKey / $scopeKey) — السبب: $cleanReason"
-            )
-        )
-        return reopened
     }
 
     /**
-     * Idempotent Fiscal Year Closing inside a single unified database.
-     * - Runs full FinancialIntegrityChecker audit (blocks if any CRITICAL violation exists).
+     * Idempotent Fiscal Year Closing inside a single unified database (FIX 02, 32, 33).
+     * - Requires a verified existing pre-closing encrypted backup file (no bypass flag).
+     * - Runs full FinancialIntegrityChecker audit inside the held maintenance lock (blocks on CRITICAL or INCOMPLETE_AUDIT).
      * - Verifies trial balance is balanced.
-     * - Closes ONLY temporary Revenue/Expense accounts into Retained Earnings using TransactionType.YEAR_CLOSING.
+     * - Closes ONLY temporary Revenue/Expense accounts into Retained Earnings preserving BOTH original currency
+     *   AND historical functional currency amounts (never revaluing historical functional entries at today's rate).
+     * - Verifies post-closing invariants (temporary accounts net zero, balanced functional trial balance, permanent accounts preserved).
      * - Marks current FY CLOSED and opens next FY.
      */
     suspend fun closeFiscalYear(
         fiscalYearId: String,
         preClosingBackupPath: String,
-        verifyBackupFileExists: Boolean = false,
         commitClosingJournal: suspend (JournalEntryDraft) -> FinancialTransactionEntity
     ): YearClosingEntity {
         if (preClosingBackupPath.isBlank()) {
-            throw AccountingException("يجب إنشاء نسخة احتياطية مشفرة قبل إغلاق السنة المالية")
+            throw AccountingException("يجب إنشاء نسخة احتياطية مشفرة والتحقق منها قبل إغلاق السنة المالية")
         }
-        if (verifyBackupFileExists) {
-            val f = File(preClosingBackupPath)
-            if (!f.exists() || f.length() <= 0L) {
-                throw AccountingException("ملف النسخة الاحتياطية قبل الإغلاق غير موجود أو فارغ")
-            }
+        val backupFile = File(preClosingBackupPath)
+        if (!backupFile.exists() || !backupFile.isFile || backupFile.length() <= 0L) {
+            throw AccountingException("ملف النسخة الاحتياطية قبل الإغلاق غير موجود أو فارغ — تم إيقاف إغلاق السنة المالية")
         }
 
         closingDao.getYearClosingByFiscalYear(fiscalYearId)?.let {
@@ -158,12 +138,15 @@ internal class ClosingService(
             throw AccountingException("السنة المالية مغلقة مسبقاً")
         }
 
-        // Pre-closing full integrity check
-        val auditReport = FinancialIntegrityChecker.runFullAudit(db)
+        // Pre-closing full integrity check (FIX 02 & FIX 32 — locked path avoids re-acquiring coordinator Mutex)
+        val auditReport = FinancialIntegrityChecker.runFullAuditLocked(db)
+        if (auditReport.status == FinancialIntegrityChecker.AuditStatus.INCOMPLETE_AUDIT) {
+            throw AccountingException("تعذر إغلاق السنة المالية لأن فحص السلامة المحاسبية لم يكتمل بشكل سليم")
+        }
         if (auditReport.criticalCount > 0) {
-            val firstIssue = auditReport.issues.first { it.severity == FinancialIntegrityChecker.IssueSeverity.CRITICAL }
+            val firstIssue = auditReport.issues.first { it.severity == FinancialIntegrityChecker.IntegritySeverity.CRITICAL }
             throw AccountingException(
-                "تعذر إغلاق السنة المالية لوجود ${auditReport.criticalCount} مشكلة حرجة في سلامة البيانات: ${firstIssue.titleAr} (${firstIssue.detailsAr})"
+                "تعذر إغلاق السنة المالية لوجود ${auditReport.criticalCount} مشكلة حرجة في سلامة البيانات: ${firstIssue.category} (${firstIssue.descriptionAr})"
             )
         }
 
@@ -172,56 +155,84 @@ internal class ClosingService(
             throw AccountingException("ميزان المراجعة غير متوازن — يجب معالجة التباين قبل الإغلاق السنوي")
         }
 
-        // Close temporary accounts (REVENUE & EXPENSE) into RETAINED_EARNINGS per owner + currency
+        // FIX 33: Close temporary accounts preserving BOTH original currency AND historical functional currency amounts
+        data class TempGroupKey(
+            val ownerId: String,
+            val role: AccountRole,
+            val origCurrency: String,
+            val funcCurrency: String
+        )
+        data class RetainedKey(
+            val ownerId: String,
+            val origCurrency: String,
+            val funcCurrency: String
+        )
+
         val tempLines = yearLines.filter { !it.accountRole.accountType.isPermanent }
-        val grouped = tempLines.groupBy { Triple(it.ownerId, it.currencyCode.uppercase(), it.accountRole) }
-        val closingJournalLines = mutableListOf<JournalLineDraft>()
-        val netByOwnerCurrency = mutableMapOf<Pair<String, String>, BigDecimal>()
-
-        for ((key, list) in grouped) {
-            val (ownerId, currency, role) = key
-            val dr = list.fold(BigDecimal.ZERO) { acc, l -> acc.add(l.debit) }
-            val cr = list.fold(BigDecimal.ZERO) { acc, l -> acc.add(l.credit) }
-            val net = dr.subtract(cr) // positive = debit balance (expense), negative = credit balance (revenue)
-            if (net.compareTo(BigDecimal.ZERO) == 0) continue
-
-            if (net > BigDecimal.ZERO) {
-                closingJournalLines += JournalLineDraft(
-                    accountId = role.accountId(ownerId), accountRole = role, ownerId = ownerId,
-                    currencyCode = currency, credit = net, functionalCurrencyCode = currency, functionalCredit = net,
-                    memo = "إقفال حساب مؤقت نهاية ${fy.label}"
-                )
-            } else {
-                val absNet = net.abs()
-                closingJournalLines += JournalLineDraft(
-                    accountId = role.accountId(ownerId), accountRole = role, ownerId = ownerId,
-                    currencyCode = currency, debit = absNet, functionalCurrencyCode = currency, functionalDebit = absNet,
-                    memo = "إقفال حساب مؤقت نهاية ${fy.label}"
-                )
-            }
-            val ocKey = ownerId to currency
-            netByOwnerCurrency[ocKey] = (netByOwnerCurrency[ocKey] ?: BigDecimal.ZERO).add(net)
+        val grouped = tempLines.groupBy {
+            TempGroupKey(
+                ownerId = it.ownerId,
+                role = it.accountRole,
+                origCurrency = it.currencyCode.trim().uppercase(),
+                funcCurrency = it.functionalCurrencyCode.trim().uppercase()
+            )
         }
 
-        for ((ocKey, netDrMinusCr) in netByOwnerCurrency) {
-            if (netDrMinusCr.compareTo(BigDecimal.ZERO) == 0) continue
-            val (ownerId, currency) = ocKey
-            if (netDrMinusCr > BigDecimal.ZERO) {
-                closingJournalLines += JournalLineDraft(
-                    accountId = AccountRole.RETAINED_EARNINGS.accountId(ownerId),
-                    accountRole = AccountRole.RETAINED_EARNINGS, ownerId = ownerId,
-                    currencyCode = currency, debit = netDrMinusCr, functionalCurrencyCode = currency, functionalDebit = netDrMinusCr,
-                    memo = "ترحيل صافي النتيجة إلى الأرباح المرحلة (${fy.label})"
-                )
-            } else {
-                val profit = netDrMinusCr.abs()
-                closingJournalLines += JournalLineDraft(
-                    accountId = AccountRole.RETAINED_EARNINGS.accountId(ownerId),
-                    accountRole = AccountRole.RETAINED_EARNINGS, ownerId = ownerId,
-                    currencyCode = currency, credit = profit, functionalCurrencyCode = currency, functionalCredit = profit,
-                    memo = "ترحيل صافي النتيجة إلى الأرباح المرحلة (${fy.label})"
-                )
-            }
+        val closingJournalLines = mutableListOf<JournalLineDraft>()
+        val retainedOrigAccum = linkedMapOf<RetainedKey, BigDecimal>()
+        val retainedFuncAccum = linkedMapOf<RetainedKey, BigDecimal>()
+
+        for ((key, list) in grouped) {
+            val netOrig = list.fold(BigDecimal.ZERO) { acc, l -> acc.add(l.debit).subtract(l.credit) }
+            val netFunc = list.fold(BigDecimal.ZERO) { acc, l -> acc.add(l.functionalDebit).subtract(l.functionalCredit) }
+            if (netOrig.compareTo(BigDecimal.ZERO) == 0 && netFunc.compareTo(BigDecimal.ZERO) == 0) continue
+
+            val origDebit = if (netOrig < BigDecimal.ZERO) netOrig.abs() else BigDecimal.ZERO
+            val origCredit = if (netOrig > BigDecimal.ZERO) netOrig else BigDecimal.ZERO
+            val funcDebit = if (netFunc < BigDecimal.ZERO) netFunc.abs() else BigDecimal.ZERO
+            val funcCredit = if (netFunc > BigDecimal.ZERO) netFunc else BigDecimal.ZERO
+
+            closingJournalLines += JournalLineDraft(
+                accountId = key.role.accountId(key.ownerId),
+                accountRole = key.role,
+                ownerId = key.ownerId,
+                currencyCode = key.origCurrency,
+                debit = origDebit,
+                credit = origCredit,
+                functionalCurrencyCode = key.funcCurrency,
+                functionalDebit = funcDebit,
+                functionalCredit = funcCredit,
+                memo = "إقفال حساب مؤقت نهاية ${fy.label}"
+            )
+
+            val rKey = RetainedKey(key.ownerId, key.origCurrency, key.funcCurrency)
+            retainedOrigAccum[rKey] = (retainedOrigAccum[rKey] ?: BigDecimal.ZERO).add(netOrig)
+            retainedFuncAccum[rKey] = (retainedFuncAccum[rKey] ?: BigDecimal.ZERO).add(netFunc)
+        }
+
+        for (rKey in (retainedOrigAccum.keys + retainedFuncAccum.keys)) {
+            val netOrig = retainedOrigAccum[rKey] ?: BigDecimal.ZERO
+            val netFunc = retainedFuncAccum[rKey] ?: BigDecimal.ZERO
+            if (netOrig.compareTo(BigDecimal.ZERO) == 0 && netFunc.compareTo(BigDecimal.ZERO) == 0) continue
+
+            // Offsetting line to RETAINED_EARNINGS: if temp net was debit (>0), Retained Earnings is debited; else credited
+            val origDebit = if (netOrig > BigDecimal.ZERO) netOrig else BigDecimal.ZERO
+            val origCredit = if (netOrig < BigDecimal.ZERO) netOrig.abs() else BigDecimal.ZERO
+            val funcDebit = if (netFunc > BigDecimal.ZERO) netFunc else BigDecimal.ZERO
+            val funcCredit = if (netFunc < BigDecimal.ZERO) netFunc.abs() else BigDecimal.ZERO
+
+            closingJournalLines += JournalLineDraft(
+                accountId = AccountRole.RETAINED_EARNINGS.accountId(rKey.ownerId),
+                accountRole = AccountRole.RETAINED_EARNINGS,
+                ownerId = rKey.ownerId,
+                currencyCode = rKey.origCurrency,
+                debit = origDebit,
+                credit = origCredit,
+                functionalCurrencyCode = rKey.funcCurrency,
+                functionalDebit = funcDebit,
+                functionalCredit = funcCredit,
+                memo = "ترحيل صافي النتيجة إلى الأرباح المرحلة (${fy.label})"
+            )
         }
 
         if (closingJournalLines.size >= 2) {
@@ -235,6 +246,31 @@ internal class ClosingService(
                 )
             )
             commitClosingJournal(closingDraft)
+        }
+
+        // FIX 33: Post-closing invariant verification inside the transaction
+        val postYearLines = ledgerDao.getPostedJournalLinesForYear(fiscalYearId).map { it.toDraft() }
+        if (!JournalValidator.isTrialBalanceBalanced(postYearLines)) {
+            throw AccountingException("فشل التحقق بعد الإغلاق: ميزان المراجعة الوظيفي للسنة المالية غير متوازن")
+        }
+        val postTempGroups = postYearLines
+            .filter { !it.accountRole.accountType.isPermanent }
+            .groupBy {
+                TempGroupKey(
+                    ownerId = it.ownerId,
+                    role = it.accountRole,
+                    origCurrency = it.currencyCode.trim().uppercase(),
+                    funcCurrency = it.functionalCurrencyCode.trim().uppercase()
+                )
+            }
+        for ((key, lines) in postTempGroups) {
+            val remOrig = lines.fold(BigDecimal.ZERO) { a, l -> a.add(l.debit).subtract(l.credit) }
+            val remFunc = lines.fold(BigDecimal.ZERO) { a, l -> a.add(l.functionalDebit).subtract(l.functionalCredit) }
+            if (remOrig.compareTo(BigDecimal.ZERO) != 0 || remFunc.compareTo(BigDecimal.ZERO) != 0) {
+                throw AccountingException(
+                    "فشل التحقق بعد الإغلاق: الحساب المؤقت (${key.role.name}/${key.origCurrency}) لم يصبح صفراً (أصلي=$remOrig، وظيفي=$remFunc)"
+                )
+            }
         }
 
         val now = System.currentTimeMillis()
@@ -298,20 +334,28 @@ internal class ClosingService(
         }
     }
 
-    private suspend fun computePendingItemsCount(scopeKey: String): Int {
+    /**
+     * Computes as-of-date pending items strictly for operations occurring on or before the closing date (FIX 34).
+     */
+    private suspend fun computePendingItemsCountAsOf(scopeKey: String, beforeEpochMs: Long): Int {
         val expenses = profDao.getAllCompanyExpensesOnce()
         val collections = profDao.getAllCollectionsOnce()
         val txs = ledgerDao.getAllTransactionsOnce()
-        val reversedIds = txs.filter { it.status == com.example.hesabati.core.model.TransactionStatus.REVERSED }.map { it.id }.toSet()
+        val reversedIds = txs.filter { it.status == TransactionStatus.REVERSED }.map { it.id }.toSet()
 
         val activeExpenses = expenses.filter {
-            it.transactionId !in reversedIds && (scopeKey == "ALL" || it.companyId == scopeKey)
+            it.transactionId !in reversedIds &&
+                it.expenseDateEpochMs < beforeEpochMs &&
+                (scopeKey == "ALL" || it.companyId == scopeKey)
         }
         val activeCollections = collections.filter {
-            it.transactionId !in reversedIds && (scopeKey == "ALL" || it.companyId == scopeKey)
+            it.transactionId !in reversedIds &&
+                it.collectedAtEpochMs < beforeEpochMs &&
+                (scopeKey == "ALL" || it.companyId == scopeKey)
         }
         val unapprovedCount = activeExpenses.count { it.unapprovedAmount > BigDecimal.ZERO }
         val undeliveredCount = activeCollections.count { it.remainingCash > BigDecimal.ZERO }
         return unapprovedCount + undeliveredCount
     }
 }
+

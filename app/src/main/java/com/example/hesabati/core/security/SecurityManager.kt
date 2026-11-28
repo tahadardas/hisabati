@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.Serializable
 import java.security.KeyStore
 import java.security.SecureRandom
 import javax.crypto.Cipher
@@ -50,10 +51,24 @@ data class AppPreferencesState(
     val dailyBackupEnabled: Boolean = true,
     val hasAutoBackupPassphrase: Boolean = false,
     val backupSafUri: String = "",
+    val backupSafLastError: String = "",
     val lockScreenHideNotificationDetails: Boolean = true,
     val userFullName: String = "",
     val userNationalId: String = "",
     val savedTransactionDraftRaw: String = ""
+)
+
+@Serializable
+data class FinancialPreferencesSnapshot(
+    val evaluationCurrency: String = "USD",
+    val userFullName: String = "",
+    val userNationalId: String = "",
+    val useArabicDigits: Boolean = false,
+    val darkMode: Boolean = false,
+    val dailyBackupEnabled: Boolean = true,
+    val dailyReminderHour: Int = 20,
+    val lastCurrencyCode: String = "USD",
+    val onboardingCompleted: Boolean = true
 )
 
 /**
@@ -87,6 +102,7 @@ class SecurityManager(private val context: Context) {
         private val KEY_WRAPPED_DB_PASS = stringPreferencesKey("wrapped_db_pass_v1")
         private val KEY_WRAPPED_AUTO_BACKUP_PASS = stringPreferencesKey("wrapped_auto_backup_pass_v1")
         private val KEY_BACKUP_SAF_URI = stringPreferencesKey("backup_saf_uri_v1")
+        private val KEY_BACKUP_SAF_LAST_ERROR = stringPreferencesKey("backup_saf_last_error_v1")
         private val KEY_PIN_HASH = stringPreferencesKey("pin_hash_v1")
         private val KEY_PIN_SALT = stringPreferencesKey("pin_salt_v1")
         private val KEY_ONBOARDING_DONE = booleanPreferencesKey("onboarding_done")
@@ -133,11 +149,46 @@ class SecurityManager(private val context: Context) {
             dailyBackupEnabled = p[KEY_DAILY_BACKUP] ?: true,
             hasAutoBackupPassphrase = !p[KEY_WRAPPED_AUTO_BACKUP_PASS].isNullOrBlank(),
             backupSafUri = decryptFieldSafe(p[KEY_BACKUP_SAF_URI]),
+            backupSafLastError = p[KEY_BACKUP_SAF_LAST_ERROR] ?: "",
             lockScreenHideNotificationDetails = p[KEY_LOCK_NOTIF_PRIVACY] ?: true,
             userFullName = decryptFieldSafe(p[KEY_USER_FULL_NAME]),
             userNationalId = decryptFieldSafe(p[KEY_USER_NATIONAL_ID]),
             savedTransactionDraftRaw = decryptFieldSafe(p[KEY_TRANSACTION_DRAFT])
         )
+    }
+
+    /**
+     * Checks whether a SQLCipher passphrase is already persisted without auto-generating a new one.
+     * Used during startup recovery (FIX 09) so an interrupted restore never gets overwritten with a fresh key.
+     */
+    suspend fun hasStoredDatabasePassphrase(): Boolean = keyMutex.withLock {
+        !dataStore.data.first()[KEY_WRAPPED_DB_PASS].isNullOrBlank()
+    }
+
+    /**
+     * Retrieves the existing 32-byte SQLCipher key if stored, or null if none exists. Never generates a new key.
+     */
+    suspend fun getExistingDatabasePassphraseOrNull(): ByteArray? = keyMutex.withLock {
+        val existingWrapped = dataStore.data.first()[KEY_WRAPPED_DB_PASS]
+        if (existingWrapped.isNullOrBlank()) return@withLock null
+        unwrapWithKeystore(existingWrapped)
+    }
+
+    /**
+     * Wraps sensitive raw key material with Android Keystore AES-256-GCM for crash-safe restore recovery journals.
+     * Raw SQLCipher key bytes are NEVER written to JSON files.
+     */
+    fun wrapRecoveryKeyMaterial(rawKey: ByteArray): String {
+        require(rawKey.isNotEmpty()) { "بيانات المفتاح فارغة" }
+        return ENC_PREFIX + wrapWithKeystore(rawKey)
+    }
+
+    /**
+     * Unwraps recovery key material previously protected by [wrapRecoveryKeyMaterial].
+     */
+    fun unwrapRecoveryKeyMaterial(wrapped: String): ByteArray {
+        require(wrapped.startsWith(ENC_PREFIX)) { "تنسيق مفتاح التعافي غير صالح" }
+        return unwrapWithKeystore(wrapped.removePrefix(ENC_PREFIX))
     }
 
     /**
@@ -186,14 +237,67 @@ class SecurityManager(private val context: Context) {
 
     suspend fun setBackupSafUri(uriString: String?) {
         dataStore.edit { prefs ->
-            if (uriString.isNullOrBlank()) prefs.remove(KEY_BACKUP_SAF_URI)
-            else prefs[KEY_BACKUP_SAF_URI] = encryptField(uriString.trim())
+            if (uriString.isNullOrBlank()) {
+                prefs.remove(KEY_BACKUP_SAF_URI)
+            } else {
+                prefs[KEY_BACKUP_SAF_URI] = encryptField(uriString.trim())
+            }
+            prefs.remove(KEY_BACKUP_SAF_LAST_ERROR)
         }
     }
 
     suspend fun getBackupSafUri(): String? {
         val raw = dataStore.data.first()[KEY_BACKUP_SAF_URI] ?: return null
         return decryptFieldSafe(raw).takeIf { it.isNotBlank() }
+    }
+
+    suspend fun setBackupSafLastError(error: String?) {
+        dataStore.edit { prefs ->
+            if (error.isNullOrBlank()) prefs.remove(KEY_BACKUP_SAF_LAST_ERROR)
+            else prefs[KEY_BACKUP_SAF_LAST_ERROR] = error.take(500)
+        }
+    }
+
+    /**
+     * Exports non-device-bound financial preferences (evaluation currency, legal identity, display & backup prefs).
+     * Strictly EXCLUDES device Keystore keys, PIN hashes/salts, and biometric auth flags (FIX 15).
+     */
+    suspend fun exportFinancialPreferences(): FinancialPreferencesSnapshot {
+        val state = preferencesFlow.first()
+        return FinancialPreferencesSnapshot(
+            evaluationCurrency = state.evaluationCurrency,
+            userFullName = state.userFullName,
+            userNationalId = state.userNationalId,
+            useArabicDigits = state.useArabicDigits,
+            darkMode = state.darkMode,
+            dailyBackupEnabled = state.dailyBackupEnabled,
+            dailyReminderHour = state.dailyReminderHour,
+            lastCurrencyCode = state.lastCurrencyCode,
+            onboardingCompleted = state.onboardingCompleted
+        )
+    }
+
+    /**
+     * Imports financial preferences from a verified backup archive without altering local device security (PIN/biometric/Keystore).
+     */
+    suspend fun importFinancialPreferences(snapshot: FinancialPreferencesSnapshot) {
+        dataStore.edit { prefs ->
+            prefs[KEY_EVAL_CURRENCY] = snapshot.evaluationCurrency.ifBlank { "USD" }
+            prefs[KEY_ARABIC_DIGITS] = snapshot.useArabicDigits
+            prefs[KEY_DARK_MODE] = snapshot.darkMode
+            prefs[KEY_DAILY_BACKUP] = snapshot.dailyBackupEnabled
+            prefs[KEY_REMINDER_HOUR] = snapshot.dailyReminderHour.coerceIn(0, 23)
+            prefs[KEY_LAST_CURRENCY] = snapshot.lastCurrencyCode.ifBlank { "USD" }
+            if (snapshot.onboardingCompleted) {
+                prefs[KEY_ONBOARDING_DONE] = true
+            }
+            if (snapshot.userFullName.isNotBlank()) {
+                prefs[KEY_USER_FULL_NAME] = encryptField(snapshot.userFullName.trim())
+            }
+            if (snapshot.userNationalId.isNotBlank()) {
+                prefs[KEY_USER_NATIONAL_ID] = encryptField(snapshot.userNationalId.trim())
+            }
+        }
     }
 
     private fun isRobolectricTestRuntime(): Boolean =

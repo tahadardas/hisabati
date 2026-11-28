@@ -249,11 +249,48 @@ data class HandoverAllocationEntity(
     val allocatedAmount: BigDecimal
 )
 
+/**
+ * Exact wallet-level source custody ledger tracking how much remaining cash of each specific
+ * AdvanceEntity or CollectionEntity currently physically resides in each wallet.
+ * Maintained atomically across receipts, expenses, handovers, refunds, salaries, transfers,
+ * intercompany operations, and reversals — preventing cross-wallet custody leakage.
+ */
+@Entity(
+    tableName = "custody_source_wallet_allocations",
+    indices = [
+        Index(
+            value = ["sourceType", "sourceRecordId", "walletId", "currencyCode"],
+            unique = true
+        ),
+        Index(value = ["companyId", "walletId", "sourceType", "currencyCode"]),
+        Index(value = ["sourceType", "sourceRecordId"])
+    ]
+)
+data class CustodySourceWalletAllocationEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val companyId: String,
+    val ownerId: String,
+    val walletId: String,
+    val sourceType: FundingSourceType,
+    val sourceRecordId: String,
+    val currencyCode: String,
+    val remainingAmount: BigDecimal,
+    val createdAtEpochMs: Long = System.currentTimeMillis(),
+    val updatedAtEpochMs: Long = System.currentTimeMillis()
+)
+
+
 // ======================== SETTLEMENTS & CONFIRMATIONS ========================
 
 @Entity(
     tableName = "settlements",
-    indices = [Index("companyId"), Index("approvalDateEpochMs"), Index("transactionId")]
+    indices = [
+        Index("companyId"),
+        Index("approvalDateEpochMs"),
+        Index("transactionId"),
+        Index("intercompanyFinancingId"),
+        Index("expenseSplitId")
+    ]
 )
 data class SettlementEntity(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
@@ -269,6 +306,10 @@ data class SettlementEntity(
     val rejectionReason: String = "",
     val approvalDateEpochMs: Long,
     val isReversed: Boolean = false,
+    val intercompanyFinancingId: String? = null,
+    val expenseSplitId: String? = null,
+    val reversedReason: String? = null,
+    val reversedAtEpochMs: Long? = null,
     val recordedAtEpochMs: Long = System.currentTimeMillis()
 )
 
@@ -392,7 +433,7 @@ data class ProjectEntity(
 
 @Entity(
     tableName = "gold_lots",
-    indices = [Index("acquiredAtEpochMs"), Index("transactionId", unique = true)]
+    indices = [Index("acquiredAtEpochMs"), Index("transactionId")]
 )
 data class GoldLotEntity(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
@@ -412,6 +453,7 @@ data class GoldLotEntity(
     val storageLocation: String = "",
     val isDivisible: Boolean = true,
     val isReversed: Boolean = false,
+    val hasAmbiguousLegacyWeight: Boolean = false,
     val notes: String = "",
     val attachmentUri: String? = null,
     val acquiredAtEpochMs: Long
@@ -441,6 +483,7 @@ data class GoldDisposalEntity(
     val acquisitionCurrencyCode: String = currencyCode,
     val fxRateUsed: BigDecimal? = null,
     val isReversed: Boolean = false,
+    val hasAmbiguousLegacyWeight: Boolean = false,
     val soldAtEpochMs: Long
 )
 
@@ -493,7 +536,7 @@ data class DebtEntity(
     foreignKeys = [
         ForeignKey(entity = DebtEntity::class, parentColumns = ["id"], childColumns = ["debtId"], onDelete = ForeignKey.CASCADE)
     ],
-    indices = [Index("debtId"), Index(value = ["transactionId"], unique = true)]
+    indices = [Index("debtId"), Index("transactionId")]
 )
 data class DebtPaymentEntity(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
@@ -602,7 +645,7 @@ data class AuditLogEntity(
 
 @Entity(
     tableName = "backup_history",
-    indices = [Index("createdAtEpochMs")]
+    indices = [Index("createdAtEpochMs"), Index("cloudExportStatus")]
 )
 data class BackupHistoryEntity(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
@@ -612,6 +655,10 @@ data class BackupHistoryEntity(
     val checksumSha256: String,
     val tier: String, // DAILY, WEEKLY, MONTHLY, MANUAL, PRE_CLOSING
     val destination: String, // LOCAL, SAF_EXPORT
+    val cloudExportStatus: String = "LOCAL_ONLY", // LOCAL_ONLY, CLOUD_PENDING, CLOUD_EXPORTED, CLOUD_FAILED
+    val cloudTargetUri: String? = null,
+    val cloudLastError: String? = null,
+    val retentionTags: String = "", // Comma-separated e.g. "DAILY,WEEKLY,MONTHLY"
     val createdAtEpochMs: Long = System.currentTimeMillis()
 )
 

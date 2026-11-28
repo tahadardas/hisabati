@@ -117,6 +117,21 @@ interface CoreAdminDao {
 
     @Query("SELECT * FROM audit_logs ORDER BY createdAtEpochMs DESC LIMIT 300")
     fun observeAuditLogs(): Flow<List<AuditLogEntity>>
+
+    @Upsert
+    suspend fun upsertIntegrityConflict(conflict: IntegrityConflictEntity)
+
+    @Query("SELECT * FROM integrity_conflicts WHERE isResolved = 0 ORDER BY detectedAtEpochMs DESC")
+    fun observeUnresolvedIntegrityConflicts(): Flow<List<IntegrityConflictEntity>>
+
+    @Query("SELECT * FROM integrity_conflicts WHERE isResolved = 0 ORDER BY detectedAtEpochMs DESC")
+    suspend fun getUnresolvedIntegrityConflicts(): List<IntegrityConflictEntity>
+
+    @Query("SELECT * FROM integrity_conflicts ORDER BY detectedAtEpochMs DESC")
+    suspend fun getAllIntegrityConflictsOnce(): List<IntegrityConflictEntity>
+
+    @Query("SELECT COUNT(*) FROM integrity_conflicts WHERE isResolved = 0 AND tableName = :tableName AND recordId = :recordId")
+    suspend fun countUnresolvedConflictsForRecord(tableName: String, recordId: String): Int
 }
 
 @Dao
@@ -208,6 +223,12 @@ interface LedgerDao {
 
     @Query("SELECT * FROM transaction_allocations WHERE transactionId = :txId")
     suspend fun getTransactionAllocations(txId: String): List<TransactionAllocationEntity>
+
+    @Query("SELECT * FROM transaction_allocations WHERE allocationKind = :kind AND referenceId = :referenceId")
+    suspend fun getTransactionAllocationsByReference(kind: String, referenceId: String): List<TransactionAllocationEntity>
+
+    @Query("SELECT * FROM transaction_allocations")
+    suspend fun getAllTransactionAllocationsOnce(): List<TransactionAllocationEntity>
 
     @Query("DELETE FROM transaction_allocations WHERE transactionId = :txId")
     suspend fun deleteTransactionAllocations(txId: String)
@@ -477,14 +498,23 @@ interface ProfessionalDao {
     suspend fun deleteHandoverById(id: String)
 
     // Settlements & Confirmations
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertSettlement(settlement: SettlementEntity)
+
+    @Update
+    suspend fun updateSettlement(settlement: SettlementEntity)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertSettlementItems(items: List<SettlementItemEntity>)
 
     @Query("SELECT * FROM settlements WHERE transactionId = :txId LIMIT 1")
     suspend fun getSettlementByTransactionId(txId: String): SettlementEntity?
+
+    @Query("SELECT * FROM settlements WHERE intercompanyFinancingId = :financingId ORDER BY recordedAtEpochMs DESC")
+    suspend fun getSettlementsByFinancingId(financingId: String): List<SettlementEntity>
+
+    @Query("SELECT * FROM settlements WHERE expenseSplitId = :splitId ORDER BY recordedAtEpochMs DESC")
+    suspend fun getSettlementsByExpenseSplitId(splitId: String): List<SettlementEntity>
 
     @Query("SELECT * FROM settlement_items WHERE settlementId = :settlementId")
     suspend fun getSettlementItems(settlementId: String): List<SettlementItemEntity>
@@ -575,6 +605,53 @@ interface ProfessionalDao {
 
     @Query("SELECT * FROM accountant_confirmations WHERE companyId = :companyId ORDER BY confirmedAtEpochMs DESC")
     fun observeCompanyConfirmations(companyId: String): Flow<List<AccountantConfirmationEntity>>
+
+    // Exact wallet-level source custody allocations (FIX 22)
+    @Upsert
+    suspend fun upsertCustodyWalletAllocation(allocation: CustodySourceWalletAllocationEntity)
+
+    @Query("""
+        SELECT * FROM custody_source_wallet_allocations
+        WHERE sourceType = :sourceType
+          AND sourceRecordId = :sourceRecordId
+          AND walletId = :walletId
+          AND UPPER(currencyCode) = UPPER(:currencyCode)
+        LIMIT 1
+    """)
+    suspend fun getCustodyWalletAllocation(
+        sourceType: com.example.hesabati.core.model.FundingSourceType,
+        sourceRecordId: String,
+        walletId: String,
+        currencyCode: String
+    ): CustodySourceWalletAllocationEntity?
+
+    @Query("""
+        SELECT * FROM custody_source_wallet_allocations
+        WHERE companyId = :companyId
+          AND walletId = :walletId
+          AND sourceType = :sourceType
+          AND UPPER(currencyCode) = UPPER(:currencyCode)
+        ORDER BY createdAtEpochMs ASC, id ASC
+    """)
+    suspend fun getCustodyWalletAllocationsForWallet(
+        companyId: String,
+        walletId: String,
+        sourceType: com.example.hesabati.core.model.FundingSourceType,
+        currencyCode: String
+    ): List<CustodySourceWalletAllocationEntity>
+
+    @Query("""
+        SELECT * FROM custody_source_wallet_allocations
+        WHERE sourceType = :sourceType AND sourceRecordId = :sourceRecordId
+        ORDER BY createdAtEpochMs ASC, id ASC
+    """)
+    suspend fun getCustodyWalletAllocationsForSource(
+        sourceType: com.example.hesabati.core.model.FundingSourceType,
+        sourceRecordId: String
+    ): List<CustodySourceWalletAllocationEntity>
+
+    @Query("SELECT * FROM custody_source_wallet_allocations")
+    suspend fun getAllCustodyWalletAllocationsOnce(): List<CustodySourceWalletAllocationEntity>
 }
 
 @Dao
@@ -759,6 +836,15 @@ interface ClosingReportingDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertBackupHistory(backup: BackupHistoryEntity)
+
+    @Update
+    suspend fun updateBackupHistory(backup: BackupHistoryEntity)
+
+    @Query("SELECT * FROM backup_history WHERE id = :id LIMIT 1")
+    suspend fun getBackupHistoryById(id: String): BackupHistoryEntity?
+
+    @Query("SELECT * FROM backup_history WHERE cloudExportStatus IN ('CLOUD_PENDING', 'CLOUD_FAILED') ORDER BY createdAtEpochMs ASC")
+    suspend fun getPendingCloudBackups(): List<BackupHistoryEntity>
 
     @Query("SELECT * FROM backup_history ORDER BY createdAtEpochMs DESC")
     fun observeBackupHistory(): Flow<List<BackupHistoryEntity>>

@@ -365,7 +365,11 @@ object GoldValuationEngine {
         return goldWeightGrams.multiply(karat).divide(BigDecimal(24), 4, RoundingMode.HALF_UP)
     }
 
-    private fun allocateFromLot(lot: GoldLotInput, takeGross: BigDecimal): GoldDisposalAllocation {
+    private fun allocateFromLot(
+        lot: GoldLotInput,
+        takeGross: BigDecimal,
+        costScale: Int
+    ): GoldDisposalAllocation {
         val isFinalDisposal = takeGross.compareTo(lot.remainingGrossWeightGrams) == 0
         val soldNonGold = if (isFinalDisposal) {
             lot.remainingNonGoldWeightGrams
@@ -380,15 +384,16 @@ object GoldValuationEngine {
         }
         val soldNetGold = takeGross.subtract(soldNonGold).max(BigDecimal.ZERO)
         // Zero rounding residue guarantee: selling the full remaining weight consumes 100% of remainingBookCost
+        val safeScale = costScale.coerceIn(0, 6)
         val allocatedCost = if (isFinalDisposal) {
-            lot.remainingBookCost.setScale(2, RoundingMode.HALF_UP)
+            lot.remainingBookCost.setScale(safeScale, RoundingMode.HALF_UP)
         } else if (lot.remainingGrossWeightGrams <= BigDecimal.ZERO) {
-            BigDecimal.ZERO
+            BigDecimal.ZERO.setScale(safeScale, RoundingMode.HALF_UP)
         } else {
             lot.remainingBookCost
                 .multiply(takeGross)
-                .divide(lot.remainingGrossWeightGrams, 2, RoundingMode.HALF_UP)
-                .min(lot.remainingBookCost)
+                .divide(lot.remainingGrossWeightGrams, safeScale, RoundingMode.HALF_UP)
+                .min(lot.remainingBookCost.setScale(safeScale, RoundingMode.HALF_UP))
         }
         return GoldDisposalAllocation(
             lotId = lot.id,
@@ -406,7 +411,9 @@ object GoldValuationEngine {
         sellGrossWeightGrams: BigDecimal,
         saleProceeds: BigDecimal,
         method: GoldDisposalMethod,
-        specificLotId: String? = null
+        specificLotId: String? = null,
+        currencyScales: Map<String, Int> = emptyMap(),
+        proceedsCurrencyCode: String? = null
     ): GoldDisposalResult {
         if (sellGrossWeightGrams <= BigDecimal.ZERO) {
             throw AccountingException("الوزن المباع يجب أن يكون أكبر من صفر")
@@ -430,7 +437,8 @@ object GoldValuationEngine {
                 if (sellGrossWeightGrams > lot.remainingGrossWeightGrams) {
                     throw AccountingException("الوزن المباع يتجاوز الوزن المتبقي في المقتنى (${lot.remainingGrossWeightGrams} غ)")
                 }
-                val alloc = allocateFromLot(lot, sellGrossWeightGrams)
+                val costScale = com.example.hesabati.core.money.IsoCurrencies.resolveScale(lot.currencyCode, currencyScales)
+                val alloc = allocateFromLot(lot, sellGrossWeightGrams, costScale)
                 allocations += alloc
                 totalCost = alloc.allocatedCostBasis
             }
@@ -444,11 +452,12 @@ object GoldValuationEngine {
                 for (lot in lots.sortedBy { it.acquiredAtEpochMs }) {
                     if (remainingToSell <= BigDecimal.ZERO) break
                     if (lot.remainingGrossWeightGrams <= BigDecimal.ZERO) continue
+                    val costScale = com.example.hesabati.core.money.IsoCurrencies.resolveScale(lot.currencyCode, currencyScales)
 
                     if (!lot.isDivisible) {
                         // Indivisible lots (e.g. gold coins / jewelry) can ONLY be sold whole, never partially split in FIFO
                         if (remainingToSell >= lot.remainingGrossWeightGrams) {
-                            val alloc = allocateFromLot(lot, lot.remainingGrossWeightGrams)
+                            val alloc = allocateFromLot(lot, lot.remainingGrossWeightGrams, costScale)
                             allocations += alloc
                             totalCost = totalCost.add(alloc.allocatedCostBasis)
                             remainingToSell = remainingToSell.subtract(lot.remainingGrossWeightGrams)
@@ -458,7 +467,7 @@ object GoldValuationEngine {
                         }
                     } else {
                         val take = remainingToSell.min(lot.remainingGrossWeightGrams)
-                        val alloc = allocateFromLot(lot, take)
+                        val alloc = allocateFromLot(lot, take, costScale)
                         allocations += alloc
                         totalCost = totalCost.add(alloc.allocatedCostBasis)
                         remainingToSell = remainingToSell.subtract(take)
@@ -475,8 +484,19 @@ object GoldValuationEngine {
             }
         }
 
-        val realizedPL = saleProceeds.subtract(totalCost).setScale(2, RoundingMode.HALF_UP)
-        return GoldDisposalResult(allocations, totalCost, saleProceeds, realizedPL)
+        val distinctAcqCurrencies = allocations.map { it.acquisitionCurrencyCode.uppercase() }.distinct()
+        if (distinctAcqCurrencies.size > 1) {
+            throw AccountingException(
+                "لا يمكن دمج دفعات ذهب بعملات شراء مختلفة (${distinctAcqCurrencies.joinToString(", ")}) في عملية بيع واحدة — يرجى استخدام «تحديد مباشر للمقتنى» أو البيع بعملة شراء موحدة"
+            )
+        }
+        val effectiveScale = com.example.hesabati.core.money.IsoCurrencies.resolveScale(
+            proceedsCurrencyCode ?: distinctAcqCurrencies.firstOrNull() ?: "USD",
+            currencyScales
+        )
+        val normalizedProceeds = saleProceeds.setScale(effectiveScale, RoundingMode.HALF_UP)
+        val realizedPL = normalizedProceeds.subtract(totalCost).setScale(effectiveScale, RoundingMode.HALF_UP)
+        return GoldDisposalResult(allocations, totalCost, normalizedProceeds, realizedPL)
     }
 
     fun summarizePortfolio(

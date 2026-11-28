@@ -1,0 +1,2394 @@
+# HESABATI — FINAL SURGICAL MAINTENANCE V2
+
+## 1. EXECUTION CONTEXT
+
+Project: HESABATI — حساباتي
+
+Repository:
+https://github.com/tahadardas/hisabati.git
+
+Branch: main
+
+Reference Commit:
+2467aa5a401a2b42cc6af7ac16cf2c9fb2f0bfec
+
+Technology Stack:
+- Kotlin Native
+- Jetpack Compose
+- Room Database
+- SQLCipher
+- Android Keystore
+- Coroutines
+- StateFlow
+- WorkManager
+- Offline-First Architecture
+
+تم إجراء التدقيق الهندسي والمحاسبي للمشروع مسبقاً، وتم تحديد المشكلات الفعلية داخل الكود.
+
+مهمتك هي تنفيذ الإصلاحات المحددة أدناه مباشرة.
+
+**لا تبدأ مرحلة تحليل جديدة. لا تقدم خطة بديلة. لا تعد كتابة المشروع. لا تكتفِ بشرح الإصلاحات. نفذ الكود فعلياً.**
+
+جميع أرقام الأسطر المذكورة تشير إلى Reference Commit أعلاه، وقد تتغير أثناء التنفيذ، لذلك اعتمد على أسماء الملفات والدوال.
+
+المسار الأساسي للملفات:
+
+`app/src/main/java/com/example/hesabati/`
+
+---
+
+# 2. STRICT EXECUTION RULES
+
+التزم بالقواعد التالية:
+
+1. لا تغير لغات البرمجة أو التقنيات.
+2. لا تغير التصميم الحالي أو الهوية البصرية.
+3. لا تضف ميزات خارج نطاق الصيانة المحدد.
+4. لا تنشئ Backend.
+5. لا تضف Firebase أو Supabase.
+6. لا تغير Application ID.
+7. لا تغير مفاتيح توقيع التطبيق.
+8. لا تحذف البيانات المالية الحالية.
+9. لا تستخدم Destructive Migration.
+10. لا تستخدم Float أو Double للحسابات المالية.
+11. استخدم BigDecimal لجميع القيم المالية.
+12. لا تستخدم أسعار صرف غير مدخلة يدوياً.
+13. لا تعالج الأخطاء عبر تجاهل Exceptions.
+14. لا تستخدم max(ZERO) لإخفاء التناقضات المحاسبية.
+15. لا تترك TODO أو Placeholder في المسارات المطلوب إصلاحها.
+16. لا تكرر منطق المحاسبة داخل الواجهات.
+17. لا تقم بإعادة هيكلة شاملة غير ضرورية.
+18. لا تقم بمراجعة ملفات Markdown باعتبارها مرجعاً لحالة التنفيذ؛ الكود الفعلي هو المرجع.
+19. لا تشغّل الاختبارات أثناء مراحل الصيانة.
+20. لا تشغّل Gradle Build بعد كل تعديل.
+21. نفذ جميع الإصلاحات أولاً، ثم الاختبارات المركزة، ثم البناء النهائي.
+22. لا تختلق نتائج بناء أو اختبارات.
+23. لا تتوقف بعد إصلاح Compilation Errors؛ أكمل جميع المراحل.
+
+الهدف النهائي:
+
+**Financial Correctness + Data Integrity + Crash-Safe Recovery + Stable Android Build.**
+
+---
+
+# PHASE 01 — FIX ALL COMPILATION BLOCKERS
+
+## FIX 01 — Missing TransactionAllocationEntity.referenceId
+
+الملف:
+
+`core/database/EntitiesCore.kt`
+
+الكلاس:
+
+`TransactionAllocationEntity`
+
+الأسطر: 359–370.
+
+### المشكلة
+
+الحقل referenceId غير موجود في تعريف الكلاس رغم استخدامه داخل Repository وReversalRollbackService.
+
+أماكن الاستخدام:
+
+HesabatiRepository.kt:
+
+- 1079
+- 1111
+- 1299
+- 1313
+- 1330
+- 1343
+- 1588
+
+ReversalRollbackService.kt:
+
+- 185
+
+### التنفيذ
+
+أضف الحقل التالي:
+
+```kotlin
+val referenceId: String? = null
+```
+
+أضف فهرساً مناسباً له مع allocationKind إذا كان الاستعلام يحتاجه.
+
+حدّث مخطط قاعدة البيانات وإجراءات Migration وفق المرحلة الثانية.
+
+لا تحذف referenceId من أماكن الاستخدام، لأنه ضروري للربط بين تخصيصات العمليات والتسويات والمصروفات.
+
+---
+
+## FIX 02 — FinancialIntegrityChecker Incorrect References
+
+الملف:
+
+`data/ClosingService.kt`
+
+الدالة:
+
+`closeFiscalYear()`
+
+الأسطر: 161–168.
+
+استبدل:
+
+```kotlin
+FinancialIntegrityChecker.IssueSeverity.CRITICAL
+```
+
+بـ:
+
+```kotlin
+FinancialIntegrityChecker.IntegritySeverity.CRITICAL
+```
+
+استبدل:
+
+```kotlin
+firstIssue.titleAr
+```
+
+بـ:
+
+```kotlin
+firstIssue.category
+```
+
+واستبدل:
+
+```kotlin
+firstIssue.detailsAr
+```
+
+بـ:
+
+```kotlin
+firstIssue.descriptionAr
+```
+
+التعريفات الصحيحة موجودة داخل:
+
+`core/accounting/FinancialIntegrityChecker.kt:21–33`
+
+لا تنشئ Enum إضافياً أو خصائص مكررة لمعالجة الخطأ.
+
+---
+
+## FIX 03 — Missing GoldDisposalResult Parameter
+
+الملف:
+
+`data/HesabatiRepository.kt`
+
+الدالة:
+
+`postGoldSale()`
+
+الأسطر: 2352–2370.
+
+الكلاس GoldDisposalResult معرف في:
+
+`core/smart/SmartEngines.kt:342–347`
+
+ويتطلب:
+
+```kotlin
+data class GoldDisposalResult(
+    val allocations: List<GoldDisposalAllocation>,
+    val totalCostBasis: BigDecimal,
+    val saleProceeds: BigDecimal,
+    val realizedProfitLoss: BigDecimal
+)
+```
+
+أضف احتساب saleProceeds عند استرجاع نتيجة عملية سابقة:
+
+```kotlin
+val totalProceeds = disposals.fold(
+    BigDecimal.ZERO
+) { acc, disposal ->
+    acc.add(disposal.saleProceeds)
+}
+```
+
+ثم مرر:
+
+```kotlin
+saleProceeds = totalProceeds
+```
+
+لا تجعل إعادة المحاولة بعد عكس عملية البيع ترجع نتيجة فارغة.
+
+يجب استرجاع نتيجة العملية الأصلية من السجلات التاريخية أو resultPayload المحفوظ.
+
+---
+
+## FIX 04 — Nullable Operation Result IDs
+
+الملف:
+
+`data/HesabatiRepository.kt`
+
+المواضع المعروفة:
+
+- 1170
+- 1389
+- 2275
+- 2353
+- 2515
+
+بالإضافة إلى جميع استخدامات:
+
+```kotlin
+op.transactionId ?: op.resultEntityId
+```
+
+المشكلة أن resultEntityId وtransactionId معرفان كـ Nullable String.
+
+أنشئ داخل LedgerPostingService دالتين مركزيتين:
+
+```kotlin
+fun requireResultEntityId(
+    operation: OperationExecutionEntity
+): String {
+    return operation.resultEntityId
+        ?.takeIf { it.isNotBlank() }
+        ?: throw AccountingException(
+            "نتيجة العملية المسجلة غير مكتملة"
+        )
+}
+```
+
+```kotlin
+fun requireResultTransactionId(
+    operation: OperationExecutionEntity
+): String {
+    return operation.transactionId
+        ?.takeIf { it.isNotBlank() }
+        ?: throw AccountingException(
+            "معرف القيد المالي للعملية غير موجود"
+        )
+}
+```
+
+استخدم الدالة المناسبة وفق نوع العملية.
+
+إذا كان سجل النتيجة مفقوداً، أوقف العملية بخطأ سلامة بيانات واضح.
+
+لا تستخدم:
+
+- `!!`
+- `orEmpty()`
+- معرفات UUID عشوائية بديلة.
+
+لا تسمح بإعادة تنفيذ Side Effects لمجرد عدم العثور على سجل النتيجة الأصلية.
+
+---
+
+## FIX 05 — Incorrect AccountType Property
+
+الملف:
+
+`data/LedgerPostingService.kt`
+
+الدالة:
+
+`getAccountBalance()`
+
+السطر: 220.
+
+استبدل:
+
+```kotlin
+role.accountType.isDebitNormal
+```
+
+بـ:
+
+```kotlin
+role.accountType.normalBalance ==
+    NormalBalance.DEBIT
+```
+
+مع إضافة:
+
+```kotlin
+import com.example.hesabati.core.model.NormalBalance
+```
+
+استخدم التعريف الحالي في DomainModels.kt.
+
+لا تعدل AccountType enum دون حاجة.
+
+---
+
+# PHASE 02 — DATABASE MIGRATION REPAIR
+
+## FIX 06 — Remove Destructive Reference Mutation
+
+الملف:
+
+`core/database/HesabatiDatabase.kt`
+
+الدالة:
+
+`ensureUniqueColumnBeforeIndex()`
+
+الأسطر: 378–412.
+
+### المشكلة
+
+Migration الحالية تقوم بتغيير transactionId للسجلات المكررة باستخدام:
+
+```kotlin
+"${value}_MIGDUP_${idx + 1}"
+```
+
+هذا ينشئ معرفات حركات غير موجودة في دفتر الأستاذ ويكسر العلاقات المحاسبية.
+
+### التنفيذ الإلزامي
+
+احذف منطق إنشاء MIGDUP IDs.
+
+لا تغير معرف FinancialTransaction لأي سجل مالي بهدف تمرير Unique Index.
+
+لا تحذف السجلات المكررة تلقائياً.
+
+نفذ سياسة Migration آمنة كما يلي:
+
+- الحفاظ على المعرف الأصلي.
+- الحفاظ على جميع السجلات التاريخية.
+- اكتشاف التكرارات.
+- تسجيلها باعتبارها Integrity Conflicts.
+- منع العمليات التي تعتمد على السجلات المتعارضة حتى تتم تسويتها.
+- إظهارها داخل FinancialIntegrityChecker.
+
+بالنسبة إلى:
+
+- gold_lots
+- debt_payments
+- debts
+
+استخدم فهارس وعقود قاعدة بيانات لا تجبر Migration على حذف أو تغيير السجلات المتعارضة.
+
+إذا كانت البيانات القديمة تحتوي على تكرارات، حافظ عليها مع تطبيق Database Triggers أو قيود مناسبة تمنع إنشاء تكرارات جديدة بعد الترقية.
+
+يجب أن تعمل حماية التكرار الجديدة داخل قاعدة البيانات، وليس في الواجهة فقط.
+
+لا تفرض Unique Index كاملاً على بيانات قديمة متعارضة دون تسوية صحيحة.
+
+---
+
+## FIX 07 — Schema Version 4
+
+الإصدار الحالي هو:
+
+```kotlin
+SCHEMA_VERSION = 3
+```
+
+ارفعه إلى:
+
+```kotlin
+SCHEMA_VERSION = 4
+```
+
+أنشئ:
+
+```kotlin
+MIGRATION_3_4
+```
+
+تتضمن:
+
+- إضافة referenceId إلى transaction_allocations.
+- الفهارس اللازمة.
+- إصلاح آلية منع التكرار.
+- جداول أو حقول تتبع تخصيصات المحافظ اللازمة في المراحل التالية.
+- حقول تتبع إلغاء الاعتمادات عند الحاجة.
+- حقول سلامة البيانات التاريخية.
+
+حافظ على Migration من الإصدار الأول والثاني.
+
+يجب أن تعمل المسارات التالية:
+
+- 1 → 2 → 3 → 4
+- 2 → 3 → 4
+- 3 → 4
+- Fresh Install Version 4
+
+لا تترك MIGRATION_2_3 تنفذ تغيير المعرفات الوهمي قبل الانتقال إلى Version 4.
+
+إذا كانت قاعدة Version 3 تحتوي فعلياً على معرفات MIGDUP قديمة، لا تعد ربطها تلقائياً إلا عند وجود دليل قطعي على المعرف الأصلي والعلاقة الصحيحة.
+
+في الحالات غير القابلة للإثبات، احفظ السجل واعرض مشكلة سلامة بيانات تتطلب تسوية.
+
+حدّث جميع Room Entities وMigration SQL بصورة متطابقة.
+
+فعّل Room Schema Export وحافظ على Schema JSON الناتج فعلياً.
+
+لا تختلق Schema JSON للإصدارات السابقة.
+
+---
+
+## FIX 08 — Correct Legacy Gold Migration
+
+الملف:
+
+`HesabatiDatabase.kt:312–358`
+
+المشكلة أن ترقية مبيعات الذهب التاريخية تعتبر:
+
+```sql
+soldNetGoldWeightGrams = soldGrossWeightGrams
+```
+
+رغم احتمال احتواء المقتنى الأصلي على مواد غير ذهبية.
+
+كما تحسب التكلفة الدفترية المتبقية بالتناسب مع الوزن دون الاعتماد دائماً على تكاليف البيع التاريخية المسجلة.
+
+### التنفيذ
+
+بالنسبة لكل مقتنى قديم:
+
+- اقرأ تكلفة الاقتناء الأصلية.
+- اقرأ مبيعات الذهب المرتبطة به.
+- استخرج إجمالي التكلفة المخصصة في عمليات البيع الفعالة.
+- احسب التكلفة الدفترية المتبقية من التكلفة الأصلية مطروحاً منها التكلفة المباعة فعلياً.
+- لا تدخل العمليات المعكوسة في احتساب المبيعات الفعالة.
+- استخدم BigDecimal.
+
+بالنسبة إلى الأوزان غير الذهبية:
+
+- استخدم التخصيص النسبي فقط عندما تكون طبيعة المقتنى تسمح بذلك.
+- في الحالات التي لا يمكن تحديد وزنها تاريخياً، سجّل Integrity Conflict.
+- لا تخترع وزناً تاريخياً وتعتبره حقيقة محاسبية.
+
+امنع عكس عملية بيع تاريخية لا توجد بيانات كافية لاستعادة وزنها وتكلفتها بشكل موثوق، إلى حين تسويتها.
+
+---
+
+# PHASE 03 — CRASH-SAFE BACKUP & RESTORE
+
+## FIX 09 — Database Restore Journal
+
+الملفات:
+
+- `core/backup/BackupEngine.kt`
+- `core/security/SecurityManager.kt`
+- `HesabatiApplication.kt`
+
+الأسطر الأساسية:
+
+BackupEngine.kt: 429–503.
+
+### المشكلة
+
+المفتاح السابق لقاعدة البيانات موجود في الذاكرة ضمن previousKey.
+
+إذا توقف التطبيق أثناء الاستعادة، قد يبقى ملف قاعدة البيانات الجديدة مع مفتاح قاعدة البيانات القديمة أو العكس.
+
+يوجد restore_journal.json، لكنه لا يوفر مسار استئناف حقيقي عند بدء التطبيق.
+
+### التنفيذ
+
+أنشئ RestoreRecoveryCoordinator داخل:
+
+`core/backup/RestoreRecoveryCoordinator.kt`
+
+مسؤوليته الوحيدة إدارة الاستعادة والتعافي عند توقف التطبيق.
+
+أنشئ Restore State Machine دائمة:
+
+- PREPARED
+- OLD_DATABASE_SAVED
+- OLD_KEY_SAVED
+- DATABASE_SWAPPED
+- KEY_SWAPPED
+- VERIFYING
+- COMMITTED
+- ROLLING_BACK
+
+احفظ حالة الاستعادة داخل مساحة التطبيق الخاصة.
+
+يجب أن يتضمن Recovery Journal:
+
+- operationId
+- stage
+- liveDatabasePath
+- stagingDatabasePath
+- rollbackDatabasePath
+- wrappedPreviousKeyReference
+- wrappedNewKeyReference
+- databaseChecksum
+- createdAtEpochMs
+
+لا تخزن مفاتيح SQLCipher الخام في JSON.
+
+غلف المفتاح القديم والجديد باستخدام Android Keystore واحفظهما بصورة قابلة للاسترجاع أثناء عملية التعافي.
+
+اكتب Recovery Journal بطريقة Atomic File Writing.
+
+نفذ دالة:
+
+```kotlin
+suspend fun recoverInterruptedRestore()
+```
+
+واستدعها في:
+
+`HesabatiApplication.onCreate()`
+
+قبل إنشاء Room Database وقبل استدعاء المسار الذي ينشئ مفتاح قاعدة البيانات تلقائياً.
+
+إذا وجد التطبيق Restore Journal غير مكتمل:
+
+- حدد آخر حالة محفوظة.
+- أكمل الاستعادة أو أعد الحالة السابقة وفق الحالة الفعلية.
+- تحقق من تطابق الملف والمفتاح.
+- لا تفتح التطبيق للعمليات المالية قبل نجاح التحقق.
+- إذا تعذر التعافي، اعرض Recovery Error Screen واضحة.
+
+لا تنشئ قاعدة بيانات جديدة فارغة عند فشل فتح قاعدة البيانات المستعادة.
+
+---
+
+## FIX 10 — Atomic Database Replacement
+
+الملف:
+
+`BackupEngine.kt:463`
+
+احذف استخدام:
+
+```kotlin
+stagingFile.copyTo(
+    liveDbFile,
+    overwrite = true
+)
+```
+
+كآلية مباشرة لاستبدال قاعدة البيانات الحية.
+
+### التنفيذ
+
+- جهز Staging Database في نظام الملفات نفسه الخاص بقاعدة البيانات الحية.
+- تحقق من سلامتها.
+- أغلق Room وجميع الاتصالات المرتبطة.
+- نفذ WAL Checkpoint صالحاً.
+- أغلق قاعدة البيانات قبل التعامل مع WAL وSHM.
+- استخدم Atomic Rename أو Atomic Move مدعوماً من نظام الملفات.
+- اجعل أي fallback غير ذري خاضعاً إلى Recovery Journal كامل.
+- نفذ File Sync المناسب لضمان كتابة الملفات.
+
+حافظ على الملف القديم حتى نجاح فتح الملف الجديد والتحقق منه.
+
+لا تحذف نسخة Rollback قبل:
+
+- نجاح فتح قاعدة البيانات.
+- نجاح فحص سلامتها.
+- نجاح قراءة الجداول الأساسية.
+- نجاح توافق المفتاح.
+- اكتمال حالة COMMITTED.
+
+---
+
+## FIX 11 — Failed Restore Rollback
+
+الملف:
+
+`BackupEngine.kt:484–499`
+
+المشكلة أن Rollback يتم داخل runCatching دون التأكد من نجاحه، ثم تظهر رسالة تفيد بأن التراجع تم بنجاح.
+
+### التنفيذ
+
+عند فشل الاستعادة:
+
+1. أغلق أي Room Database أعيد فتحها أثناء المحاولة.
+2. استعد قاعدة البيانات السابقة.
+3. استعد المفتاح السابق.
+4. أعد فتح قاعدة البيانات.
+5. نفذ Integrity Check.
+6. تحقق من قراءة البيانات السابقة.
+7. أعد إنشاء Repository.
+8. سجل نجاح التراجع الحقيقي.
+
+إذا فشل التراجع:
+
+- لا تعرض رسالة نجاح.
+- لا تحذف Recovery Journal.
+- لا تحذف نسخة Rollback.
+- لا تسمح باستخدام قاعدة بيانات غير متحقق منها.
+- اعرض حالة Recovery Required.
+
+اجعل مرحلة الاستبدال والتراجع مقاومة لإلغاء Coroutine، مع المحافظة على إمكانية الإلغاء في المراحل السابقة غير الحرجة.
+
+---
+
+## FIX 12 — Reject Stale Repository Generation
+
+الملفات:
+
+- `data/HesabatiRepository.kt:75–83`
+- `core/database/DatabaseMaintenanceCoordinator.kt`
+- `HesabatiApplication.kt`
+- `MainActivity.kt`
+
+الكود الحالي:
+
+```kotlin
+maintenanceCoordinator.withExclusiveMaintenance {
+    db.withTransaction { block() }
+}
+```
+
+يتجاهل قاعدة البيانات النشطة التي يمررها Coordinator.
+
+### التنفيذ
+
+أضف Database Generation Token إلى DatabaseMaintenanceCoordinator.
+
+عند إنشاء Repository:
+
+- خزّن جيل قاعدة البيانات الخاص به.
+
+داخل runAtomicWrite:
+
+- احصل على قاعدة البيانات النشطة بعد الحصول على القفل.
+- تحقق أن Repository ما زال تابعاً للجيل الحالي.
+- تحقق من تطابق مرجع قاعدة البيانات.
+- ارفض العمليات التابعة للجيل القديم برسالة واضحة.
+
+لا تسمح بانتقال عملية كانت تنتظر أثناء الاستعادة إلى قاعدة البيانات الجديدة تلقائياً، فقد تكون مبنية على معرفات أو أرصدة من القاعدة السابقة.
+
+عند نجاح الاستعادة:
+
+- ألغِ Coroutines وObservers القديمة.
+- أعد إنشاء Repository.
+- أعد إنشاء ViewModel المرتبط به فعلياً.
+- لا تكتفِ بإعادة Compose مع الاحتفاظ بـ ViewModel القديم.
+- لا تنقل نماذج إدخال مالية قديمة إلى القاعدة الجديدة دون تحقق.
+
+---
+
+## FIX 13 — Prevent Nested Mutex Deadlocks
+
+الملف:
+
+`core/database/DatabaseMaintenanceCoordinator.kt`
+
+استخدم Mutex واحداً لتنسيق:
+
+- Financial Writes
+- Backup
+- Restore
+- Fiscal Year Closing
+- Integrity Audit
+
+لا تجعل عملية حصلت على Mutex تستدعي دالة عامة تحاول الحصول على Mutex نفسه مرة ثانية.
+
+أنشئ Public Wrappers تحصل على القفل، ودوال Internal Locked تنفذ العمل تحت القفل الحالي.
+
+مثال:
+
+```kotlin
+suspend fun createLocalBackup(...)
+```
+
+تحصل على القفل ثم تستدعي:
+
+```kotlin
+internal suspend fun createLocalBackupLocked(...)
+```
+
+وينطبق المبدأ نفسه على الإغلاق والاستعادة.
+
+لا تنفذ استدعاءات DAO غير منسقة أثناء استبدال قاعدة البيانات.
+
+---
+
+## FIX 14 — Backup Memory Consumption
+
+الملف:
+
+`BackupEngine.kt:225–272`
+
+النسخة الحالية تحمل:
+
+- كامل قاعدة البيانات.
+- كامل ZIP.
+- كامل البيانات المشفرة.
+
+إلى الذاكرة في الوقت نفسه.
+
+استبدل هذا المسار باستخدام Streaming I/O.
+
+استخدم:
+
+- BufferedInputStream
+- BufferedOutputStream
+- ZipOutputStream
+- CipherOutputStream أو آلية تشفير Streaming موثوقة ومصادق عليها.
+
+تحقق من AES-GCM Authentication Tag قبل اعتماد البيانات المستعادة.
+
+لا تفتح أو تستبدل قاعدة البيانات اعتماداً على ملف لم يكتمل التحقق من سلامته.
+
+حافظ على حدود الحجم الحالية وطبقها أثناء إنشاء النسخة أيضاً، وليس الاستعادة فقط.
+
+لا تكتب مفتاح SQLCipher أو البيانات الحساسة المفكوكة إلى التخزين العام.
+
+نظف الملفات المؤقتة بأمان بعد النجاح أو الفشل.
+
+---
+
+## FIX 15 — Complete Backup Content
+
+النسخة الحالية تحفظ قاعدة البيانات ومفتاحها وManifest فقط.
+
+وسّع الحاوية المشفرة لتشمل البيانات الضرورية لاستعادة التطبيق فعلياً:
+
+- Financial Database.
+- Database Key.
+- Financial Preferences.
+- Evaluation Currency.
+- Legal Identity.
+- Application-managed attachments.
+- Debt documents and transaction attachments.
+- Backup Manifest.
+
+لا تحفظ:
+
+- مفاتيح Android Keystore الخاصة بالجهاز.
+- بيانات المصادقة البيومترية.
+- أسرار المصادقة المحلية الخاصة بالجهاز بصورة خام.
+
+أعد ربط المرفقات بالمسارات الجديدة بعد الاستعادة.
+
+إذا كانت بعض المرفقات القديمة مجرد Content URI خارجي غير متاح، سجلها كمرفقات غير قابلة للاستعادة ولا تدّع أن النسخة كاملة.
+
+حافظ على دعم Backup Format V1 وV2 حيث يكون ذلك ممكناً.
+
+إذا تطلب تغيير بنية الحاوية إصداراً جديداً، استخدم Format Version مستقل عن Database Schema Version.
+
+---
+
+# PHASE 04 — AUTOMATIC BACKUP & GOOGLE DRIVE
+
+## FIX 16 — Automatic Backup Destination
+
+الملفات:
+
+- `feature/more/MoreAndToolsScreen.kt:1343–1352`
+- `core/backup/BackupEngine.kt:306–329`
+- `DailyBackupWorker.doWork():679–698`
+
+المشكلة أن التطبيق يحفظ URI لملف واحد ويعيد الكتابة فوقه.
+
+### التنفيذ
+
+استخدم OpenDocumentTree عندما يدعم مزود التخزين إنشاء ملفات متعددة ضمن المجلد.
+
+احفظ Persistable URI Permissions.
+
+أنشئ ملفاً مستقلاً لكل نسخة باسم فريد:
+
+```text
+hesabati_daily_2026-11-28_<unique-id>.hesabati-backup
+```
+
+لا تستخدم timestamp بالثواني وحدها إذا كان احتمال إنشاء نسختين في اللحظة نفسها قائماً.
+
+إذا لم يدعم Google Drive اختيار مجلد دائم عبر SAF:
+
+- حافظ على النسخة المحلية التلقائية.
+- ادعم التصدير اليدوي المشفر.
+- اعرض أن النسخ السحابي التلقائي غير متاح عبر المزود المحدد.
+- لا تدّع وجود نسخ Google Drive تلقائي كامل دون نجاح فعلي.
+
+لا تضف Backend لتحقيق هذه الوظيفة.
+
+---
+
+## FIX 17 — Retry Failed Cloud Exports
+
+الملف:
+
+`DailyBackupWorker.doWork()`
+
+عند نجاح النسخة المحلية وفشل التصدير الخارجي:
+
+لا تعتبر العمليتين ناجحتين.
+
+احفظ حالة النسخة:
+
+- LOCAL_SUCCESS
+- CLOUD_PENDING
+- CLOUD_FAILED
+- CLOUD_EXPORTED
+
+نفذ Retry للتصدير الخارجي عند الأخطاء المؤقتة.
+
+لا تنشئ نسخة محلية جديدة في كل محاولة رفع.
+
+استخدم الملف المحلي الموجود ومعرف BackupHistory الأصلي.
+
+تحقق من الملف المكتوب عبر المزود عندما يدعم ذلك.
+
+لا تعتبر عدد البايتات المرسلة وحده إثباتاً نهائياً لوصول الملف إلى Google Drive.
+
+عالج فقدان URI Permission كحالة تتطلب إعادة اختيار الوجهة.
+
+---
+
+## FIX 18 — Backup Retention
+
+حافظ على السياسة المعتمدة:
+
+- 7 Daily Backups.
+- 4 Weekly Backups.
+- 12 Monthly Backups.
+
+لا تجعل النسخة الأسبوعية أو الشهرية تلغي وجود نسخة يومية لذلك التاريخ.
+
+يمكن استخدام ملف فعلي واحد مع تصنيفات احتفاظ متعددة لتجنب تكرار استهلاك المساحة.
+
+لا تحذف:
+
+- Manual Backups.
+- Pre-Year-Closing Backups.
+- Backup pending cloud export دون سياسة آمنة.
+
+لا تحذف آخر نسخة سليمة بسبب فشل إنشاء نسخة أحدث.
+
+---
+
+# PHASE 05 — COMPLETE IDEMPOTENCY
+
+## FIX 19 — Stable UI Operation Identity
+
+الملفات:
+
+`feature/companies/CompaniesScreen.kt`
+
+الأسطر:
+
+- 911
+- 956
+- 1011
+
+`feature/personal/DebtManagementSection.kt`
+
+الأسطر:
+
+- 337
+- 377
+
+`feature/personal/PersonalFinanceScreen.kt`
+
+السطر: 1083.
+
+`feature/transactions/TransactionsAndEntryScreens.kt`
+
+السطر: 607 وما يتبعه.
+
+### المشكلة
+
+بعض الواجهات لا تمرر idempotencyKey، وتعتمد على UUID افتراضي جديد لكل استدعاء.
+
+بعض الواجهات تحتفظ بالمفتاح لكنها لا تحتفظ بتاريخ العملية.
+
+### التنفيذ
+
+أنشئ OperationRequestIdentity تحتوي على:
+
+```kotlin
+data class OperationRequestIdentity(
+    val idempotencyKey: String,
+    val operationDateEpochMs: Long
+)
+```
+
+أنشئ الهوية عند تجهيز الطلب للحفظ.
+
+احتفظ بها داخل حالة نموذج الإدخال، ومع المسودة المحفوظة إذا كانت العملية قابلة للاستئناف بعد إغلاق التطبيق.
+
+عند Retry:
+
+- استخدم المفتاح نفسه.
+- استخدم التاريخ نفسه.
+- استخدم محتويات الطلب نفسها.
+
+عند تغيير المستخدم البيانات المالية قبل إعادة الحفظ، أنشئ هوية جديدة للطلب المعدل بعد التأكد من أن العملية السابقة لم تُرحّل بالفعل.
+
+عند نجاح الحفظ:
+
+- أغلق الطلب الحالي.
+- أنشئ هوية جديدة للعملية التالية.
+
+طبق ذلك على جميع مسارات تسجيل العمليات المالية، خصوصاً:
+
+- Expense Approval.
+- Intercompany Approval.
+- Intercompany Settlement.
+- Gold Purchase.
+- Gold Sale.
+- Debt Creation.
+- Debt Payment.
+- Customer Refund.
+- Salary.
+- Cash Handover.
+- Reimbursement.
+- Reversal.
+
+---
+
+## FIX 20 — Canonical Request Fingerprint
+
+الملف:
+
+`data/LedgerPostingService.kt:43–65`
+
+استبدل آلية تجميع الحقول باستخدام الفواصل النصية وtoString() ببنية Canonical Serialization محددة.
+
+استخدم kotlinx.serialization الموجودة في المشروع.
+
+اعتمد:
+
+- ترتيب حقول ثابت.
+- Currency Codes موحدة.
+- BigDecimal normalized plain string.
+- تمييز null عن empty string.
+- ترتيب القوائم وفق دلالتها الفعلية.
+- SHA-256.
+
+أدخل جميع الحقول المالية المؤثرة ضمن Fingerprint.
+
+بالنسبة للمصروفات:
+
+- companyId
+- amount
+- currency
+- sourceType
+- walletId
+- ownerId
+- otherCompanyId
+- lenderSourceType
+- advanceId
+- collectionId
+- date
+- category
+- attachment reference
+- description
+- voucherNumber
+
+بالنسبة للديون:
+
+- direction
+- amount
+- currency
+- walletId
+- counterparty
+- installmentCount
+- dueDate
+- legal proof fields
+- date
+
+بالنسبة للصرافة:
+
+- soldAmount
+- soldCurrency
+- boughtAmount
+- boughtCurrency
+- commission
+- functionalCurrency
+- manual rate/value when applicable
+- source wallet
+- destination wallet
+- operation date
+
+بالنسبة للتسويات:
+
+- exact source allocation IDs.
+- approval amount.
+- approval date.
+- accountant.
+- external reference.
+- notes.
+
+لا تسمح لنفس Idempotency Key بإعادة نتيجة طلب مختلف.
+
+---
+
+## FIX 21 — Remove Unsafe Idempotency Fallback
+
+الملف:
+
+`HesabatiRepository.kt`
+
+الدالة:
+
+`commitJournalAtomic()`
+
+الأسطر: 543–544.
+
+المشكلة:
+
+```kotlin
+if (existing != null) return existing
+```
+
+ما زالت تسمح للدوال المستدعية بإكمال Side Effects.
+
+### التنفيذ
+
+اجعل استرجاع العملية السابقة مسؤولية Operation-Level Idempotency فقط.
+
+إذا وصل commitJournalAtomic إلى مفتاح موجود دون أن تكون العملية قد أعيدت من مسار Idempotency المعتمد:
+
+- ارمِ Duplicate Operation Exception.
+- تراجع عن المعاملة الحالية.
+- لا تكمل تحديث الجداول التشغيلية.
+
+بالنسبة للعمليات القديمة التي لا تحتوي OperationExecutionEntity:
+
+- تحقق من الطلب القديم والعلاقات والنتيجة الأصلية.
+- أعد النتيجة فقط عندما يمكن إثبات التطابق.
+- إذا تعذر إثبات التطابق، ارفض إعادة التنفيذ.
+- لا تنشئ قيداً أو Side Effects جديدة.
+
+عند إعادة نتيجة عملية ذهب أو دين سبق تعديلها أو عكسها، أعد نتيجة العملية الأصلية المحفوظة، مع إظهار حالتها الحالية بشكل منفصل عند الحاجة.
+
+---
+
+# PHASE 06 — WALLET FUNDING ALLOCATION
+
+## FIX 22 — True Wallet-Level Source Tracking
+
+الملفات:
+
+- `data/LedgerPostingService.kt:328–405`
+- `data/HesabatiRepository.kt:2078–2124`
+- `core/database/EntitiesOperations.kt`
+- `core/database/HesabatiDaos.kt`
+
+المشكلة أن allocateCompanyAdvances وallocateCompanyCollections تعطيان الأولوية للمحفظة المحددة ثم تستخدمان سجلات محافظ أخرى دون إثبات انتقال الأموال.
+
+### التنفيذ
+
+أنشئ جدولاً مشتقاً لتخصيصات المصادر داخل المحافظ:
+
+`CustodySourceWalletAllocationEntity`
+
+الحقول:
+
+- id
+- companyId
+- ownerId
+- walletId
+- sourceType
+- sourceRecordId
+- currencyCode
+- remainingAmount
+- createdAtEpochMs
+- updatedAtEpochMs
+
+أضف Unique Composite Index مناسباً على:
+
+```text
+sourceType + sourceRecordId + walletId + currencyCode
+```
+
+المصدر التشغيلي يمكن أن يكون:
+
+- AdvanceEntity
+- CollectionEntity
+
+عند تسجيل سلفة أو مقبوضات:
+
+- أنشئ تخصيصاً في المحفظة المستلمة.
+
+عند التحويل بين المحافظ:
+
+- انقل التخصيص الفعلي من المحفظة المرسلة إلى المستقبلة.
+- خزّن التخصيصات المنقولة ضمن TransactionAllocationEntity.
+- لا تغير ملكية الأموال.
+- لا تغير مصدر التمويل.
+
+عند الصرف أو التسليم أو الرد:
+
+- خصم التخصيص من المحفظة المستخدمة فعلياً.
+- تحديث المصدر التشغيلي.
+- ترحيل القيد.
+- تنفيذ الجميع داخل معاملة واحدة.
+
+عند العكس:
+
+- أعد التخصيص إلى موضعه الصحيح باستخدام تفاصيل العملية الأصلية.
+
+ألغِ fallback التلقائي إلى سلف ومقبوضات محافظ أخرى.
+
+لا تنشئ تخصيصاً تاريخياً اعتماداً على التخمين عند Migration.
+
+استخدم الحركات والتخصيصات التاريخية القابلة للإثبات، وسجل الحالات غير القابلة لإعادة البناء ضمن Integrity Conflicts.
+
+---
+
+# PHASE 07 — INTERCOMPANY FINANCING
+
+## FIX 23 — Intercompany Settlement Silent Allocation Failure
+
+الملف:
+
+`HesabatiRepository.kt`
+
+الدالة:
+
+`settleIntercompanyFinancing()`
+
+الأسطر: 1321–1348.
+
+المشكلة أن الكود يعيد النقد للشركة الدائنة لكنه قد يتجاوز تحديث سجل السلفة أو المقبوضات عند غياب المرجع أو عدم كفاية المبلغ المصروف.
+
+### التنفيذ
+
+قبل إنشاء القيد:
+
+- تحقق من التمويل الأصلي.
+- تحقق من الشركة الدائنة والمدينة.
+- تحقق من المصدر الأصلي للتمويل.
+- تحقق من التخصيصات المرتبطة به.
+- تحقق من أن كامل مبلغ التسوية قابل للتخصيص.
+
+لا تسمح بتغيير creditorSourceType إلى مصدر مختلف عن مصدر التمويل الأصلي ضمن عملية التسوية العادية.
+
+إذا كان المطلوب إعادة تصنيف المصدر، يجب ألا يحدث ذلك ضمن التسوية نفسها دون عملية مالية مستقلة ومثبتة.
+
+أزل جميع المسارات التي تتجاوز التحديث عند فشل الشرط.
+
+استبدلها بـ AccountingException.
+
+يجب أن يتحقق الشرط:
+
+```text
+Settlement Amount =
+Debtor Custody Allocation Reduction =
+Creditor Custody Allocation Restoration =
+Intercompany Receivable Reduction =
+Intercompany Payable Reduction
+```
+
+أي اختلاف يؤدي إلى Rollback كامل.
+
+---
+
+## FIX 24 — Intercompany Approval Reversal
+
+الملف:
+
+`HesabatiRepository.kt:1159–1212`
+
+الدالة approveIntercompanyFinancing تنشئ اعتماداً دون FinancialTransaction.
+
+نفذ عملية:
+
+```kotlin
+suspend fun reverseIntercompanyApproval(
+    settlementId: String,
+    reason: String,
+    idempotencyKey: String
+)
+```
+
+خزّن رابط الاعتماد بمعرف IntercompanyFinancingEntity ومعرف ExpenseFundingSplitEntity والمبلغ المعتمد.
+
+عند إلغاء الاعتماد:
+
+- تحقق من عدم إلغائه مسبقاً.
+- خفض approvedAmount للتمويل.
+- خفض approvedAmount لتخصيص المصروف.
+- خفض approvedAmount للمصروف.
+- لا تغير النقد.
+- لا تنشئ قيداً وهمياً.
+- سجل إلغاء الاعتماد.
+- احتفظ بتاريخ الاعتماد الأصلي.
+- طبق Idempotency.
+
+إذا كانت هناك تسويات تعتمد على الاعتماد المطلوب إلغاؤه، ارفض الإلغاء إلى حين معالجة العمليات التابعة.
+
+طبق الآلية نفسها على اعتماد المصروف الشخصي الذي لا ينتج عنه قيد مالي.
+
+---
+
+## FIX 25 — Prevent Duplicate Approval Paths
+
+الملفات:
+
+- `HesabatiRepository.kt:1159–1212`
+- `HesabatiRepository.kt:1378–1469`
+
+حالياً يوجد مسار اعتماد عام للمصروف، ومسار اعتماد خاص بالتمويل بين الشركات.
+
+امنع تسوية OTHER_COMPANY_EXCEPTION من خلال settleCompanyExpenseSplit إذا كانت ستتجاوز تحديث IntercompanyFinancingEntity.
+
+وجّهها إلى approveIntercompanyFinancing باستخدام معرف التمويل المرتبط.
+
+اجعل لكل نوع اعتماد مساراً مركزياً واحداً.
+
+لا تسمح باعتماد المبلغ مرتين من شاشتين مختلفتين.
+
+---
+
+# PHASE 08 — REVERSAL ENGINE REPAIR
+
+## FIX 26 — Remove Public Mirror Rollback Bypass
+
+الملف:
+
+`HesabatiRepository.kt:2732–2769`
+
+الدالة العامة:
+
+```kotlin
+reverseTransaction(
+    ...,
+    cleanOperationalMirrors: Boolean = true
+)
+```
+
+يجب ألا تحتوي الواجهة العامة على معامل يسمح بتجاوز عكس السجلات التشغيلية.
+
+احذف cleanOperationalMirrors من الدالة العامة.
+
+اجعل reverseTransaction تنفذ دائماً:
+
+- Journal Reversal.
+- Operational Mirror Rollback.
+- Allocation Rollback.
+- Cash Balance Validation.
+- Savings Coverage Validation.
+
+إذا احتاج مسار editTransactionBeforeDailyClosing إلى منع تكرار rollback، عالج ذلك داخل دالة Internal خاصة لا يمكن استدعاؤها من الواجهات أو الخدمات العامة.
+
+لا تعكس قيداً دون آثاره التشغيلية.
+
+---
+
+## FIX 27 — Legacy Salary Reversal
+
+الملف:
+
+`data/ReversalRollbackService.kt:242–261`
+
+المشكلة أن رواتب النسخة القديمة الممولة من عهدة الشركات لا تحتوي بالضرورة على CUSTODY_SALARY allocations.
+
+عند عكس SALARY أو BONUS:
+
+- افحص القيد الأصلي.
+- حدد ما إذا كان يتضمن خصماً من أموال شركة.
+- إذا كان ممولاً من عهدة شركة، تحقق من وجود التخصيصات الأصلية.
+- تحقق من أن مجموع التخصيصات يساوي مبلغ العهدة المستخدمة.
+
+إذا كانت التخصيصات ناقصة أو غير موجودة:
+
+- لا تكمل العكس.
+- سجل Integrity Conflict.
+- اعرض رسالة تطلب معالجة الروابط التاريخية.
+
+لا تستخدم FIFO عشوائياً لإعادة المبلغ.
+
+أما الرواتب المستلمة من خارج العهدة فلا تحتاج إلى تخصيصات سلف.
+
+---
+
+## FIX 28 — Eliminate Settlement REPLACE
+
+الملف:
+
+`core/database/HesabatiDaos.kt:480–481`
+
+الكود الحالي:
+
+```kotlin
+@Insert(onConflict = OnConflictStrategy.REPLACE)
+suspend fun insertSettlement(
+    settlement: SettlementEntity
+)
+```
+
+استخدم:
+
+```kotlin
+@Insert(onConflict = OnConflictStrategy.ABORT)
+suspend fun insertSettlement(
+    settlement: SettlementEntity
+)
+```
+
+وأضف:
+
+```kotlin
+@Update
+suspend fun updateSettlement(
+    settlement: SettlementEntity
+)
+```
+
+داخل:
+
+`ReversalRollbackService.kt:174,222`
+
+استبدل:
+
+```kotlin
+profDao.insertSettlement(
+    st.copy(isReversed = true)
+)
+```
+
+بـ:
+
+```kotlin
+profDao.updateSettlement(
+    st.copy(isReversed = true)
+)
+```
+
+السبب هو منع SQLite REPLACE من حذف السجل وإعادة إنشائه، مما قد يسبب Cascade Delete لتفاصيل التسوية.
+
+حافظ على SettlementItems التاريخية بعد العكس.
+
+---
+
+## FIX 29 — Protect Savings During Reversals
+
+الملف:
+
+`LedgerPostingService.kt:409–430`
+
+بعد إنشاء القيد العكسي داخل المعاملة وقبل اعتمادها:
+
+- تحقق من عدم ظهور رصيد نقدي سالب لكل محفظة ومالك وعملة ومصدر.
+- تحقق من أن المدخرات الشخصية تبقى مغطاة بالنقد الشخصي.
+- تحقق من عدم ظهور تخصيصات تشغيلية سالبة.
+
+إذا أدى العكس إلى عدم تغطية الادخار:
+
+- ارفض العملية.
+- اعرض المبلغ الذي يحتاج المستخدم إلى تحريره من الادخار.
+- لا تحرر الادخار تلقائياً دون موافقة صريحة.
+
+إذا فشل أي شرط، يتم التراجع عن القيد العكسي وعن جميع تحديثات السجلات.
+
+---
+
+# PHASE 09 — FISCAL & DAILY CLOSING
+
+## FIX 30 — Reject Invalid Approval Dates
+
+الملف:
+
+`HesabatiRepository.kt:1404–1407`
+
+احذف:
+
+```kotlin
+approvalDateEpochMs.coerceIn(
+    fy.startDateEpochMs,
+    fy.endDateEpochMs
+)
+```
+
+استبدله بـ:
+
+```kotlin
+val fy = postingService.requireOpenFiscalYear(
+    approvalDateEpochMs
+)
+```
+
+استخدم التاريخ الذي اختاره المستخدم دون تغييره.
+
+إذا كان التاريخ خارج السنة المفتوحة، ارفض العملية برسالة عربية واضحة.
+
+يسمح بتسوية مصروف من سنة سابقة بشرط أن يكون تاريخ التسوية ضمن السنة المفتوحة الحالية.
+
+لا تغير تاريخ المصروف الأصلي.
+
+---
+
+## FIX 31 — Central Posting Date Enforcement
+
+الملف:
+
+`HesabatiRepository.kt`
+
+الدالة:
+
+`commitJournalAtomic()`
+
+حالياً يتم فحص التاريخ والإغلاق في الدوال المستدعية بصورة متفرقة.
+
+اجعل التحقق النهائي قبل الترحيل مركزياً.
+
+استخرج جميع المالكين المتأثرين بالقيد من draft.lines.
+
+حوّل Company Owner IDs إلى Company IDs باستخدام العلاقات الفعلية.
+
+تحقق من:
+
+- السنة المالية.
+- تاريخ الحركة.
+- الإغلاق العام ALL.
+- إغلاق جميع الشركات المتأثرة.
+
+لا تعتمد على companyId الموجود في FinancialTransaction فقط.
+
+يجب منع تسجيل مصروف لشركة B ممول من شركة A إذا كان يوم الشركة A مغلقاً.
+
+طبق القاعدة على:
+
+- Intercompany Financing.
+- Intercompany Settlement.
+- Company Wallet Transfer.
+- Company FX.
+- Reversals.
+- Reimbursement.
+- Salaries from company custody.
+
+استثنِ YEAR_CLOSING من فحص الإغلاق اليومي العادي فقط عبر مسار الإغلاق الداخلي المخصص.
+
+لا تمنح استثناء عاماً لأي نوع آخر.
+
+---
+
+## FIX 32 — Atomic Pre-Closing Backup
+
+الملفات:
+
+- `MoreAndToolsScreen.kt:1251–1256`
+- `HesabatiRepository.kt:3013–3034`
+- `ClosingService.kt:137–151`
+
+المشكلة أن النسخ الاحتياطي والإغلاق ينفذان في عمليتين منفصلتين.
+
+نفذ خدمة مركزية:
+
+```kotlin
+suspend fun closeFiscalYearWithBackup(
+    fiscalYearId: String,
+    recoveryPassphrase: String
+)
+```
+
+تنفذ بالترتيب التالي:
+
+1. الحصول على Maintenance Lock.
+2. منع أي كتابة مالية جديدة.
+3. تشغيل FinancialIntegrityChecker.
+4. إنشاء Backup عبر createLocalBackupLocked.
+5. التحقق من فك التشفير.
+6. التحقق من Checksum.
+7. التحقق من قابلية فتح قاعدة البيانات داخل النسخة.
+8. بدء Room Transaction للإغلاق.
+9. ترحيل قيد الإغلاق.
+10. إغلاق السنة الحالية.
+11. فتح السنة التالية.
+12. Commit.
+13. تحرير القفل.
+
+لا تستدعِ دالة Backup عامة تعيد الحصول على Mutex من داخل القفل الحالي.
+
+احذف verifyBackupFileExists كخيار يسمح بتجاوز التحقق في مسار الإنتاج.
+
+لا يكفي أن يكون ملف النسخة موجوداً وغير فارغ.
+
+---
+
+## FIX 33 — Correct Functional Year Closing
+
+الملف:
+
+`data/ClosingService.kt:175–225`
+
+الإغلاق الحالي يعتمد على debit وcredit وcurrencyCode، ثم يعيد إنشاء functionalDebit وfunctionalCredit انطلاقاً من القيم الأصلية.
+
+هذا يؤدي إلى اختلافات عند وجود عمليات متعددة العملات.
+
+### التنفيذ
+
+أغلق الحسابات المؤقتة مع المحافظة على:
+
+- Original Currency.
+- Original Amount.
+- Functional Currency.
+- Historical Functional Amount.
+- Owner.
+- Account Role.
+
+الطريقة الآمنة هي إنشاء سطور إغلاق معاكسة لسطور الحسابات المؤقتة، وتجميع السطور فقط عندما تتطابق أبعادها وطبيعتها المحاسبية.
+
+لكل سطر إغلاق، أنشئ الطرف المقابل في RETAINED_EARNINGS بالقيم الأصلية والوظيفية نفسها.
+
+لا تعِد تقييم العمليات التاريخية بسعر صرف اليوم.
+
+بعد الإغلاق تحقق من:
+
+- تصفير الحسابات المؤقتة ضمن نطاق السنة.
+- اتزان القيد الوظيفي.
+- عدم تغير النقد.
+- عدم تغير الأصول والخصوم الدائمة.
+- عدم مضاعفة الأرصدة الافتتاحية للسنة التالية.
+
+حافظ على TransactionType.YEAR_CLOSING.
+
+---
+
+## FIX 34 — Daily Closing Immutability
+
+الملف:
+
+`data/ClosingService.kt:35–127`
+
+احسب openingSummary وclosingSummary وpendingCount داخل Repository من البيانات الفعلية.
+
+لا تعتمد على قيم ترسلها الواجهة دون تحقق.
+
+احسب المعلقات وفق تاريخ الإغلاق، لا وفق حالتها الحالية إذا كان الإغلاق يخص تاريخاً سابقاً.
+
+امنع overwrite للإغلاقات النهائية.
+
+أوقف إمكانية إعادة فتح يوم مغلق من الواجهة العادية.
+
+حافظ على سجلات إعادة الفتح التاريخية الموجودة، لكن لا تسمح بإعادة فتح جديدة ضمن هذه الصيانة دون اعتماد سياسة صريحة لها.
+
+التصحيح المعتمد هو إنشاء قيد عكسي أو تصحيحي في يوم مفتوح.
+
+---
+
+# PHASE 10 — MULTI-CURRENCY REPAIR
+
+## FIX 35 — Historical Exchange Rate Resolution
+
+الملفات:
+
+- `core/accounting/ExchangeRateResolver.kt`
+- `data/LedgerPostingService.kt:434–442`
+- `data/HesabatiRepository.kt:2202–2218`
+- `data/HesabatiRepository.kt:2385–2392`
+
+محرك ExchangeRateResolver يدعم asOfEpochMs لكن عمليات الترحيل لا تستخدمه دائماً.
+
+عدّل:
+
+```kotlin
+resolveFunctionalAmountOrNull(...)
+```
+
+ليستقبل:
+
+```kotlin
+asOfEpochMs: Long
+```
+
+ومرره إلى:
+
+```kotlin
+ExchangeRateResolver.resolveRate(
+    fromCurrency,
+    functionalCurrency,
+    rates,
+    asOfEpochMs = asOfEpochMs
+)
+```
+
+طبق تاريخ الحركة على:
+
+- FX Exchange.
+- FX Commission.
+- Gold Sales.
+- Historical Financial Reports.
+
+أما تقييم الثروة الحالي فيستخدم الأسعار اليدوية السارية في تاريخ التقييم الحالي.
+
+لا تسمح باستخدام سعر صرف أدخل بتاريخ لاحق لتقييم قيد تاريخي أثناء ترحيله.
+
+---
+
+## FIX 36 — Currency Precision
+
+الملفات:
+
+- ExchangeRateResolver.kt
+- AccountingEngine.kt
+- MoneyModels.kt
+- HesabatiRepository.kt
+
+أزل استخدام:
+
+```kotlin
+setScale(2, ...)
+```
+
+كقاعدة عامة لجميع العملات.
+
+استخدم Currency Precision الموجودة في CurrencyEntity أو قواعد العملات المعتمدة في المشروع.
+
+حافظ على دقة مرتفعة لسعر الصرف الوسيط باستخدام MathContext مناسب.
+
+طبق التقريب النهائي حسب دقة العملة عند:
+
+- الترحيل.
+- تخصيص التكلفة.
+- العمولة.
+- الربح والخسارة.
+
+لا تقرب أسعار التحويل العكسية إلى صفر بسبب استخدام Scale غير كافٍ.
+
+لا تستخدم قيمة 0.01 مصطنعة لمعالجة نتيجة تقريب غير صالحة.
+
+---
+
+## FIX 37 — Functional Amount Provenance
+
+الملف:
+
+`HesabatiRepository.kt:2202–2210`
+
+إذا تم تمرير functionalValue يدوياً:
+
+- تحقق من أن القيمة موجبة.
+- تحقق من العملة الوظيفية.
+- احفظ أنها قيمة يدوية.
+- احفظ سعر الصرف المستنتج أو المستخدم.
+- احفظ تاريخ الحركة.
+- لا تقبلها كقيمة غير موثقة.
+
+افصل عملة التقييم الحالية في UI عن القيم الوظيفية التاريخية المخزنة في القيود.
+
+لا تغير عملة القيد القديم لمجرد تغيير المستخدم عملة العرض.
+
+لا تعد ترحيل القيود السابقة.
+
+---
+
+## FIX 38 — Company FX Ownership
+
+الملف:
+
+`HesabatiRepository.kt:2184,2239–2245`
+
+عند تنفيذ الصرافة لصالح مالك تابع لشركة:
+
+- استخرج companyId من ownerId.
+- لا تمرر companyId = null.
+- تحقق من الإغلاق الخاص بالشركة.
+- تحقق من مصدر التمويل الأصلي.
+- لا تخلط السلف والمقبوضات.
+
+لا تسمح بصرافة عهدة شركة إذا لم يتم تحديث تخصيصات المصدر والعملة بصورة صحيحة.
+
+إذا لم تكن دورة صرافة أموال الشركات مكتملة محاسبياً، امنع هذا المسار مؤقتاً برسالة واضحة بدلاً من السماح بإنشاء أرصدة تشغيلية غير متطابقة.
+
+حافظ على الصرافة الشخصية العاملة.
+
+---
+
+# PHASE 11 — GOLD & DEBT CONSISTENCY
+
+## FIX 39 — Gold Sale Rounding Reconciliation
+
+الملفات:
+
+- `HesabatiRepository.kt:2434–2484`
+- `AccountingEngine.kt:687–720`
+
+المشكلة أن المحرك يحول تكلفة الذهب الإجمالية إلى عملة البيع، بينما Repository يحول كل تخصيص منفرداً.
+
+قد تنتج فروقات تقريب.
+
+### التنفيذ
+
+احسب:
+
+```text
+Total Converted Cost
+```
+
+مرة واحدة وفق قواعد المحرك المحاسبي.
+
+لكل تخصيص باستثناء الأخير، احسب حصته وفق سياسة التقريب.
+
+التخصيص الأخير:
+
+```text
+Final Allocation Cost =
+Total Converted Cost -
+Sum of Previous Allocation Costs
+```
+
+طبق القاعدة نفسها عند توزيع عائد البيع.
+
+يجب أن تتحقق العلاقات:
+
+```text
+SUM(Allocated Proceeds) = Sale Proceeds
+```
+
+```text
+SUM(Converted Allocated Cost) =
+Journal Converted Gold Cost
+```
+
+```text
+SUM(Realized Profit/Loss) =
+Journal Realized Profit/Loss
+```
+
+احتفظ بالتكلفة الأصلية بعملة الاقتناء والتكلفة المحولة بعملة البيع بصورة غير ملتبسة.
+
+لا تسمح بتجميع تكاليف مقتنيات بعملات مختلفة دون تحويل موثق.
+
+---
+
+## FIX 40 — Legacy Company Debts in Net Worth
+
+الملف:
+
+`viewmodel/HesabatiViewModel.kt:495–514`
+
+النسخة الحالية تستبعد:
+
+- COMPANY_RECEIVABLE
+- COMPANY_PAYABLE
+
+رغم أن النسخة السابقة كانت ترحل هذه الأنواع إلى الحسابات الشخصية.
+
+### التنفيذ
+
+اعتمد دفتر الأستاذ لتحديد الذمم الشخصية المسجلة فعلياً.
+
+استخرج:
+
+- LOAN_RECEIVABLE.
+- DEBT_PAYABLE.
+- PERSONAL_RECEIVABLE_FROM_COMPANY.
+
+حسب المالك والعملة.
+
+أدخل الديون التاريخية المرتبطة بالقيود وفق أثرها المالي الحقيقي.
+
+لا تحتسب DebtEntity وLedger Balance مرتين.
+
+إذا كانت هناك ديون قديمة غير مرتبطة بقيود أو غير قابلة للتصنيف بصورة قطعية، أظهرها ضمن Integrity Conflicts.
+
+حافظ على منع إنشاء ديون شركات جديدة عبر المسار الشخصي الخاطئ.
+
+لا تحذف الديون القديمة ولا تخفها من التقارير.
+
+---
+
+# PHASE 12 — FINANCIAL INTEGRITY CHECKER
+
+## FIX 41 — Consistent Audit Snapshot
+
+الملف:
+
+`core/accounting/FinancialIntegrityChecker.kt`
+
+الدالة:
+
+`runFullAudit()`
+
+الأسطر: 50–80.
+
+المشكلة أن المحرك ينفذ استعلامات متعددة دون ضمان أنها تقرأ الحالة نفسها.
+
+نفذ جميع استعلامات التدقيق داخل Room Transaction متسقة.
+
+نسق التدقيق مع DatabaseMaintenanceCoordinator.
+
+إذا استدعي الفحص من داخل معاملة الإغلاق، استخدم المسار الداخلي المناسب دون الحصول على Mutex مرة ثانية.
+
+لا تسمح بتغيير قاعدة البيانات أثناء تجميع نتائج التدقيق.
+
+---
+
+## FIX 42 — Funding Source-Level Negative Cash
+
+الملف:
+
+`FinancialIntegrityChecker.kt:316–340`
+
+الفحص الحالي يعتمد على:
+
+```text
+Wallet + Owner + Currency
+```
+
+وسّعه ليعتمد على:
+
+```text
+Wallet + Owner + Currency + FundingSourceType
+```
+
+مثال يجب اكتشافه:
+
+- Company Advance: -100 USD
+- Customer Collections: +500 USD
+- Total Owner Balance: +400 USD
+
+يجب تسجيل مشكلة حرجة رغم أن الإجمالي موجب.
+
+تحقق من جميع المحافظ المشتركة والمستقلة.
+
+لا تحصر فحص صلاحيات الملكية بالمحافظ EXCLUSIVE فقط إذا كانت قواعد المحفظة المشتركة تحدد مالكين مسموحاً لهم.
+
+---
+
+## FIX 43 — Exact Gold Reconciliation
+
+الملف:
+
+`FinancialIntegrityChecker.kt:178–225`
+
+احذف السماح العام بفارق:
+
+```kotlin
+BigDecimal("0.05")
+```
+
+قارن القيم بعد توحيدها حسب Currency Precision الفعلية.
+
+تحقق من:
+
+- Gold Ledger Balance.
+- Remaining Book Cost.
+- Remaining Gross Weight.
+- Remaining Non-Gold Weight.
+- Active Disposal Allocations.
+- Original Acquisition Cost.
+- Realized Profit/Loss.
+
+لا تسمح بوجود فروق بعد بيع كامل المقتنى.
+
+---
+
+## FIX 44 — Complete Debt Reconciliation
+
+الملف:
+
+`FinancialIntegrityChecker.kt:227–278`
+
+أكمل مطابقة:
+
+```text
+DEBT_PAYABLE
+```
+
+مع الديون الدائنة الفعالة.
+
+تحقق أيضاً من:
+
+- DebtPayment.transactionId موجود.
+- DebtPayment.debtId موجود.
+- DebtEntity.transactionId موجود عند وجوب وجوده.
+- مجموع الدفعات الفعالة يطابق paidAmount.
+- المبلغ المتبقي غير سالب.
+- أصل الدين يطابق أثره في دفتر الأستاذ.
+- سجلات الديون المعكوسة لا تدخل في الأرصدة الفعالة.
+
+لا تكتفِ بفحص الديون المدينة LOAN_RECEIVABLE.
+
+---
+
+## FIX 45 — Custody Mirror Reconciliation
+
+أضف مطابقة كاملة بين دفتر الأستاذ والسجلات التشغيلية للسلف والمقبوضات.
+
+حسب:
+
+- Company.
+- Owner.
+- Currency.
+- FundingSourceType.
+- Wallet.
+- SourceRecord.
+
+تحقق من:
+
+```text
+Ledger Advance Cash =
+SUM(Active Advance Wallet Allocations)
+```
+
+```text
+Ledger Collection Cash =
+SUM(Active Collection Wallet Allocations)
+```
+
+```text
+Operational Remaining Cash =
+SUM(Source Wallet Remaining Allocations)
+```
+
+تحقق أيضاً من حسابات العهدة والمقبوضات والمصاريف المعلقة وفق معادلات المحرك الحالية.
+
+تحقق من تخصيصات التمويل المتبادل والتسويات.
+
+أضف فحصاً لوجود OperationExecutionEntity يشير إلى نتيجة أو قيد مفقود.
+
+أضف فحصاً للمعرفات التاريخية MIGDUP إن وجدت.
+
+لا تستخدم مجموعاً عاماً يخفي الفروقات بين الشركات أو المصادر.
+
+---
+
+## FIX 46 — Honest Integrity Status
+
+لا تعرض:
+
+"جميع القواعد المحاسبية سليمة"
+
+إذا كان التقرير يحتوي على تحذيرات أو حالات غير قابلة للتحقق.
+
+استخدم حالات منفصلة:
+
+- HEALTHY
+- HEALTHY_WITH_WARNINGS
+- CRITICAL_ERRORS
+- INCOMPLETE_AUDIT
+
+احسب عدد الفحوص من الفحوص المنفذة فعلياً، لا من رقم ثابت إذا زاد عدد الفحوص.
+
+لا تسمح لإغلاق السنة إذا وجدت مشكلات حرجة أو تعذر التحقق من البيانات الضرورية للإغلاق.
+
+لا تقم بالإصلاح التلقائي للسجلات المحاسبية من داخل FinancialIntegrityChecker.
+
+---
+
+# PHASE 13 — FINAL UI & PERFORMANCE HARDENING
+
+## FIX 47 — Prevent Concurrent Submissions
+
+الملف:
+
+`viewmodel/HesabatiViewModel.kt:728–765`
+
+الدالة:
+
+`runSafely()`
+
+المشكلة أن كل استدعاء ينشئ Coroutine جديدة حتى عندما تكون هناك عملية حفظ قيد التنفيذ.
+
+### التنفيذ
+
+أنشئ Single-Flight Operation Guard.
+
+استخدم Operation Key أو Screen Submission Key مناسباً.
+
+يجب أن يحدث حجز حالة العملية قبل إطلاق Coroutine، وليس بعد بدء تنفيذها.
+
+عند محاولة حفظ الطلب نفسه أثناء التنفيذ:
+
+- ارفض الاستدعاء الثاني.
+- لا تنشئ طلباً إضافياً.
+- لا تغير حالة العملية الأولى.
+
+حرر حالة التنفيذ داخل finally.
+
+حافظ على:
+
+- CancellationException propagation.
+- Success callbacks.
+- Error callbacks.
+- Arabic Error Messages.
+
+لا تستخدم Loading State وحدها كبديل عن Idempotency.
+
+---
+
+## FIX 48 — UI Save Lifecycle
+
+طبق التعديلات الوظيفية الضرورية فقط على:
+
+- TransactionsAndEntryScreens.kt
+- CompaniesScreen.kt
+- DebtManagementSection.kt
+- PersonalFinanceScreen.kt
+- MoreAndToolsScreen.kt
+
+أثناء حفظ العملية:
+
+- تعطيل زر الحفظ.
+- إظهار حالة الحفظ.
+- منع الإرسال المكرر.
+
+عند الفشل:
+
+- عدم إغلاق النافذة.
+- عدم مسح البيانات.
+- إعادة تفعيل الزر.
+- المحافظة على هوية الطلب عند Retry الصحيح.
+
+عند النجاح:
+
+- إغلاق النافذة أو تجهيز حركة جديدة.
+- تحديث الأرصدة عبر Flow.
+- عدم إعادة تحميل التطبيق بالكامل.
+
+لا تغير الألوان أو الخطوط أو التصميم العام.
+
+---
+
+## FIX 49 — Project Spend & Savings Guards
+
+حافظ على getProjectSpendByCurrency() الموجود.
+
+تأكد من أن مصروفات المشروع مشتقة من العمليات الفعالة دون احتساب القيد المعكوس مرتين.
+
+داخل:
+
+```kotlin
+upsertSavingGoal()
+```
+
+امنع تعديل allocatedAmount مباشرة بطريقة تتجاوز:
+
+- allocateToSavingGoal()
+- releaseFromSavingGoal()
+
+اجعل تعديل بيانات الهدف منفصلاً عن تعديل تخصيص الأموال.
+
+عند إنشاء هدف جديد، تحقق من أن allocatedAmount يبدأ بقيمة صحيحة ولا يؤدي إلى حجز نقد غير متوفر.
+
+---
+
+## FIX 50 — Preserve Targeted Balance Queries
+
+حافظ على الاستعلامات الجديدة داخل LedgerPostingService.
+
+لا تعد إدخال loadAllDraftLines في عمليات الحفظ اليومية.
+
+لا تحول القيم المالية إلى SQLite REAL.
+
+استخدم BigDecimal للصفوف المحددة بواسطة الاستعلامات والفهارس الحالية.
+
+لا تنفذ Refactoring شاملاً لـ HesabatiRepository خلال هذه الصيانة.
+
+لا تنشئ ViewModels جديدة لجميع الشاشات دفعة واحدة.
+
+اكتفِ بما يلزم لمنع إعادة الحسابات غير الضرورية:
+
+- distinctUntilChanged.
+- Stable Flow collections.
+- Lifecycle-aware observation.
+- Pagination للحركات الكبيرة إذا كانت قابلة للتطبيق دون كسر التقارير الحالية.
+
+حافظ على نتائج التقارير كاملة، حتى إذا كانت الواجهة تعرض الحركات على دفعات.
+
+---
+
+# PHASE 14 — FINAL ACCOUNTING INVARIANTS
+
+قبل اعتبار الصيانة مكتملة، يجب أن يطبق الكود القواعد التالية:
+
+## Cash Ownership
+
+رصيد المحفظة الفعلي يساوي مجموع أموال المالكين داخلها.
+
+لا يسمح باستخدام رصيد شركة لتغطية نقص رصيد شخصي أو رصيد شركة أخرى دون عملية تمويل موثقة.
+
+## Custody
+
+السلفة والمقبوضات مصدران مستقلان.
+
+لا يسمح باستخدام فائض أحدهما لإخفاء عجز الآخر.
+
+## Approval
+
+اعتماد المصروف لا يؤدي إلى خصم النقد مرة أخرى.
+
+## Reimbursement
+
+استرداد المصروف الشخصي المدفوع عن الشركة ليس دخلاً شخصياً جديداً.
+
+## Transfers
+
+التحويل بين محافظ المالك نفسه لا يغير ثروته أو ملكية الأموال.
+
+## Idempotency
+
+إعادة الطلب نفسه لا تغير أي رصيد بعد نجاحه الأول.
+
+## Reversal
+
+القيد العكسي يلغي الأثر المالي والتشغيلي كاملاً دون حذف التاريخ المالي.
+
+## Gold
+
+الوزن والتكلفة المتبقية والأرباح المحققة تتطابق مع دفتر الأستاذ.
+
+## Debts
+
+أصل الدين والدفعات والمتبقي تتطابق مع القيود المالية.
+
+## Net Worth
+
+```text
+Personal Cash
++ Personal Receivables
++ Gold Value
+- Personal Liabilities
+= Personal Net Worth
+```
+
+لا تدخل أموال الشركات في الثروة الشخصية.
+
+لا يحتسب الادخار مرتين.
+
+## Backup
+
+لا تعتبر الاستعادة ناجحة قبل فتح قاعدة البيانات والتحقق منها.
+
+---
+
+# PHASE 15 — FINAL VERIFICATION ONLY
+
+## 51. Testing Policy
+
+ممنوع تشغيل الاختبارات أو Gradle أثناء تنفيذ FIX 01 إلى FIX 50.
+
+بعد الانتهاء من جميع التعديلات، استخدم الاختبارات الحالية داخل:
+
+`app/src/test/java/com/example/`
+
+خصوصاً:
+
+- AccountingEngineMandatoryTests.kt
+- HesabatiRepositoryRobolectricTest.kt
+- MultiCurrencyWalletEnforcementTest.kt
+
+أضف اختبارات مركزة فقط للثغرات المحددة.
+
+لا تنشئ اختبارات تجميلية أو اختبارات لكل Getter وSetter.
+
+لا تنشئ اختبارات Snapshot لجميع الواجهات.
+
+لا تشغّل اختبارات غير مرتبطة بالصيانة لمجرد زيادة عدد الاختبارات.
+
+## 52. Mandatory Regression Scenarios
+
+نفذ الحالات التالية ضمن مجموعات اختبار صغيرة:
+
+### A. Migration
+
+- ترقية قاعدة V2 تحتوي بيانات مالية.
+- ترقية V3 إلى V4.
+- الحفاظ على transactionId الأصلي عند وجود تكرارات.
+- عدم إنشاء سجلات MIGDUP جديدة.
+- المحافظة على أوزان الذهب وتكاليفه التاريخية.
+
+### B. Idempotency
+
+- تكرار إنشاء دين.
+- تكرار دفعة دين.
+- تكرار بيع ذهب.
+- تكرار اعتماد مصروف.
+- تكرار تسوية بين الشركات.
+- رفض استخدام المفتاح نفسه مع طلب مختلف.
+
+### C. Custody & Intercompany
+
+- تحويل سلفة بين محفظتين ثم استخدامها.
+- منع استخدام مصدر من محفظة غير مرتبطة به.
+- تسوية تمويل جزئية ثم عكسها.
+- تطابق رصيد الشركة الدائنة مع المصدر التشغيلي.
+- رفض العمليات المؤثرة على شركة يومها مغلق.
+
+### D. Reversal
+
+- عكس عملية رد مقبوضات.
+- عكس راتب ممول من سلفة.
+- عكس بيع ذهب.
+- عكس دفعة دين.
+- المحافظة على SettlementItems بعد العكس.
+- منع العكس عندما يسبب نقداً سالباً أو ادخاراً غير مغطى.
+
+### E. Multi-Currency
+
+- صرافة بين عملتين مختلفتين عن عملة التقييم.
+- استخدام سعر الصرف التاريخي الصحيح.
+- اختبار عملة ذات دقة مختلفة عن منزلتين.
+- تطابق ربح بيع الذهب متعدد العملات مع القيد.
+- إغلاق الحسابات المؤقتة بالقيم الوظيفية الصحيحة.
+
+### F. Backup & Restore
+
+- نسخة مشفرة سليمة.
+- رفض كلمة استعادة خاطئة.
+- رفض نسخة تالفة.
+- محاكاة توقف التطبيق بعد تبديل ملف قاعدة البيانات وقبل تبديل المفتاح.
+- محاكاة توقف التطبيق بعد تبديل المفتاح.
+- التراجع عند فشل فتح القاعدة الجديدة.
+- رفض استخدام Repository تابع للجيل القديم.
+
+استخدم Failure Injection لاختبار حالات الانقطاع دون الحاجة إلى إطفاء الهاتف فعلياً.
+
+اختبار Android Keystore وSQLCipher الحقيقي على هاتفين لا يعتبر ناجحاً إلا إذا تم تنفيذه فعلياً على بيئة تدعم ذلك.
+
+لا تستخدم نجاح Robolectric وحده كدليل على نجاح الاستعادة بين الأجهزة.
+
+---
+
+# PHASE 16 — FINAL BUILD
+
+بعد اكتمال الإصلاحات فقط، نفذ اختبارات الوحدات المستهدفة.
+
+إذا كان Gradle Wrapper متاحاً:
+
+```bash
+./gradlew :app:testDebugUnitTest \
+  --tests "com.example.AccountingEngineMandatoryTests" \
+  --tests "com.example.HesabatiRepositoryRobolectricTest" \
+  --tests "com.example.MultiCurrencyWalletEnforcementTest" \
+  --console=plain
+```
+
+أضف أسماء مجموعات Regression Tests الجديدة الفعلية إلى الأمر.
+
+ثم نفذ:
+
+```bash
+./gradlew :app:assembleDebug --console=plain
+```
+
+على Windows استخدم gradlew.bat.
+
+إذا لم يكن Gradle Wrapper موجوداً وكان Gradle مثبتاً ومتوافقاً، استخدم Gradle المتاح.
+
+لا تغير إصدارات Kotlin أو AGP أو Room عشوائياً بهدف تجاوز أخطاء البناء.
+
+إذا ظهرت أخطاء Compilation:
+
+- أصلح التعريف أو الاستدعاء الخاطئ.
+- لا تحذف الميزة.
+- لا تستبدل المنطق المالي ببيانات وهمية.
+- أعد بناء الجزء المطلوب فقط.
+
+إذا فشل اختبار:
+
+- أصلح السبب الفعلي.
+- لا تحذف الاختبار.
+- لا تخفف شروطه لمجرد تمريره.
+- أعد تشغيل الاختبار المتأثر فقط.
+
+لا تشغل connectedAndroidTest دون توفر جهاز Android أو Emulator مناسب.
+
+إذا كانت بيئة Google AI Studio لا تدعم Android Build، اذكر ذلك صراحة وأكمل تعديلات الكود.
+
+لا تكتب BUILD PASS دون عملية بناء ناجحة فعلياً.
+
+---
+
+# PHASE 17 — DELIVERY
+
+بعد اكتمال الصيانة أنشئ مجلداً:
+
+```text
+deploy/
+├── HESABATI-debug.apk
+├── REPAIR_REPORT.md
+├── DATABASE_MIGRATION.md
+├── BACKUP_RECOVERY.md
+├── TEST_RESULTS.md
+└── SHA256SUMS.txt
+```
+
+ضع APK فقط إذا تم بناؤه فعلياً.
+
+إذا توفر مفتاح التوقيع الصحيح، يمكن إضافة Release APK بنفس هوية التطبيق وتوقيعه السابق.
+
+لا تولد مفتاح توقيع جديداً.
+
+لا تسمِّ Debug APK نسخة Release.
+
+احسب SHA256 للملفات الناتجة فعلياً.
+
+لا تضع ملفات وهمية لإكمال المجلد.
+
+---
+
+# PHASE 18 — FINAL EXECUTION REPORT
+
+قدم التقرير النهائي بهذا الشكل:
+
+| FIX ID | File | Function | Implementation Status | Verification |
+|---|---|---|---|---|
+
+استخدم إحدى الحالات:
+
+- FIXED
+- FIXED — NOT RUNTIME VERIFIED
+- PARTIALLY FIXED
+- BLOCKED
+
+لا تستخدم FIXED إذا كان التعديل غير مكتمل.
+
+يجب أن يتضمن التقرير النهائي:
+
+- حالة Compilation Blockers.
+- حالة Migration V4.
+- حالة حماية البيانات القديمة.
+- حالة الاستعادة بعد انقطاع التطبيق.
+- حالة Google Drive Backup.
+- حالة Idempotency.
+- حالة المحافظ الهجينة.
+- حالة التمويل بين الشركات.
+- حالة القيود العكسية.
+- حالة الذهب والديون.
+- حالة الإغلاق السنوي.
+- حالة FinancialIntegrityChecker.
+- عدد الاختبارات المنفذة فعلياً.
+- عدد الاختبارات الناجحة والفاشلة.
+- نتيجة Gradle Build الحقيقية.
+- مسار APK الناتج.
+- الأمور التي تتطلب اختباراً على هاتف حقيقي.
+
+---
+
+# FINAL DIRECTIVE
+
+نفذ FIX 01 إلى FIX 50 بالترتيب المحدد.
+
+لا تعد تحليل المستودع من الصفر.
+
+لا تهدر الرصيد في تقارير تحليلية قبل التنفيذ.
+
+اقرأ فقط السياق البرمجي الضروري لتطبيق الإصلاحات المحددة.
+
+لا تضف ميزات غير مطلوبة.
+
+لا تغير التصميم الحالي.
+
+لا تنفذ الاختبارات بعد كل إصلاح.
+
+لا تنفذ Build بعد كل إصلاح.
+
+نفذ الكود كاملاً أولاً.
+
+ثم نفذ اختبارات Regression الضرورية.
+
+ثم نفذ البناء النهائي.
+
+ثم جهز ملفات التسليم.
+
+لا تعتبر المشروع جاهزاً للاستخدام المالي الحقيقي إذا بقيت مشكلة حرجة تتعلق بسلامة الأرصدة أو ترقية قاعدة البيانات أو الاستعادة.
+
+**IMPLEMENT ALL SPECIFIED FIXES NOW.**
+
+**DO NOT RETURN AN ANALYSIS. RETURN IMPLEMENTED CODE AND VERIFIED RESULTS.**

@@ -44,6 +44,7 @@ import com.example.hesabati.core.reporting.ArabicPdfGenerator
 import com.example.hesabati.core.reporting.DebtLegalProofEngine
 import com.example.hesabati.core.reporting.ShareManager
 import com.example.hesabati.core.smart.SmartInputLearningEngine
+import com.example.hesabati.data.OperationRequestIdentity
 import com.example.hesabati.viewmodel.HesabatiUiState
 import com.example.hesabati.viewmodel.HesabatiViewModel
 import kotlinx.coroutines.Dispatchers
@@ -323,89 +324,115 @@ fun DebtsAndProjectsTab(
         }
     }
 
-    // Create Debt Modal Bottom Sheet (Lent or Borrowed)
+    // Create Debt Modal Bottom Sheet (Lent or Borrowed) — FIX 19 & FIX 48
     createDebtDirection?.let { initialDir ->
+        var isSavingDebt by remember(initialDir) { mutableStateOf(false) }
         CreateDebtSheet(
             initialDirection = initialDir,
             uiState = uiState,
             viewModel = viewModel,
-            onDismiss = { createDebtDirection = null },
-            onSaveDebt = { params, openProofImmediately ->
-                scope.launch {
-                    try {
-                        val created = withContext(Dispatchers.IO) {
-                            viewModel.repository.createDebtWithLedger(
-                                direction = params.direction,
-                                counterpartyName = params.counterpartyName,
-                                counterpartyPhone = params.counterpartyPhone,
-                                personalWalletId = params.walletId,
-                                amount = params.amount,
-                                currencyCode = params.currencyCode,
-                                installmentCount = params.installmentCount,
-                                dueDateEpochMs = params.dueDateEpochMs,
-                                notes = params.notes,
-                                counterpartyNationalId = params.counterpartyNationalId,
-                                witnessName = params.witnessName,
-                                witnessPhone = params.witnessPhone,
-                                handoverMethod = params.handoverMethod
-                            )
+            isSaving = isSavingDebt,
+            onDismiss = { if (!isSavingDebt) createDebtDirection = null },
+            onSaveDebt = { params, identity, openProofImmediately ->
+                val opKey = "create_debt_${identity.idempotencyKey}"
+                if (isSavingDebt || viewModel.isOperationInFlight(opKey)) return@CreateDebtSheet
+                isSavingDebt = true
+                var createdDebt: DebtEntity? = null
+                viewModel.runSafely(
+                    successMsg = null,
+                    operationKey = opKey,
+                    onResult = { res ->
+                        isSavingDebt = false
+                        if (res.isSuccess) {
+                            val created = createdDebt
+                            if (created != null) {
+                                viewModel.showMessage("تم تسجيل الدين (${DebtLegalProofEngine.resolveDocumentNumber(created)}) وترحيل القيد المحاسبي")
+                                createDebtDirection = null
+                                if (openProofImmediately) {
+                                    proofDebtId = created.id
+                                }
+                            } else {
+                                createDebtDirection = null
+                            }
                         }
-                        viewModel.showMessage("تم تسجيل الدين (${DebtLegalProofEngine.resolveDocumentNumber(created)}) وترحيل القيد المحاسبي")
-                        createDebtDirection = null
-                        if (openProofImmediately) {
-                            proofDebtId = created.id
-                        }
-                    } catch (e: Exception) {
-                        viewModel.showMessage(e.message ?: "تعذّر تسجيل الدين")
                     }
+                ) {
+                    createdDebt = viewModel.repository.createDebtWithLedger(
+                        direction = params.direction,
+                        counterpartyName = params.counterpartyName,
+                        counterpartyPhone = params.counterpartyPhone,
+                        personalWalletId = params.walletId,
+                        amount = params.amount,
+                        currencyCode = params.currencyCode,
+                        installmentCount = params.installmentCount,
+                        dueDateEpochMs = params.dueDateEpochMs,
+                        notes = params.notes,
+                        counterpartyNationalId = params.counterpartyNationalId,
+                        witnessName = params.witnessName,
+                        witnessPhone = params.witnessPhone,
+                        handoverMethod = params.handoverMethod,
+                        dateEpochMs = identity.operationDateEpochMs,
+                        idempotencyKey = identity.idempotencyKey
+                    )
                 }
             }
         )
     }
 
-    // Debt Payment Modal Bottom Sheet
+    // Debt Payment Modal Bottom Sheet — FIX 19 & FIX 48
     debtToPay?.let { debt ->
+        var isSavingPayment by remember(debt.id) { mutableStateOf(false) }
         RecordDebtPaymentSheet(
             debt = debt,
             uiState = uiState,
             viewModel = viewModel,
-            onDismiss = { debtToPay = null },
-            onConfirmPayment = { walletId, principal, fee, note, shareReceiptImmediately ->
-                scope.launch {
-                    try {
-                        val payment = withContext(Dispatchers.IO) {
-                            viewModel.repository.recordDebtPayment(
-                                debtId = debt.id,
-                                personalWalletId = walletId,
-                                principalAmount = principal,
-                                interestOrFee = fee,
-                                note = note
+            isSaving = isSavingPayment,
+            onDismiss = { if (!isSavingPayment) debtToPay = null },
+            onConfirmPayment = { walletId, principal, fee, note, identity, shareReceiptImmediately ->
+                val opKey = "debt_pay_${identity.idempotencyKey}"
+                if (isSavingPayment || viewModel.isOperationInFlight(opKey)) return@RecordDebtPaymentSheet
+                isSavingPayment = true
+                var recordedPayment: DebtPaymentEntity? = null
+                var updatedDebtRef: DebtEntity? = null
+                viewModel.runSafely(
+                    successMsg = null,
+                    operationKey = opKey,
+                    onResult = { res ->
+                        isSavingPayment = false
+                        if (res.isSuccess) {
+                            val payment = recordedPayment
+                            val updatedDebt = updatedDebtRef ?: debt.copy(paidAmount = debt.paidAmount.add(principal))
+                            viewModel.showMessage(
+                                if (updatedDebt.remainingAmount.compareTo(BigDecimal.ZERO) == 0) {
+                                    "تم سداد الدين بالكامل وإصدار المخالصة"
+                                } else {
+                                    "تم تسجيل دفعة الدين بنجاح"
+                                }
                             )
-                        }
-                        val updatedDebt = withContext(Dispatchers.IO) {
-                            viewModel.repository.db.personalWealthDao().getDebtById(debt.id)
-                        } ?: debt.copy(paidAmount = debt.paidAmount.add(principal))
-
-                        viewModel.showMessage(
-                            if (updatedDebt.remainingAmount.compareTo(BigDecimal.ZERO) == 0) {
-                                "تم سداد الدين بالكامل وإصدار المخالصة"
-                            } else {
-                                "تم تسجيل دفعة الدين بنجاح"
+                            debtToPay = null
+                            if (shareReceiptImmediately && payment != null) {
+                                val receiptMsg = DebtLegalProofEngine.buildPaymentReceiptLegalMessage(
+                                    debt = updatedDebt,
+                                    payment = payment,
+                                    userFullName = uiState.prefs.userFullName,
+                                    useArabicDigits = arDigits
+                                )
+                                ShareManager.shareDirectToWhatsAppPhone(context, updatedDebt.counterpartyPhone, receiptMsg)
                             }
-                        )
-                        debtToPay = null
-                        if (shareReceiptImmediately) {
-                            val receiptMsg = DebtLegalProofEngine.buildPaymentReceiptLegalMessage(
-                                debt = updatedDebt,
-                                payment = payment,
-                                userFullName = uiState.prefs.userFullName,
-                                useArabicDigits = arDigits
-                            )
-                            ShareManager.shareDirectToWhatsAppPhone(context, updatedDebt.counterpartyPhone, receiptMsg)
                         }
-                    } catch (e: Exception) {
-                        viewModel.showMessage(e.message ?: "تعذّر تسجيل الدفعة")
                     }
+                ) {
+                    val payment = viewModel.repository.recordDebtPayment(
+                        debtId = debt.id,
+                        personalWalletId = walletId,
+                        principalAmount = principal,
+                        interestOrFee = fee,
+                        note = note,
+                        dateEpochMs = identity.operationDateEpochMs,
+                        idempotencyKey = identity.idempotencyKey
+                    )
+                    recordedPayment = payment
+                    updatedDebtRef = viewModel.repository.db.personalWealthDao().getDebtById(debt.id)
                 }
             }
         )
@@ -674,8 +701,9 @@ private fun CreateDebtSheet(
     initialDirection: DebtDirection,
     uiState: HesabatiUiState,
     viewModel: HesabatiViewModel,
+    isSaving: Boolean,
     onDismiss: () -> Unit,
-    onSaveDebt: (NewDebtParams, Boolean) -> Unit
+    onSaveDebt: (NewDebtParams, OperationRequestIdentity, Boolean) -> Unit
 ) {
     val focusManager = LocalFocusManager.current
     val semantic = LocalHesabatiColors.current
@@ -1044,12 +1072,25 @@ private fun CreateDebtSheet(
                 )
             }
 
+            var debtIdentity by remember(initialDirection) { mutableStateOf(OperationRequestIdentity()) }
+            var lastDebtSig by remember(initialDirection) { mutableStateOf<String?>(null) }
+
             Button(
                 onClick = {
                     val amt = parsedAmount ?: return@Button
-                    if (counterpartyName.isBlank() || amt <= BigDecimal.ZERO || selectedWalletId.isBlank()) return@Button
+                    if (isSaving || counterpartyName.isBlank() || amt <= BigDecimal.ZERO || selectedWalletId.isBlank()) return@Button
                     val dueDays = dueDaysText.toLongOrNull()
-                    val dueEpoch = dueDays?.takeIf { it > 0 }?.let { System.currentTimeMillis() + it * 86_400_000L }
+                    val sig = listOf(
+                        direction.name, counterpartyName.trim(), counterpartyPhone.trim(),
+                        counterpartyNationalId.trim(), witnessName.trim(), witnessPhone.trim(),
+                        handoverMethod, selectedWalletId, selectedCurrency, amt.stripTrailingZeros().toPlainString(),
+                        installmentCountText.trim(), dueDays?.toString().orEmpty(), notes.trim()
+                    ).joinToString("|")
+                    if (lastDebtSig != null && lastDebtSig != sig) {
+                        debtIdentity = OperationRequestIdentity()
+                    }
+                    lastDebtSig = sig
+                    val dueEpoch = dueDays?.takeIf { it > 0 }?.let { debtIdentity.operationDateEpochMs + it * 86_400_000L }
                     onSaveDebt(
                         NewDebtParams(
                             direction = direction,
@@ -1066,10 +1107,11 @@ private fun CreateDebtSheet(
                             dueDateEpochMs = dueEpoch,
                             notes = notes.trim()
                         ),
+                        debtIdentity,
                         openProofAfterSave
                     )
                 },
-                enabled = counterpartyName.isNotBlank() && (parsedAmount ?: BigDecimal.ZERO) > BigDecimal.ZERO && selectedWalletId.isNotBlank(),
+                enabled = !isSaving && counterpartyName.isNotBlank() && (parsedAmount ?: BigDecimal.ZERO) > BigDecimal.ZERO && selectedWalletId.isNotBlank(),
                 colors = ButtonDefaults.buttonColors(containerColor = accentColor, contentColor = Color.White),
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier
@@ -1077,13 +1119,19 @@ private fun CreateDebtSheet(
                     .height(52.dp)
                     .testTag("save_debt_button")
             ) {
-                Icon(Icons.Filled.CheckCircle, contentDescription = null, modifier = Modifier.size(20.dp))
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = if (openProofAfterSave) "حفظ الدين وإعداد الإثبات القانوني" else "حفظ الدين وترحيل القيد",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold
-                )
+                if (isSaving) {
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = Color.White)
+                    Spacer(Modifier.width(8.dp))
+                    Text("جاري حفظ الدين...", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                } else {
+                    Icon(Icons.Filled.CheckCircle, contentDescription = null, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = if (openProofAfterSave) "حفظ الدين وإعداد الإثبات القانوني" else "حفظ الدين وترحيل القيد",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
             Spacer(Modifier.height(12.dp))
         }
@@ -1109,8 +1157,9 @@ private fun RecordDebtPaymentSheet(
     debt: DebtEntity,
     uiState: HesabatiUiState,
     viewModel: HesabatiViewModel,
+    isSaving: Boolean,
     onDismiss: () -> Unit,
-    onConfirmPayment: (walletId: String, principal: BigDecimal, fee: BigDecimal, note: String, shareReceipt: Boolean) -> Unit
+    onConfirmPayment: (walletId: String, principal: BigDecimal, fee: BigDecimal, note: String, identity: OperationRequestIdentity, shareReceipt: Boolean) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val semantic = LocalHesabatiColors.current
@@ -1251,21 +1300,35 @@ private fun RecordDebtPaymentSheet(
                 )
             }
 
+            var paymentIdentity by remember(debt.id) { mutableStateOf(OperationRequestIdentity()) }
+            var lastPaymentSig by remember(debt.id) { mutableStateOf<String?>(null) }
+
             Button(
                 onClick = {
-                    if (parsedPrincipal <= BigDecimal.ZERO || selectedWalletId.isBlank()) return@Button
+                    if (isSaving || parsedPrincipal <= BigDecimal.ZERO || selectedWalletId.isBlank()) return@Button
                     val fee = feeText.toBigDecimalOrNull() ?: BigDecimal.ZERO
-                    onConfirmPayment(selectedWalletId, parsedPrincipal, fee, note, shareReceiptAfterSave)
+                    val sig = "${debt.id}|$selectedWalletId|${parsedPrincipal.stripTrailingZeros().toPlainString()}|${fee.stripTrailingZeros().toPlainString()}|${note.trim()}"
+                    if (lastPaymentSig != null && lastPaymentSig != sig) {
+                        paymentIdentity = OperationRequestIdentity()
+                    }
+                    lastPaymentSig = sig
+                    onConfirmPayment(selectedWalletId, parsedPrincipal, fee, note, paymentIdentity, shareReceiptAfterSave)
                 },
-                enabled = parsedPrincipal > BigDecimal.ZERO && parsedPrincipal <= debt.remainingAmount && selectedWalletId.isNotBlank(),
+                enabled = !isSaving && parsedPrincipal > BigDecimal.ZERO && parsedPrincipal <= debt.remainingAmount && selectedWalletId.isNotBlank(),
                 colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color.White),
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.fillMaxWidth().height(50.dp)
             ) {
-                Text(
-                    text = if (willFullyClear) "تأكيد السداد النهائي وإصدار المخالصة" else "تأكيد الدفعة",
-                    fontWeight = FontWeight.Bold
-                )
+                if (isSaving) {
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = Color.White)
+                    Spacer(Modifier.width(8.dp))
+                    Text("جاري تسجيل الدفعة...", fontWeight = FontWeight.Bold)
+                } else {
+                    Text(
+                        text = if (willFullyClear) "تأكيد السداد النهائي وإصدار المخالصة" else "تأكيد الدفعة",
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
             Spacer(Modifier.height(12.dp))
         }

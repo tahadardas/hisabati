@@ -9,20 +9,39 @@ import com.example.hesabati.core.accounting.PERSONAL_OWNER_ID
 import com.example.hesabati.core.database.*
 import com.example.hesabati.core.model.FiscalYearStatus
 import com.example.hesabati.core.model.FundingSourceType
+import com.example.hesabati.core.model.NormalBalance
+import com.example.hesabati.core.money.IsoCurrencies
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import java.math.BigDecimal
+import java.math.RoundingMode
 import java.security.MessageDigest
 import java.time.Instant
-import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.UUID
+
+/**
+ * Immutable request identity owned by the UI form/action session (FIX 19).
+ * Prevents duplicate submissions across double-taps, retries, or dialog re-clicks
+ * while guaranteeing a fresh identity whenever the user starts a new operation or edits financial fields.
+ */
+data class OperationRequestIdentity(
+    val idempotencyKey: String = UUID.randomUUID().toString(),
+    val operationDateEpochMs: Long = System.currentTimeMillis()
+)
 
 /**
  * Focused domain service backing HesabatiRepository:
  * - Strict Fiscal Year & Daily Closing posting date policy
- * - Operation-level idempotency with SHA-256 request fingerprinting
+ * - Operation-level idempotency with canonical JSON SHA-256 request fingerprinting
  * - Targeted indexed balance queries (eliminates full-ledger scans on daily writes)
- * - Personal savings protection with optional atomic user-approved release
- * - Wallet-aware FIFO allocation for advances and collections
+ * - Personal savings protection with optional atomic user-approved release & post-reversal verification
+ * - Exact wallet-level source custody allocations (zero cross-wallet fallback)
  * - Safe operational mirror arithmetic (never silently masks negative drift with .max(ZERO))
  */
 internal class LedgerPostingService(
@@ -36,32 +55,80 @@ internal class LedgerPostingService(
     companion object {
         const val SAVINGS_PROTECTION_PREFIX = "SAVINGS_PROTECTION:"
         private val DATE_KEY_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd")
+        private val CANONICAL_JSON = Json { encodeDefaults = true }
 
         fun dateKey(epochMs: Long): String =
             Instant.ofEpochMilli(epochMs).atZone(ZoneId.systemDefault()).toLocalDate().format(DATE_KEY_FORMATTER)
 
-        fun computeFingerprint(operationType: String, vararg parts: Any?): String {
-            val canonical = buildString {
-                append(operationType.uppercase())
-                for (p in parts) {
-                    append('|')
-                    when (p) {
-                        null -> append("<null>")
-                        is BigDecimal -> append(p.stripTrailingZeros().toPlainString())
-                        is String -> append(p.trim())
-                        is Iterable<*> -> {
-                            append('[')
-                            p.forEachIndexed { idx, item ->
-                                if (idx > 0) append(',')
-                                append(item.toString())
-                            }
-                            append(']')
-                        }
-                        else -> append(p.toString())
-                    }
-                }
+        private fun normalizeBigDecimal(bd: BigDecimal): String {
+            val stripped = bd.stripTrailingZeros()
+            return if (stripped.compareTo(BigDecimal.ZERO) == 0) "0" else stripped.toPlainString()
+        }
+
+        private fun toCanonicalJsonElement(value: Any?): JsonElement = when (value) {
+            null -> JsonNull
+            is JsonElement -> value
+            is BigDecimal -> JsonPrimitive(normalizeBigDecimal(value))
+            is Boolean -> JsonPrimitive(value)
+            is Number -> JsonPrimitive(value)
+            is Enum<*> -> JsonPrimitive(value.name)
+            is String -> JsonPrimitive(value.trim())
+            is Pair<*, *> -> JsonArray(listOf(toCanonicalJsonElement(value.first), toCanonicalJsonElement(value.second)))
+            is Triple<*, *, *> -> JsonArray(
+                listOf(
+                    toCanonicalJsonElement(value.first),
+                    toCanonicalJsonElement(value.second),
+                    toCanonicalJsonElement(value.third)
+                )
+            )
+            is Map<*, *> -> {
+                val sorted = linkedMapOf<String, JsonElement>()
+                value.entries
+                    .sortedBy { it.key.toString() }
+                    .forEach { (k, v) -> sorted[k.toString()] = toCanonicalJsonElement(v) }
+                JsonObject(sorted)
             }
-            val digest = MessageDigest.getInstance("SHA-256").digest(canonical.toByteArray(Charsets.UTF_8))
+            is Iterable<*> -> JsonArray(value.map { toCanonicalJsonElement(it) })
+            else -> JsonPrimitive(value.toString())
+        }
+
+        /**
+         * Canonical JSON SHA-256 request fingerprint (FIX 20).
+         * - Distinguishes null (JsonNull) vs empty string ("")
+         * - Normalizes BigDecimal values deterministically
+         * - Sorts map keys deterministically
+         * - Immune to delimiter collision attacks
+         */
+        fun computeCanonicalFingerprint(operationType: String, fields: Map<String, Any?>): String {
+            val payloadMap = linkedMapOf<String, JsonElement>()
+            payloadMap["_op"] = JsonPrimitive(operationType.trim().uppercase())
+            fields.entries
+                .sortedBy { it.key }
+                .forEach { (k, v) ->
+                    val normalized = if (k.contains("currency", ignoreCase = true) && v is String) {
+                        JsonPrimitive(v.trim().uppercase())
+                    } else {
+                        toCanonicalJsonElement(v)
+                    }
+                    payloadMap[k] = normalized
+                }
+            val serialized = CANONICAL_JSON.encodeToString(JsonObject.serializer(), JsonObject(payloadMap))
+            val digest = MessageDigest.getInstance("SHA-256").digest(serialized.toByteArray(Charsets.UTF_8))
+            return digest.joinToString("") { "%02x".format(it) }
+        }
+
+        /**
+         * Compatibility canonical JSON array fingerprint for positional callers.
+         */
+        fun computeFingerprint(operationType: String, vararg parts: Any?): String {
+            val payload = JsonObject(
+                mapOf(
+                    "_op" to JsonPrimitive(operationType.trim().uppercase()),
+                    "_args" to JsonArray(parts.map { toCanonicalJsonElement(it) })
+                )
+            )
+            val serialized = CANONICAL_JSON.encodeToString(JsonObject.serializer(), payload)
+            val digest = MessageDigest.getInstance("SHA-256").digest(serialized.toByteArray(Charsets.UTF_8))
             return digest.joinToString("") { "%02x".format(it) }
         }
 
@@ -97,7 +164,8 @@ internal class LedgerPostingService(
         operationType: String,
         fingerprint: String,
         resultEntityId: String,
-        transactionId: String?
+        transactionId: String?,
+        resultPayload: String = ""
     ) {
         if (ledgerDao.findOperationByKey(operationKey) != null) return
         ledgerDao.insertOperationExecution(
@@ -106,10 +174,31 @@ internal class LedgerPostingService(
                 operationType = operationType,
                 requestFingerprint = fingerprint,
                 resultEntityId = resultEntityId,
-                transactionId = transactionId
+                transactionId = transactionId,
+                resultPayload = resultPayload
             )
         )
     }
+
+    /**
+     * Strict non-null extractor for idempotent entity IDs (FIX 04).
+     */
+    fun requireResultEntityId(op: OperationExecutionEntity): String =
+        op.resultEntityId?.takeIf { it.isNotBlank() }
+            ?: op.transactionId?.takeIf { it.isNotBlank() }
+            ?: throw AccountingException(
+                "سجل تنفيذ العملية (${op.operationKey}) يفتقر إلى معرّف النتيجة المرجعي"
+            )
+
+    /**
+     * Strict non-null extractor for idempotent transaction IDs (FIX 04).
+     */
+    fun requireResultTransactionId(op: OperationExecutionEntity): String =
+        op.transactionId?.takeIf { it.isNotBlank() }
+            ?: op.resultEntityId?.takeIf { it.isNotBlank() }
+            ?: throw AccountingException(
+                "سجل تنفيذ العملية (${op.operationKey}) يفتقر إلى معرّف الحركة المالية المرجعي"
+            )
 
     // ======================== POSTING DATE POLICY ========================
 
@@ -175,7 +264,7 @@ internal class LedgerPostingService(
             throw AccountingException("اليوم ($dk) مغلق محاسبياً — لا يمكن الترحيل أو التعديل فيه؛ سجّل قيداً تصحيحياً أو عكسياً في يوم مفتوح")
         }
         if (!companyId.isNullOrBlank() && closingDao.getDailyClosing(companyId, dk)?.isFinalized == true) {
-            throw AccountingException("يوم ($dk) مغلق محاسبياً لهذه الشركة — لا يمكن الترحيل أو التعديل فيه؛ سجّل قيداً تصحيحياً في يوم مفتوح")
+            throw AccountingException("يوم ($dk) مغلق محاسبياً لهذه الشركة — لا يمكن الترحيل أو التعديل فيه؛ سجّل قيداً تصحيحياً أو عكسياً في يوم مفتوح")
         }
     }
 
@@ -217,7 +306,8 @@ internal class LedgerPostingService(
     ): BigDecimal {
         val lines = ledgerDao.getPostedLinesForAccountOwnerCurrency(role, ownerId, currencyCode)
         return lines.fold(BigDecimal.ZERO) { acc, l ->
-            if (role.accountType.isDebitNormal) {
+            // FIX 05: Use NormalBalance enum directly
+            if (role.accountType.normalBalance == NormalBalance.DEBIT) {
                 acc.add(l.debit).subtract(l.credit)
             } else {
                 acc.add(l.credit).subtract(l.debit)
@@ -323,8 +413,110 @@ internal class LedgerPostingService(
         }
     }
 
-    // ======================== WALLET-AWARE ADVANCE & COLLECTION ALLOCATIONS ========================
+    // ======================== EXACT WALLET-LEVEL CUSTODY ALLOCATIONS (FIX 22) ========================
 
+    suspend fun creditCustodyWalletAllocation(
+        companyId: String,
+        ownerId: String,
+        walletId: String,
+        sourceType: FundingSourceType,
+        sourceRecordId: String,
+        currencyCode: String,
+        delta: BigDecimal
+    ) {
+        if (delta <= BigDecimal.ZERO) return
+        val normCur = currencyCode.trim().uppercase()
+        val now = System.currentTimeMillis()
+        val existing = profDao.getCustodyWalletAllocation(sourceType, sourceRecordId, walletId, normCur)
+        if (existing != null) {
+            profDao.upsertCustodyWalletAllocation(
+                existing.copy(
+                    remainingAmount = existing.remainingAmount.add(delta),
+                    updatedAtEpochMs = now
+                )
+            )
+        } else {
+            profDao.upsertCustodyWalletAllocation(
+                CustodySourceWalletAllocationEntity(
+                    companyId = companyId,
+                    ownerId = ownerId,
+                    walletId = walletId,
+                    sourceType = sourceType,
+                    sourceRecordId = sourceRecordId,
+                    currencyCode = normCur,
+                    remainingAmount = delta,
+                    createdAtEpochMs = now,
+                    updatedAtEpochMs = now
+                )
+            )
+        }
+    }
+
+    suspend fun debitCustodyWalletAllocation(
+        sourceType: FundingSourceType,
+        sourceRecordId: String,
+        walletId: String,
+        currencyCode: String,
+        delta: BigDecimal
+    ) {
+        if (delta <= BigDecimal.ZERO) return
+        val normCur = currencyCode.trim().uppercase()
+        val existing = profDao.getCustodyWalletAllocation(sourceType, sourceRecordId, walletId, normCur)
+            ?: throw AccountingException(
+                "لا يوجد رصيد عهدة مخصص للسجل ($sourceRecordId) داخل هذه المحفظة ($walletId) بعملة $normCur"
+            )
+        val newRemaining = safeSubtractMirror(
+            existing.remainingAmount,
+            delta,
+            "رصيد العهدة بالمحفظة ($walletId / $sourceRecordId)"
+        )
+        profDao.upsertCustodyWalletAllocation(
+            existing.copy(
+                remainingAmount = newRemaining,
+                updatedAtEpochMs = System.currentTimeMillis()
+            )
+        )
+    }
+
+    /**
+     * Transfers exact custody source allocations from [fromWalletId] to [toWalletId] inside a wallet transfer
+     * so subsequent wallet-scoped expenses/handovers/reversals stay 100% faithful to physical wallet custody.
+     */
+    suspend fun transferCustodyWalletAllocations(
+        companyId: String,
+        ownerId: String,
+        fromWalletId: String,
+        toWalletId: String,
+        sourceType: FundingSourceType,
+        currencyCode: String,
+        amount: BigDecimal
+    ): List<AllocationEngine.ProposedAllocation> {
+        val normCur = currencyCode.trim().uppercase()
+        val availableRows = profDao.getCustodyWalletAllocationsForWallet(companyId, fromWalletId, sourceType, normCur)
+            .filter { it.remainingAmount > BigDecimal.ZERO }
+        val totalAvail = availableRows.fold(BigDecimal.ZERO) { acc, r -> acc.add(r.remainingAmount) }
+        if (totalAvail < amount) {
+            throw AccountingException(
+                "رصيد العهدة المخصص في المحفظة المصدر (${totalAvail.stripTrailingZeros().toPlainString()} $normCur) غير كافٍ لتحويل (${amount.stripTrailingZeros().toPlainString()} $normCur)"
+            )
+        }
+
+        val moved = mutableListOf<AllocationEngine.ProposedAllocation>()
+        var left = amount
+        for (row in availableRows) {
+            if (left <= BigDecimal.ZERO) break
+            val take = left.min(row.remainingAmount)
+            debitCustodyWalletAllocation(sourceType, row.sourceRecordId, fromWalletId, normCur, take)
+            creditCustodyWalletAllocation(companyId, ownerId, toWalletId, sourceType, row.sourceRecordId, normCur, take)
+            moved += AllocationEngine.ProposedAllocation(row.sourceRecordId, take)
+            left = left.subtract(take)
+        }
+        return moved
+    }
+
+    /**
+     * Strict wallet-scoped Advance allocation (FIX 22): NEVER falls back to advances sitting in other wallets.
+     */
     suspend fun allocateCompanyAdvances(
         companyId: String,
         walletId: String,
@@ -332,39 +524,60 @@ internal class LedgerPostingService(
         amount: BigDecimal,
         explicitAdvanceId: String? = null
     ): List<AllocationEngine.ProposedAllocation> {
-        val allInCurrency = profDao.getCompanyAdvancesForCurrency(companyId, currencyCode)
+        val normCur = currencyCode.trim().uppercase()
+        val allActiveById = profDao.getCompanyAdvancesForCurrency(companyId, normCur).associateBy { it.id }
+
         if (explicitAdvanceId != null) {
-            val adv = allInCurrency.firstOrNull { it.id == explicitAdvanceId }
+            val adv = allActiveById[explicitAdvanceId]
                 ?: throw AccountingException("السلفة المحددة غير موجودة أو تابعة لشركة/عملة أخرى")
-            if (adv.remainingCash < amount) {
-                throw AccountingException("المتبقي نقداً في السلفة (${adv.remainingCash}) غير كافٍ للمبلغ ($amount)")
+            val walletAlloc = profDao.getCustodyWalletAllocation(
+                FundingSourceType.COMPANY_ADVANCE, adv.id, walletId, normCur
+            )
+            val walletAvail = walletAlloc?.remainingAmount ?: BigDecimal.ZERO
+            if (walletAvail < amount || adv.remainingCash < amount) {
+                throw AccountingException(
+                    "المتبقي من السلفة (${adv.internalNumber}) داخل هذه المحفظة (${walletAvail.stripTrailingZeros().toPlainString()} $normCur) غير كافٍ للمبلغ (${amount.stripTrailingZeros().toPlainString()} $normCur)"
+                )
             }
             return listOf(AllocationEngine.ProposedAllocation(adv.id, amount))
         }
 
-        // Prefer advances originally received into this exact wallet; fall back to transferred advances in same currency
-        val sameWallet = profDao.getCompanyAdvancesForWalletAndCurrency(companyId, walletId, currencyCode)
-        val sameWalletIds = sameWallet.map { it.id }.toSet()
-        val otherWallets = allInCurrency.filter { it.id !in sameWalletIds }
-        val ordered = sameWallet + otherWallets
+        val walletRows = profDao.getCustodyWalletAllocationsForWallet(
+            companyId, walletId, FundingSourceType.COMPANY_ADVANCE, normCur
+        ).filter { it.remainingAmount > BigDecimal.ZERO && allActiveById.containsKey(it.sourceRecordId) }
 
-        val remaining = ordered.filter { it.remainingCash > BigDecimal.ZERO }
-        val totalAvail = remaining.fold(BigDecimal.ZERO) { acc, a -> acc.add(a.remainingCash) }
+        // Sort strictly by advance receipt date (FIFO within the exact wallet)
+        val ordered = walletRows.sortedBy { allActiveById[it.sourceRecordId]?.receivedAtEpochMs ?: it.createdAtEpochMs }
+        val totalAvail = ordered.fold(BigDecimal.ZERO) { acc, r ->
+            val adv = allActiveById[r.sourceRecordId]!!
+            acc.add(r.remainingAmount.min(adv.remainingCash.max(BigDecimal.ZERO)))
+        }
         if (totalAvail < amount) {
-            throw AccountingException("مجموع المتبقي في سلف الشركة ($totalAvail $currencyCode) غير كافٍ للمبلغ ($amount)")
+            throw AccountingException(
+                "رصيد سلف الشركة داخل هذه المحفظة (${totalAvail.stripTrailingZeros().toPlainString()} $normCur) غير كافٍ للمبلغ (${amount.stripTrailingZeros().toPlainString()} $normCur) — يمنع السحب من سلف موجودة في محافظ أخرى"
+            )
         }
 
         val result = mutableListOf<AllocationEngine.ProposedAllocation>()
         var left = amount
-        for (adv in remaining) {
+        for (row in ordered) {
             if (left <= BigDecimal.ZERO) break
-            val take = left.min(adv.remainingCash)
+            val adv = allActiveById[row.sourceRecordId] ?: continue
+            val usable = row.remainingAmount.min(adv.remainingCash.max(BigDecimal.ZERO))
+            if (usable <= BigDecimal.ZERO) continue
+            val take = left.min(usable)
             result += AllocationEngine.ProposedAllocation(adv.id, take)
             left = left.subtract(take)
+        }
+        if (left > BigDecimal.ZERO) {
+            throw AccountingException("تعذر تغطية كامل المبلغ من سلف هذه المحفظة ($left $normCur متبقٍ)")
         }
         return result
     }
 
+    /**
+     * Strict wallet-scoped Collection allocation (FIX 22): NEVER falls back to collections sitting in other wallets.
+     */
     suspend fun allocateCompanyCollections(
         companyId: String,
         walletId: String,
@@ -372,41 +585,69 @@ internal class LedgerPostingService(
         amount: BigDecimal,
         explicitCollectionId: String? = null
     ): List<AllocationEngine.ProposedAllocation> {
-        val allInCurrency = profDao.getCompanyCollectionsForCurrency(companyId, currencyCode)
+        val normCur = currencyCode.trim().uppercase()
+        val allActiveById = profDao.getCompanyCollectionsForCurrency(companyId, normCur).associateBy { it.id }
+
         if (explicitCollectionId != null) {
-            val col = allInCurrency.firstOrNull { it.id == explicitCollectionId }
+            val col = allActiveById[explicitCollectionId]
                 ?: throw AccountingException("عملية القبض المحددة غير موجودة أو تابعة لشركة/عملة أخرى")
-            if (col.remainingCash < amount) {
-                throw AccountingException("المتبقي نقداً في عملية القبض (${col.remainingCash}) غير كافٍ للمبلغ ($amount)")
+            val walletAlloc = profDao.getCustodyWalletAllocation(
+                FundingSourceType.CUSTOMER_COLLECTION, col.id, walletId, normCur
+            )
+            val walletAvail = walletAlloc?.remainingAmount ?: BigDecimal.ZERO
+            if (walletAvail < amount || col.remainingCash < amount) {
+                throw AccountingException(
+                    "المتبقي من مقبوض الزبون (${col.customerNameSnapshot}) داخل هذه المحفظة (${walletAvail.stripTrailingZeros().toPlainString()} $normCur) غير كافٍ للمبلغ (${amount.stripTrailingZeros().toPlainString()} $normCur)"
+                )
             }
             return listOf(AllocationEngine.ProposedAllocation(col.id, amount))
         }
 
-        val sameWallet = profDao.getCompanyCollectionsForWalletAndCurrency(companyId, walletId, currencyCode)
-        val sameWalletIds = sameWallet.map { it.id }.toSet()
-        val otherWallets = allInCurrency.filter { it.id !in sameWalletIds }
-        val ordered = sameWallet + otherWallets
+        val walletRows = profDao.getCustodyWalletAllocationsForWallet(
+            companyId, walletId, FundingSourceType.CUSTOMER_COLLECTION, normCur
+        ).filter { it.remainingAmount > BigDecimal.ZERO && allActiveById.containsKey(it.sourceRecordId) }
 
-        val remaining = ordered.filter { it.remainingCash > BigDecimal.ZERO }
-        val totalAvail = remaining.fold(BigDecimal.ZERO) { acc, c -> acc.add(c.remainingCash) }
+        val ordered = walletRows.sortedBy { allActiveById[it.sourceRecordId]?.collectedAtEpochMs ?: it.createdAtEpochMs }
+        val totalAvail = ordered.fold(BigDecimal.ZERO) { acc, r ->
+            val col = allActiveById[r.sourceRecordId]!!
+            acc.add(r.remainingAmount.min(col.remainingCash.max(BigDecimal.ZERO)))
+        }
         if (totalAvail < amount) {
-            throw AccountingException("مجموع المتبقي في مقبوضات الزبائن ($totalAvail $currencyCode) غير كافٍ للمبلغ ($amount)")
+            throw AccountingException(
+                "رصيد مقبوضات الزبائن داخل هذه المحفظة (${totalAvail.stripTrailingZeros().toPlainString()} $normCur) غير كافٍ للمبلغ (${amount.stripTrailingZeros().toPlainString()} $normCur) — يمنع السحب من مقبوضات موجودة في محافظ أخرى"
+            )
         }
 
         val result = mutableListOf<AllocationEngine.ProposedAllocation>()
         var left = amount
-        for (col in remaining) {
+        for (row in ordered) {
             if (left <= BigDecimal.ZERO) break
-            val take = left.min(col.remainingCash)
+            val col = allActiveById[row.sourceRecordId] ?: continue
+            val usable = row.remainingAmount.min(col.remainingCash.max(BigDecimal.ZERO))
+            if (usable <= BigDecimal.ZERO) continue
+            val take = left.min(usable)
             result += AllocationEngine.ProposedAllocation(col.id, take)
             left = left.subtract(take)
+        }
+        if (left > BigDecimal.ZERO) {
+            throw AccountingException("تعذر تغطية كامل المبلغ من مقبوضات هذه المحفظة ($left $normCur متبقٍ)")
         }
         return result
     }
 
-    // ======================== POST-REVERSAL CASH GUARD ========================
+    // ======================== POST-REVERSAL INVARIANT GUARDS (FIX 29) ========================
 
     suspend fun verifyPostReversalCashNonNegative(reversalLines: List<JournalLineDraft>) {
+        verifyPostReversalInvariants(reversalLines)
+    }
+
+    /**
+     * Verifies ALL post-reversal cash & personal savings invariants atomically:
+     * 1. No `(wallet, owner, currency, fundingSourceType)` cash balance drops below zero.
+     * 2. For every affected personal cash currency, remaining personal cash still covers 100% of allocated savings
+     *    (throws clear SAVINGS_PROTECTION error with exact shortfall; never auto-releases savings on reversal).
+     */
+    suspend fun verifyPostReversalInvariants(reversalLines: List<JournalLineDraft>) {
         data class CashKey(
             val ownerId: String,
             val sourceType: FundingSourceType,
@@ -427,18 +668,64 @@ internal class LedgerPostingService(
                 )
             }
         }
+
+        // Personal savings coverage guard after reversal (FIX 29)
+        val affectedPersonalCurrencies = reversalLines
+            .filter {
+                it.accountRole == AccountRole.CASH &&
+                    it.credit > BigDecimal.ZERO &&
+                    it.ownerId == PERSONAL_OWNER_ID &&
+                    it.fundingSourceType == FundingSourceType.PERSONAL_CASH
+            }
+            .map { it.currencyCode.trim().uppercase() }
+            .distinct()
+
+        for (cur in affectedPersonalCurrencies) {
+            val allocatedSavings = getAllocatedSavingsForCurrency(cur)
+            if (allocatedSavings <= BigDecimal.ZERO) continue
+            val remainingPersonalCash = getOwnerSourceBalance(
+                ownerId = PERSONAL_OWNER_ID,
+                sourceType = FundingSourceType.PERSONAL_CASH,
+                currencyCode = cur
+            )
+            if (remainingPersonalCash < allocatedSavings) {
+                val shortfall = allocatedSavings.subtract(remainingPersonalCash)
+                throw AccountingException(
+                    "${SAVINGS_PROTECTION_PREFIX}لا يمكن عكس هذه الحركة لأن الرصيد النقدي الشخصي المتبقي (${remainingPersonalCash.stripTrailingZeros().toPlainString()} $cur) سيصبح أقل من المدخرات المخصّصة (${allocatedSavings.stripTrailingZeros().toPlainString()} $cur) بعجز قدره ${shortfall.stripTrailingZeros().toPlainString()} $cur. يرجى تحرير هذا المبلغ من أهداف الادخار أولاً."
+                )
+            }
+        }
     }
 
-    // ======================== FX FUNCTIONAL VALUE HELPER ========================
+    // ======================== CURRENCY PRECISION & HISTORICAL FX HELPERS (FIX 35 & 36) ========================
+
+    suspend fun getCurrencyScaleMap(): Map<String, Int> =
+        adminDao.getAllCurrencies().associate { it.code.trim().uppercase() to it.decimalPlaces }
+
+    suspend fun resolveCurrencyScale(currencyCode: String): Int {
+        val scales = getCurrencyScaleMap()
+        return IsoCurrencies.resolveScale(currencyCode, scales)
+    }
 
     suspend fun resolveFunctionalAmountOrNull(
         amount: BigDecimal,
         fromCurrency: String,
-        functionalCurrency: String
+        functionalCurrency: String,
+        asOfEpochMs: Long? = null
     ): BigDecimal? {
-        if (fromCurrency.equals(functionalCurrency, ignoreCase = true)) return amount
+        val scale = resolveCurrencyScale(functionalCurrency)
+        if (fromCurrency.equals(functionalCurrency, ignoreCase = true)) {
+            return amount.setScale(scale, RoundingMode.HALF_UP)
+        }
         val rates = adminDao.getAllExchangeRates()
-        val resolved = ExchangeRateResolver.resolveRate(fromCurrency, functionalCurrency, rates) ?: return null
-        return amount.multiply(resolved.rate).setScale(2, java.math.RoundingMode.HALF_UP)
+        val resolved = ExchangeRateResolver.resolveRate(
+            fromCurrency = fromCurrency,
+            toCurrency = functionalCurrency,
+            rates = rates,
+            asOfEpochMs = asOfEpochMs
+        ) ?: return null
+        return amount.multiply(resolved.rate, com.example.hesabati.core.money.Money.MONEY_MATH_CONTEXT)
+            .setScale(scale, RoundingMode.HALF_UP)
     }
 }
+
