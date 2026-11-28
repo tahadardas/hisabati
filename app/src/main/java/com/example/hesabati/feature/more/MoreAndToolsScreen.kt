@@ -1,0 +1,1376 @@
+package com.example.hesabati.feature.more
+
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import com.example.hesabati.core.accounting.PERSONAL_OWNER_ID
+import com.example.hesabati.core.designsystem.*
+import com.example.hesabati.core.model.FiscalYearStatus
+import com.example.hesabati.core.model.FundingSourceType
+import com.example.hesabati.core.money.MoneyFormatter
+import com.example.hesabati.core.reporting.ArabicPdfGenerator
+import com.example.hesabati.core.reporting.ReportingEngine
+import com.example.hesabati.core.reporting.ShareManager
+import com.example.hesabati.core.reporting.XlsxCsvEngine
+import com.example.hesabati.integration.StandardAccountingExcelIntegration
+import com.example.hesabati.viewmodel.HesabatiUiState
+import com.example.hesabati.viewmodel.HesabatiViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.math.BigDecimal
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+
+@Composable
+fun MoreAndToolsScreen(
+    uiState: HesabatiUiState,
+    viewModel: HesabatiViewModel,
+    initialSubRoute: String? = null,
+    onConsumeInitialSubRoute: () -> Unit = {}
+) {
+    var activeSubRoute by remember { mutableStateOf<String?>(initialSubRoute) }
+
+    LaunchedEffect(initialSubRoute) {
+        if (!initialSubRoute.isNullOrBlank()) {
+            activeSubRoute = initialSubRoute
+            onConsumeInitialSubRoute()
+        }
+    }
+
+    if (activeSubRoute != null) {
+        BackHandler { activeSubRoute = null }
+        when (activeSubRoute) {
+            "reports" -> ReportsCenterSubScreen(uiState, viewModel, onBack = { activeSubRoute = null })
+            "exchange_rates" -> ExchangeRatesSubScreen(uiState, viewModel, onBack = { activeSubRoute = null })
+            "reconciliation" -> CashReconciliationSubScreen(uiState, viewModel, onBack = { activeSubRoute = null })
+            "daily_closing" -> DailyClosingSubScreen(uiState, viewModel, onBack = { activeSubRoute = null })
+            "fiscal_year" -> FiscalYearSubScreen(uiState, viewModel, onBack = { activeSubRoute = null })
+            "audit_log" -> AuditLogSubScreen(uiState, onBack = { activeSubRoute = null })
+            "backup" -> BackupAndRestoreSubScreen(uiState, viewModel, onBack = { activeSubRoute = null })
+            "settings" -> SettingsAndSecuritySubScreen(uiState, viewModel, onBack = { activeSubRoute = null })
+            else -> activeSubRoute = null
+        }
+        return
+    }
+
+    val semantic = LocalHesabatiColors.current
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Text("المزيد والأدوات المحاسبية", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            Text(
+                "حساباتي | أموالك تحت سيطرتك — تعمل محلياً 100% ومشفّرة بالكامل",
+                style = MaterialTheme.typography.bodySmall,
+                color = semantic.textSecondary
+            )
+        }
+
+        // System Health Quick Strip
+        item {
+            HesabatiCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text("حالة ميزان المراجعة", style = MaterialTheme.typography.labelMedium, color = semantic.textSecondary)
+                        Text(
+                            if (uiState.isTrialBalanceBalanced) "متوازن بدقة 100%" else "يوجد تباين يتطلب المراجعة",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = if (uiState.isTrialBalanceBalanced) semantic.income else semantic.expense
+                        )
+                    }
+                    StatusBadge(
+                        text = uiState.activeFiscalYear?.label ?: "سنة مالية",
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+        }
+
+        item { SectionHeader(title = "التقارير والرقابة المحاسبية") }
+        item {
+            MoreMenuItem(
+                icon = Icons.Filled.Assessment,
+                title = "مركز التقارير وميزان المراجعة",
+                subtitle = "تقارير عربية PDF، تصدير Excel (.xlsx) وCSV، وملف تصدير للبرامج المحاسبية (ERP)",
+                tag = "menu_reports",
+                onClick = { activeSubRoute = "reports" }
+            )
+        }
+        item {
+            MoreMenuItem(
+                icon = Icons.Filled.FactCheck,
+                title = "الجرد والمطابقة النقدية (عدّاد الفئات)",
+                subtitle = "حاسبة فئات العملة ومقارنة النقد الفعلي بالدفتري وقيد تسوية الفروقات بموافقتك",
+                tag = "menu_reconciliation",
+                onClick = { activeSubRoute = "reconciliation" }
+            )
+        }
+        item {
+            MoreMenuItem(
+                icon = Icons.Filled.TaskAlt,
+                title = "معالج الإغلاق اليومي",
+                subtitle = "مراجعة السلف والمقبوضات والمصاريف والتسليمات وحفظ إغلاق اليوم",
+                tag = "menu_daily_closing",
+                onClick = { activeSubRoute = "daily_closing" }
+            )
+        }
+        item {
+            MoreMenuItem(
+                icon = Icons.Filled.EventRepeat,
+                title = "السنة المالية والإغلاق السنوي",
+                subtitle = "إقفال الحسابات المؤقتة في الأرباح المرحلة وتدوير الأرصدة الدائمة بأمان دون تكرار",
+                tag = "menu_fiscal_year",
+                onClick = { activeSubRoute = "fiscal_year" }
+            )
+        }
+
+        item { SectionHeader(title = "العملات والأمان والنسخ الاحتياطي") }
+        item {
+            MoreMenuItem(
+                icon = Icons.Filled.CurrencyExchange,
+                title = "العملات وأسعار الصرف اليدوية",
+                subtitle = "إدارة العملات (USD, SYP, EUR, TRY, SAR...) وتسجيل أسعار الصرف التاريخية يدوياً",
+                tag = "menu_fx",
+                onClick = { activeSubRoute = "exchange_rates" }
+            )
+        }
+        item {
+            MoreMenuItem(
+                icon = Icons.Filled.EnhancedEncryption,
+                title = "النسخ الاحتياطي المشفر والاستعادة",
+                subtitle = "إنشاء ملف .hesabati-backup مشفر بـ AES-256-GCM وتصديره لـ Google Drive أو الهاتف",
+                tag = "menu_backup",
+                onClick = { activeSubRoute = "backup" }
+            )
+        }
+        item {
+            MoreMenuItem(
+                icon = Icons.Filled.Policy,
+                title = "سجل التدقيق المحاسبي (Audit Log)",
+                subtitle = "سجل غير قابل للتعديل لكافة العمليات الحساسة والقيود العكسية (${uiState.auditLogs.size} حدث)",
+                tag = "menu_audit_log",
+                onClick = { activeSubRoute = "audit_log" }
+            )
+        }
+        item {
+            MoreMenuItem(
+                icon = Icons.Filled.Settings,
+                title = "الإعدادات والأمان والمظهر",
+                subtitle = "رمز PIN، البصمة، الوضع الداكن، الأرقام العربية/الإنجليزية، منع لقطات الشاشة",
+                tag = "menu_settings",
+                onClick = { activeSubRoute = "settings" }
+            )
+        }
+    }
+}
+
+@Composable
+private fun MoreMenuItem(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    tag: String,
+    onClick: () -> Unit
+) {
+    HesabatiCard(onClick = onClick, modifier = Modifier.testTag(tag)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.size(44.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                }
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = LocalHesabatiColors.current.textSecondary)
+            }
+            Icon(Icons.Filled.ChevronLeft, contentDescription = null, tint = LocalHesabatiColors.current.textSecondary)
+        }
+    }
+}
+
+@Composable
+private fun SubScreenTopBar(title: String, onBack: () -> Unit) {
+    Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 1.dp) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onBack, modifier = Modifier.testTag("subscreen_back_button")) {
+                Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "رجوع")
+            }
+            Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
+// =====================================================================
+// 1. REPORTS CENTER, TRIAL BALANCE & ERP ACCOUNTING EXPORT
+// =====================================================================
+
+@Composable
+private fun ReportsCenterSubScreen(
+    uiState: HesabatiUiState,
+    viewModel: HesabatiViewModel,
+    onBack: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val semantic = LocalHesabatiColors.current
+    val ar = uiState.prefs.useArabicDigits
+    fun fmt(v: BigDecimal, c: String) = MoneyFormatter.format(v, c, ar, hideBalances = false)
+
+    val netWorthReportText = remember(uiState) {
+        buildString {
+            appendLine("التقرير الشخصي الشامل — حساباتي")
+            appendLine("التاريخ: ${ReportingEngine.formatDateArabic(System.currentTimeMillis())}")
+            appendLine("عملة التقييم: ${uiState.evalCurrency}")
+            appendLine("━━━━━━━━━━━━━━━━━━━━")
+            appendLine("صافي الثروة الشخصية الحقيقي: ${fmt(uiState.netWorth, uiState.evalCurrency)}")
+            appendLine("النقد الشخصي المملوك: ${fmt(uiState.personalCash, uiState.evalCurrency)}")
+            appendLine("المخصص لأهداف الادخار: ${fmt(uiState.totalSavingsAllocated, uiState.evalCurrency)}")
+            appendLine("المتاح الحقيقي للصرف: ${fmt(uiState.availableToSpend, uiState.evalCurrency)}")
+            appendLine("قيمة أصول الذهب: ${fmt(uiState.goldSummary?.estimatedMarketValue ?: uiState.goldSummary?.totalCostBasis ?: BigDecimal.ZERO, uiState.evalCurrency)}")
+            appendLine("المستحقات والديون لي: ${fmt(uiState.totalPersonalReceivables, uiState.evalCurrency)}")
+            appendLine("الالتزامات والديون عليّ: ${fmt(uiState.totalPersonalLiabilities, uiState.evalCurrency)}")
+            appendLine()
+            appendLine("ملخص الشهر الحالي:")
+            appendLine("- الدخل الشخصي: ${fmt(uiState.monthlyIncome, uiState.evalCurrency)}")
+            appendLine("- المصاريف الشخصية: ${fmt(uiState.monthlyExpense, uiState.evalCurrency)}")
+            appendLine()
+            appendLine("أموال الشركات في العهدة (منفصلة تماماً عن الثروة الشخصية):")
+            appendLine("- الإجمالي في العهدة: ${fmt(uiState.totalCompanyFundsInCustody, uiState.evalCurrency)}")
+            uiState.companyDashboards.forEach { cd ->
+                appendLine("  • ${cd.company.name}: نقد بالعهدة ${fmt(cd.cashInCustody, cd.currencyCode)} | مستحق لي ${fmt(cd.receivablesForMe, cd.currencyCode)}")
+            }
+            appendLine("━━━━━━━━━━━━━━━━━━━━")
+            appendLine("حالة ميزان المراجعة: ${if (uiState.isTrialBalanceBalanced) "متوازن 100%" else "غير متوازن"}")
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        SubScreenTopBar("مركز التقارير وميزان المراجعة", onBack)
+        LazyColumn(
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item {
+                HesabatiCard {
+                    Text("التقرير الشخصي وصافي الثروة", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(6.dp))
+                    Text(netWorthReportText, style = MaterialTheme.typography.bodySmall)
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                scope.launch {
+                                    val pdf = withContext(Dispatchers.IO) {
+                                        ArabicPdfGenerator.generateReportPdf(
+                                            context = context,
+                                            title = "التقرير الشخصي وصافي الثروة",
+                                            subtitle = "حساباتي | ${ReportingEngine.formatDateArabic(System.currentTimeMillis())}",
+                                            bodyText = netWorthReportText,
+                                            fileNamePrefix = "personal_net_worth"
+                                        )
+                                    }
+                                    ShareManager.shareFileViaFileProvider(context, pdf, "application/pdf")
+                                }
+                            },
+                            modifier = Modifier.weight(1f).height(48.dp).testTag("export_personal_pdf_btn")
+                        ) {
+                            Icon(Icons.Filled.PictureAsPdf, contentDescription = null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("تصدير PDF")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    val file = withContext(Dispatchers.IO) {
+                                        val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+                                        val out = File(dir, "hesabati_transactions_${System.currentTimeMillis()}.xlsx")
+                                        val headers = listOf("رقم السند", "التاريخ", "النوع", "المبلغ", "العملة", "الحالة", "البيان")
+                                        val rows = uiState.transactions.map { tx ->
+                                            listOf(
+                                                tx.documentNumber,
+                                                ReportingEngine.formatDateArabic(tx.transactionDateEpochMs),
+                                                tx.transactionType.labelAr,
+                                                tx.amount.toPlainString(),
+                                                tx.currencyCode,
+                                                tx.status.labelAr,
+                                                tx.description
+                                            )
+                                        }
+                                        XlsxCsvEngine.writeXlsxWorkbook(out, "سجل الحركات", headers, rows)
+                                    }
+                                    ShareManager.shareFileViaFileProvider(
+                                        context,
+                                        file,
+                                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                                    )
+                                }
+                            },
+                            modifier = Modifier.weight(1f).height(48.dp).testTag("export_transactions_xlsx_btn")
+                        ) {
+                            Icon(Icons.Filled.TableView, contentDescription = null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("تصدير Excel")
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                val res = withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+                                        val out = File(dir, "hesabati_erp_journal_${System.currentTimeMillis()}.xlsx")
+                                        val lines = viewModel.repository.getAllPostedLinesSnapshot()
+                                        StandardAccountingExcelIntegration().exportJournalEntriesToFile(
+                                            outputFile = out,
+                                            transactions = uiState.transactions,
+                                            journalLines = lines
+                                        )
+                                    }
+                                }
+                                res.onSuccess { f ->
+                                    ShareManager.shareFileViaFileProvider(
+                                        context, f, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                                    )
+                                }.onFailure { viewModel.showMessage(it.message ?: "فشل تصدير ملف ERP") }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("export_erp_journal_btn")
+                    ) {
+                        Icon(Icons.Filled.AccountTree, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("تصدير قيود اليومية للبرامج المحاسبية (ERP Excel)")
+                    }
+                }
+            }
+
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("ميزان المراجعة (Trial Balance)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    StatusBadge(
+                        text = if (uiState.isTrialBalanceBalanced) "متوازن" else "غير متوازن",
+                        color = if (uiState.isTrialBalanceBalanced) semantic.income else semantic.expense
+                    )
+                }
+            }
+
+            if (uiState.trialBalanceRows.isEmpty()) {
+                item {
+                    EmptyStateCard(
+                        icon = Icons.Filled.Balance,
+                        title = "لا توجد قيود مرحّلة بعد",
+                        description = "ستظهر جميع الحسابات المدينة والدائنة هنا تلقائياً فور تسجيل أول حركة."
+                    )
+                }
+            } else {
+                items(uiState.trialBalanceRows) { row ->
+                    HesabatiCard {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("${row.accountRole.codePrefix} • ${row.accountRole.titleAr}", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                                Text("${row.ownerName} (${row.currencyCode})", style = MaterialTheme.typography.labelSmall, color = semantic.textSecondary)
+                            }
+                            Column(horizontalAlignment = Alignment.End) {
+                                Text("مدين: ${fmt(row.totalDebit, row.currencyCode)}", style = MaterialTheme.typography.labelMedium, color = semantic.income)
+                                Text("دائن: ${fmt(row.totalCredit, row.currencyCode)}", style = MaterialTheme.typography.labelMedium, color = semantic.transfer)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// =====================================================================
+// 2. MANUAL EXCHANGE RATES & CURRENCIES
+// =====================================================================
+
+@Composable
+private fun ExchangeRatesSubScreen(
+    uiState: HesabatiUiState,
+    viewModel: HesabatiViewModel,
+    onBack: () -> Unit
+) {
+    var fromCur by remember { mutableStateOf("USD") }
+    var toCur by remember { mutableStateOf("SYP") }
+    var rateText by remember { mutableStateOf("") }
+    var noteText by remember { mutableStateOf("سعر السوق اليدوي") }
+    var showAddCurrency by remember { mutableStateOf(false) }
+
+    Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        SubScreenTopBar("العملات وأسعار الصرف اليدوية", onBack)
+        LazyColumn(
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item {
+                HesabatiCard {
+                    Text("إضافة سعر صرف يدوي", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text(
+                        "التطبيق لا يجلب أسعار صرف من الإنترنت أبداً. كل تحويل وتقييم يعتمد على الأسعار التي تسجلها يدوياً.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = LocalHesabatiColors.current.textSecondary
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Text("من عملة:", style = MaterialTheme.typography.labelMedium)
+                    ChipSelectorRow(
+                        items = uiState.currencies.map { it.code to it.code },
+                        selectedKey = fromCur,
+                        onSelect = { fromCur = it }
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text("إلى عملة:", style = MaterialTheme.typography.labelMedium)
+                    ChipSelectorRow(
+                        items = uiState.currencies.map { it.code to it.code },
+                        selectedKey = toCur,
+                        onSelect = { toCur = it }
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    AmountFieldWithCalculator(
+                        value = rateText,
+                        onValueChange = { rateText = it },
+                        label = "سعر الصرف (1 $fromCur يساوي كم $toCur)",
+                        currencyCode = toCur,
+                        testTag = "fx_rate_input"
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedTextField(
+                        value = noteText,
+                        onValueChange = { noteText = it },
+                        label = { Text("مصدر السعر / ملاحظة") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                val r = rateText.toBigDecimalOrNull() ?: return@Button
+                                viewModel.runSafely("تم حفظ سعر الصرف اليدوي") {
+                                    viewModel.repository.addManualExchangeRate(fromCur, toCur, r, sourceNote = noteText)
+                                }
+                                rateText = ""
+                            },
+                            modifier = Modifier.weight(1f).height(48.dp).testTag("save_fx_rate_btn")
+                        ) { Text("حفظ السعر") }
+                        OutlinedButton(
+                            onClick = { showAddCurrency = true },
+                            modifier = Modifier.height(48.dp)
+                        ) { Text("عملة جديدة") }
+                    }
+                }
+            }
+
+            item { SectionHeader(title = "سجل أسعار الصرف التاريخية") }
+            if (uiState.exchangeRates.isEmpty()) {
+                item {
+                    EmptyStateCard(
+                        icon = Icons.Filled.CurrencyExchange,
+                        title = "لا توجد أسعار صرف مسجلة بعد",
+                        description = "أضف سعر الصرف يدوياً لتفعيل تقييم صافي الثروة متعدد العملات."
+                    )
+                }
+            } else {
+                items(uiState.exchangeRates, key = { it.id }) { r ->
+                    HesabatiCard {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Column {
+                                Text("1 ${r.fromCurrency} = ${r.rate.stripTrailingZeros().toPlainString()} ${r.toCurrency}", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                                Text("${ReportingEngine.formatDateArabic(r.effectiveDateEpochMs)} • ${r.sourceNote}", style = MaterialTheme.typography.labelSmall, color = LocalHesabatiColors.current.textSecondary)
+                            }
+                            StatusBadge(text = "يدوي", color = MaterialTheme.colorScheme.primary)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showAddCurrency) {
+        var code by remember { mutableStateOf("") }
+        var nameAr by remember { mutableStateOf("") }
+        var symbol by remember { mutableStateOf("") }
+        var decimals by remember { mutableStateOf("2") }
+        AlertDialog(
+            onDismissRequest = { showAddCurrency = false },
+            title = { Text("إضافة عملة مخصصة") },
+            text = {
+                val focusManager = LocalFocusManager.current
+                Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = code,
+                        onValueChange = { code = it },
+                        label = { Text("الرمز (مثل KWD)") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                        keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) })
+                    )
+                    OutlinedTextField(
+                        value = nameAr,
+                        onValueChange = { nameAr = it },
+                        label = { Text("الاسم بالعربية") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                        keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) })
+                    )
+                    OutlinedTextField(
+                        value = symbol,
+                        onValueChange = { symbol = it },
+                        label = { Text("الاختصار (د.ك)") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                        keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) })
+                    )
+                    OutlinedTextField(
+                        value = decimals,
+                        onValueChange = { decimals = it.filter { c -> c.isDigit() } },
+                        label = { Text("عدد الخانات العشرية") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() })
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    viewModel.runSafely("تمت إضافة العملة $code") {
+                        viewModel.repository.addCustomCurrency(code, nameAr, code, symbol, decimals.toIntOrNull() ?: 2, "1,5,10,20,50,100")
+                    }
+                    showAddCurrency = false
+                }) { Text("حفظ") }
+            },
+            dismissButton = { TextButton(onClick = { showAddCurrency = false }) { Text("إلغاء") } }
+        )
+    }
+}
+
+// =====================================================================
+// 3. CASH RECONCILIATION CENTER WITH BANKNOTE DENOMINATION CALCULATOR
+// =====================================================================
+
+@Composable
+private fun CashReconciliationSubScreen(
+    uiState: HesabatiUiState,
+    viewModel: HesabatiViewModel,
+    onBack: () -> Unit
+) {
+    val semantic = LocalHesabatiColors.current
+    var selectedWalletId by remember { mutableStateOf(uiState.wallets.firstOrNull()?.wallet?.id.orEmpty()) }
+    val selectedWalletUi = uiState.wallets.firstOrNull { it.wallet.id == selectedWalletId }
+    val currencyCode = selectedWalletUi?.wallet?.defaultCurrencyCode ?: uiState.evalCurrency
+    var useCalculator by remember { mutableStateOf(true) }
+    var manualActualText by remember { mutableStateOf("") }
+    var reason by remember { mutableStateOf("") }
+    var notes by remember { mutableStateOf("") }
+    var postAdjustment by remember { mutableStateOf(false) }
+
+    val selectedCurrencyObj = uiState.currencies.firstOrNull { it.code.equals(currencyCode, true) }
+    val denominations = remember(selectedCurrencyObj) {
+        selectedCurrencyObj?.denominationsCsv
+            ?.split(",")
+            ?.mapNotNull { it.trim().toBigDecimalOrNull() }
+            ?.sortedDescending()
+            .orEmpty()
+            .ifEmpty { listOf(BigDecimal(100), BigDecimal(50), BigDecimal(20), BigDecimal(10), BigDecimal(5), BigDecimal(1)) }
+    }
+    val counts = remember(currencyCode) { mutableStateMapOf<BigDecimal, String>() }
+
+    val countedFromDenoms = denominations.fold(BigDecimal.ZERO) { acc, denom ->
+        val qty = counts[denom]?.toBigDecimalOrNull() ?: BigDecimal.ZERO
+        acc.add(denom.multiply(qty))
+    }
+    val actualCounted = if (useCalculator) countedFromDenoms else (manualActualText.toBigDecimalOrNull() ?: BigDecimal.ZERO)
+    val bookBalance = selectedWalletUi?.totalsByCurrency?.get(currencyCode) ?: BigDecimal.ZERO
+    val variance = actualCounted.subtract(bookBalance)
+
+    Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        SubScreenTopBar("الجرد والمطابقة النقدية", onBack)
+        LazyColumn(
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item {
+                HesabatiCard {
+                    Text("اختر المحفظة للجرد (عملة الجرد ثابتة حسب المحفظة)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(8.dp))
+                    ChipSelectorRow(
+                        items = uiState.wallets.map { it.wallet.id to "${it.wallet.name} [${it.wallet.defaultCurrencyCode}]" },
+                        selectedKey = selectedWalletId,
+                        onSelect = { selectedWalletId = it }
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    StatusBadge(
+                        text = "عملة الحساب المقفلة: $currencyCode",
+                        color = semantic.gold
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column {
+                            Text("الرصيد الدفتري في المحفظة", style = MaterialTheme.typography.labelMedium, color = semantic.textSecondary)
+                            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                Text(
+                                    MoneyFormatter.format(bookBalance, currencyCode, uiState.prefs.useArabicDigits),
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                        Column(horizontalAlignment = Alignment.End) {
+                            Text("الفرق (الفعلي - الدفتري)", style = MaterialTheme.typography.labelMedium, color = semantic.textSecondary)
+                            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                Text(
+                                    MoneyFormatter.format(variance, currencyCode, uiState.prefs.useArabicDigits),
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = when {
+                                        variance.compareTo(BigDecimal.ZERO) == 0 -> semantic.income
+                                        variance > BigDecimal.ZERO -> semantic.transfer
+                                        else -> semantic.expense
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    // Show owner slices inside selected wallet so accountant knows exact breakdown
+                    val slices = selectedWalletUi?.ownerSlices?.filter { it.currencyCode.equals(currencyCode, true) }.orEmpty()
+                    if (slices.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        HorizontalDivider()
+                        Spacer(Modifier.height(6.dp))
+                        Text("تفصيل الملكية داخل هذه المحفظة:", style = MaterialTheme.typography.labelSmall, color = semantic.textSecondary)
+                        slices.forEach { s ->
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(s.ownerName, style = MaterialTheme.typography.bodySmall)
+                                Text(MoneyFormatter.format(s.balance, s.currencyCode, uiState.prefs.useArabicDigits), style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
+
+            item {
+                HesabatiCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("عدّاد فئات الأوراق النقدية", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Switch(checked = useCalculator, onCheckedChange = { useCalculator = it })
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    if (useCalculator) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            denominations.forEach { denom ->
+                                val qtyStr = counts[denom] ?: ""
+                                val subtotal = denom.multiply(qtyStr.toBigDecimalOrNull() ?: BigDecimal.ZERO)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "فئة ${denom.stripTrailingZeros().toPlainString()}",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.width(88.dp)
+                                    )
+                                    OutlinedTextField(
+                                        value = qtyStr,
+                                        onValueChange = { counts[denom] = it.filter { c -> c.isDigit() } },
+                                        placeholder = { Text("العدد") },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        singleLine = true,
+                                        modifier = Modifier.width(100.dp)
+                                    )
+                                    Text(
+                                        text = "= ${MoneyFormatter.format(subtotal, currencyCode, uiState.prefs.useArabicDigits)}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        AmountFieldWithCalculator(
+                            value = manualActualText,
+                            onValueChange = { manualActualText = it },
+                            label = "النقد الفعلي المعدود يدوياً",
+                            currencyCode = currencyCode,
+                            testTag = "reconcile_manual_actual_input"
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        "إجمالي النقد الفعلي: ${MoneyFormatter.format(actualCounted, currencyCode, uiState.prefs.useArabicDigits)}",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    val recFocusManager = LocalFocusManager.current
+                    OutlinedTextField(
+                        value = reason,
+                        onValueChange = { reason = it },
+                        label = { Text("سبب الفرق (في حال وجود عجز أو زيادة)") },
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                        keyboardActions = KeyboardActions(onNext = { recFocusManager.moveFocus(FocusDirection.Down) }),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedTextField(
+                        value = notes,
+                        onValueChange = { notes = it },
+                        label = { Text("ملاحظات الجرد") },
+                        minLines = 2,
+                        maxLines = 4,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (variance.compareTo(BigDecimal.ZERO) != 0) {
+                        Spacer(Modifier.height(8.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(checked = postAdjustment, onCheckedChange = { postAdjustment = it })
+                            Text(
+                                "أوافق صراحةً على ترحيل قيد تسوية فرق الجرد الآن (لن يُرحّل بدون موافقتك)",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Button(
+                        onClick = {
+                            if (selectedWalletId.isBlank()) return@Button
+                            val denomSummary = denominations.joinToString(",") { d ->
+                                "${d.stripTrailingZeros().toPlainString()}:${counts[d] ?: "0"}"
+                            }
+                            viewModel.runSafely("تم حفظ نتيجة الجرد بنجاح") {
+                                viewModel.repository.saveCashReconciliation(
+                                    walletId = selectedWalletId,
+                                    currencyCode = currencyCode,
+                                    bookBalance = bookBalance,
+                                    actualCountedBalance = actualCounted,
+                                    denominationsJson = denomSummary,
+                                    reason = reason.ifBlank { if (variance.compareTo(BigDecimal.ZERO) == 0) "مطابق تماماً" else "فرق جرد" },
+                                    notes = notes,
+                                    postAdjustmentNow = postAdjustment,
+                                    adjustmentOwnerId = PERSONAL_OWNER_ID,
+                                    adjustmentSourceType = FundingSourceType.PERSONAL_CASH
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("save_reconciliation_btn")
+                    ) { Text("حفظ الجرد") }
+                }
+            }
+
+            if (uiState.reconciliations.isNotEmpty()) {
+                item { SectionHeader(title = "سجل عمليات الجرد السابقة") }
+                items(uiState.reconciliations, key = { it.id }) { rec ->
+                    HesabatiCard {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Column {
+                                Text("الفعلي: ${MoneyFormatter.format(rec.actualCountedBalance, rec.currencyCode)} | الدفتري: ${MoneyFormatter.format(rec.bookBalance, rec.currencyCode)}", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
+                                Text("${ReportingEngine.formatDateArabic(rec.reconciledAtEpochMs)} • ${rec.reason}", style = MaterialTheme.typography.labelSmall, color = semantic.textSecondary)
+                            }
+                            StatusBadge(
+                                text = if (rec.variance.compareTo(BigDecimal.ZERO) == 0) "مطابق" else "فرق ${rec.variance}",
+                                color = if (rec.variance.compareTo(BigDecimal.ZERO) == 0) semantic.income else semantic.warning
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// =====================================================================
+// 4. DAILY CLOSING WIZARD
+// =====================================================================
+
+@Composable
+private fun DailyClosingSubScreen(
+    uiState: HesabatiUiState,
+    viewModel: HesabatiViewModel,
+    onBack: () -> Unit
+) {
+    val todayKey = remember { LocalDate.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd")) }
+    val pendingItems = uiState.collections.count { it.remainingCash > BigDecimal.ZERO } +
+        uiState.companyExpenses.count { it.unapprovedAmount > BigDecimal.ZERO }
+
+    Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        SubScreenTopBar("معالج الإغلاق اليومي", onBack)
+        LazyColumn(
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item {
+                HesabatiCard {
+                    Text("مراجعة اليوم: $todayKey", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(8.dp))
+                    Text("• عدد مقبوضات الزبائن اليوم: ${uiState.todayCollectionsCount}", style = MaterialTheme.typography.bodyMedium)
+                    Text("• الدخل الشخصي اليوم: ${MoneyFormatter.format(uiState.todayIncome, uiState.evalCurrency, uiState.prefs.useArabicDigits)}", style = MaterialTheme.typography.bodyMedium)
+                    Text("• المصاريف الشخصية اليوم: ${MoneyFormatter.format(uiState.todayExpense, uiState.evalCurrency, uiState.prefs.useArabicDigits)}", style = MaterialTheme.typography.bodyMedium)
+                    Text("• عناصر بانتظار التسليم أو الاعتماد: $pendingItems", style = MaterialTheme.typography.bodyMedium, color = if (pendingItems > 0) LocalHesabatiColors.current.warning else LocalHesabatiColors.current.income)
+                    Spacer(Modifier.height(12.dp))
+                    Button(
+                        onClick = {
+                            viewModel.runSafely("تم اعتماد وحفظ الإغلاق اليومي لتاريخ $todayKey") {
+                                viewModel.repository.saveDailyClosing(
+                                    scopeKey = "ALL",
+                                    dateKey = todayKey,
+                                    openingSummary = "نقد شخصي: ${uiState.personalCash}",
+                                    closingSummary = "ثروة: ${uiState.netWorth} | عهدة شركات: ${uiState.totalCompanyFundsInCustody}",
+                                    pendingCount = pendingItems
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("confirm_daily_closing_btn")
+                    ) {
+                        Icon(Icons.Filled.TaskAlt, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("اعتماد وحفظ الإغلاق اليومي")
+                    }
+                }
+            }
+
+            if (uiState.dailyClosings.isNotEmpty()) {
+                item { SectionHeader(title = "سجل الإغلاقات اليومية") }
+                items(uiState.dailyClosings, key = { it.id }) { dc ->
+                    HesabatiCard {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Column {
+                                Text("إغلاق يوم ${dc.closingDateKey}", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                                Text(dc.closingBalanceSummary, style = MaterialTheme.typography.bodySmall, color = LocalHesabatiColors.current.textSecondary)
+                            }
+                            StatusBadge(text = "مغلق", color = LocalHesabatiColors.current.income)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// =====================================================================
+// 5. FISCAL YEAR CLOSING (IDEMPOTENT, ZERO DOUBLE COUNTING)
+// =====================================================================
+
+@Composable
+private fun FiscalYearSubScreen(
+    uiState: HesabatiUiState,
+    viewModel: HesabatiViewModel,
+    onBack: () -> Unit
+) {
+    var showCloseConfirm by remember { mutableStateOf(false) }
+    var backupPassphrase by remember { mutableStateOf("") }
+    val activeFy = uiState.activeFiscalYear
+
+    Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        SubScreenTopBar("السنة المالية والإغلاق السنوي", onBack)
+        LazyColumn(
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item {
+                HesabatiCard {
+                    Text("كيف يعمل الإغلاق السنوي في حساباتي؟", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "1) يتم أخذ نسخة احتياطية مشفرة قبل الإغلاق.\n" +
+                            "2) يتم التحقق من توازن ميزان المراجعة 100%.\n" +
+                            "3) يتم إقفال الحسابات المؤقتة فقط (الإيرادات والمصاريف) في حساب الأرباح المرحلة.\n" +
+                            "4) تستمر الأرصدة الدائمة (النقد، الذهب، الديون، السلف والمقبوضات والمصاريف غير المعتمدة) دون أي ترحيل مزدوج أو فقدان تاريخ.\n" +
+                            "5) تُفتح السنة الجديدة تلقائياً وتُقفل السنة القديمة ضد التعديل (عملية Idempotent تمنع التكرار).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = LocalHesabatiColors.current.textSecondary
+                    )
+                    if (activeFy != null) {
+                        Spacer(Modifier.height(12.dp))
+                        Button(
+                            onClick = { showCloseConfirm = true },
+                            enabled = uiState.isTrialBalanceBalanced,
+                            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("close_fiscal_year_btn")
+                        ) {
+                            Icon(Icons.Filled.LockClock, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("إغلاق ${activeFy.label} وفتح السنة التالية")
+                        }
+                    }
+                }
+            }
+
+            item { SectionHeader(title = "السنوات المالية") }
+            items(uiState.fiscalYears, key = { it.id }) { fy ->
+                HesabatiCard {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Column {
+                            Text(fy.label, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                            Text("${ReportingEngine.formatDateArabic(fy.startDateEpochMs)} ⟵ ${ReportingEngine.formatDateArabic(fy.endDateEpochMs)}", style = MaterialTheme.typography.labelSmall, color = LocalHesabatiColors.current.textSecondary)
+                        }
+                        StatusBadge(
+                            text = if (fy.status == FiscalYearStatus.OPEN) "مفتوحة" else "مغلقة",
+                            color = if (fy.status == FiscalYearStatus.OPEN) LocalHesabatiColors.current.income else LocalHesabatiColors.current.warning
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showCloseConfirm && activeFy != null) {
+        AlertDialog(
+            onDismissRequest = { showCloseConfirm = false },
+            title = { Text("تأكيد الإغلاق السنوي") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("أدخل كلمة استعادة (6 أحرف فأكثر) لأخذ نسخة احتياطية مشفرة إلزامية قبل إغلاق ${activeFy.label}:")
+                    OutlinedTextField(
+                        value = backupPassphrase,
+                        onValueChange = { backupPassphrase = it },
+                        label = { Text("كلمة استعادة النسخة قبل الإغلاق") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val pass = backupPassphrase
+                    viewModel.runSafely("تم إغلاق ${activeFy.label} وفتح السنة المالية الجديدة بنجاح") {
+                        val bkp = viewModel.backupEngine.createLocalBackup(pass, tier = "PRE_YEAR_CLOSE")
+                        viewModel.repository.closeFiscalYear(activeFy.id, bkp.filePath)
+                    }
+                    backupPassphrase = ""
+                    showCloseConfirm = false
+                }) { Text("تنفيذ الإغلاق") }
+            },
+            dismissButton = { TextButton(onClick = { showCloseConfirm = false }) { Text("إلغاء") } }
+        )
+    }
+}
+
+// =====================================================================
+// 6. IMMUTABLE AUDIT LOG VIEWER
+// =====================================================================
+
+@Composable
+private fun AuditLogSubScreen(
+    uiState: HesabatiUiState,
+    onBack: () -> Unit
+) {
+    Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        SubScreenTopBar("سجل التدقيق المحاسبي", onBack)
+        if (uiState.auditLogs.isEmpty()) {
+            Box(Modifier.padding(16.dp)) {
+                EmptyStateCard(
+                    icon = Icons.Filled.Policy,
+                    title = "لا توجد أحداث تدقيق بعد",
+                    description = "سيتم تسجيل جميع العمليات المالية والتعديلات الحساسة هنا تلقائياً."
+                )
+            }
+        } else {
+            LazyColumn(
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(uiState.auditLogs, key = { it.id }) { log ->
+                    HesabatiCard {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(log.action, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                            Text(ReportingEngine.formatDateArabic(log.createdAtEpochMs), style = MaterialTheme.typography.labelSmall, color = LocalHesabatiColors.current.textSecondary)
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Text(log.summary, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// =====================================================================
+// 7. ENCRYPTED BACKUP & RESTORE CENTER (.hesabati-backup + SAF / GOOGLE DRIVE)
+// =====================================================================
+
+@Composable
+private fun BackupAndRestoreSubScreen(
+    uiState: HesabatiUiState,
+    viewModel: HesabatiViewModel,
+    onBack: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var passphrase by remember { mutableStateOf("") }
+    var pendingExportFile by remember { mutableStateOf<File?>(null) }
+    var restoreBytes by remember { mutableStateOf<ByteArray?>(null) }
+    var restorePassphrase by remember { mutableStateOf("") }
+    var showRestoreDialog by remember { mutableStateOf(false) }
+
+    val safExportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        val src = pendingExportFile
+        if (uri != null && src != null) {
+            scope.launch {
+                val res = viewModel.backupEngine.exportBackupToUri(src, uri)
+                viewModel.showMessage(
+                    res.fold(
+                        onSuccess = { "تم تصدير النسخة المشفرة بنجاح (${it / 1024} KB)" },
+                        onFailure = { it.message ?: "فشل التصدير" }
+                    )
+                )
+            }
+        }
+    }
+
+    val safImportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            runCatching { context.contentResolver.openInputStream(uri)?.use { it.readBytes() } }
+                .getOrNull()?.let { bytes ->
+                    restoreBytes = bytes
+                    showRestoreDialog = true
+                }
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        SubScreenTopBar("النسخ الاحتياطي المشفر والاستعادة", onBack)
+        LazyColumn(
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item {
+                HesabatiCard {
+                    Text("إنشاء نسخة احتياطية مشفرة (.hesabati-backup)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "تُشفّر قاعدة البيانات بالكامل باستخدام AES-256-GCM + PBKDF2 مع فحص SHA-256 بعد تفريغ WAL لضمان اتساق البيانات. يمكنك حفظها محلياً أو رفعها مباشرة إلى Google Drive عبر منتقي ملفات أندرويد (SAF) دون أذونات خطيرة.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = LocalHesabatiColors.current.textSecondary
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = passphrase,
+                        onValueChange = { passphrase = it },
+                        label = { Text("كلمة استعادة النسخة (6 أحرف على الأقل — احفظها بأمان)") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("backup_passphrase_input")
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                val p = passphrase
+                                viewModel.runSafely("تم إنشاء النسخة الاحتياطية المشفرة بنجاح") {
+                                    viewModel.backupEngine.createLocalBackup(p, tier = "MANUAL")
+                                }
+                                passphrase = ""
+                            },
+                            enabled = passphrase.length >= 6,
+                            modifier = Modifier.weight(1f).height(48.dp).testTag("create_local_backup_btn")
+                        ) {
+                            Icon(Icons.Filled.Save, contentDescription = null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("نسخة محلية")
+                        }
+                        OutlinedButton(
+                            onClick = { safImportLauncher.launch(arrayOf("*/*")) },
+                            modifier = Modifier.weight(1f).height(48.dp).testTag("restore_backup_btn")
+                        ) {
+                            Icon(Icons.Filled.Restore, contentDescription = null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("استعادة نسخة")
+                        }
+                    }
+                }
+            }
+
+            item { SectionHeader(title = "النسخ الاحتياطية المحفوظة (${uiState.backupHistory.size})") }
+            if (uiState.backupHistory.isEmpty()) {
+                item {
+                    EmptyStateCard(
+                        icon = Icons.Filled.CloudDone,
+                        title = "لم يتم إنشاء نسخ احتياطية بعد",
+                        description = "أنشئ أول نسخة مشفرة الآن لحماية بياناتك المالية."
+                    )
+                }
+            } else {
+                items(uiState.backupHistory, key = { it.id }) { bkp ->
+                    HesabatiCard {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(bkp.fileName, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                                Text(
+                                    "${ReportingEngine.formatDateArabic(bkp.createdAtEpochMs)} • ${(bkp.sizeBytes / 1024).coerceAtLeast(1)} KB • ${bkp.tier}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = LocalHesabatiColors.current.textSecondary
+                                )
+                            }
+                            TextButton(onClick = {
+                                val f = File(bkp.filePath)
+                                if (f.exists()) {
+                                    pendingExportFile = f
+                                    safExportLauncher.launch(bkp.fileName)
+                                } else {
+                                    viewModel.showMessage("ملف النسخة غير موجود على الجهاز")
+                                }
+                            }) {
+                                Icon(Icons.Filled.CloudUpload, contentDescription = null)
+                                Spacer(Modifier.width(4.dp))
+                                Text("تصدير / Drive")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showRestoreDialog && restoreBytes != null) {
+        AlertDialog(
+            onDismissRequest = { showRestoreDialog = false },
+            title = { Text("استعادة نسخة مشفرة") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("أدخل كلمة الاستعادة. سيتم التحقق من التشفير وChecksum وأخذ نسخة تراجع تلقائية قبل الاستبدال:")
+                    OutlinedTextField(
+                        value = restorePassphrase,
+                        onValueChange = { restorePassphrase = it },
+                        label = { Text("كلمة الاستعادة") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val bytes = restoreBytes ?: return@Button
+                    scope.launch {
+                        val res = viewModel.backupEngine.restoreFromEncryptedBytes(bytes, restorePassphrase)
+                        viewModel.showMessage(res.getOrElse { it.message ?: "فشلت الاستعادة" })
+                        if (res.isSuccess) showRestoreDialog = false
+                    }
+                }) { Text("استعادة آمنة") }
+            },
+            dismissButton = { TextButton(onClick = { showRestoreDialog = false }) { Text("إلغاء") } }
+        )
+    }
+}
+
+// =====================================================================
+// 8. SETTINGS, SECURITY & APPEARANCE
+// =====================================================================
+
+@Composable
+private fun SettingsAndSecuritySubScreen(
+    uiState: HesabatiUiState,
+    viewModel: HesabatiViewModel,
+    onBack: () -> Unit
+) {
+    var showPinDialog by remember { mutableStateOf(false) }
+    var newPin by remember { mutableStateOf("") }
+
+    Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        SubScreenTopBar("الإعدادات والأمان والمظهر", onBack)
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            HesabatiCard {
+                Text("المظهر والتنسيق", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(8.dp))
+                SettingToggleRow("الوضع الداكن الفخم", "لوحة ألوان داكنة مريحة للعين غير سوداء مصمتة", uiState.prefs.darkMode) {
+                    viewModel.setDarkMode(it)
+                }
+                SettingToggleRow("استخدام الأرقام العربية (٠١٢٣)", "التبديل بين الأرقام الإنجليزية والعربية", uiState.prefs.useArabicDigits) {
+                    viewModel.setArabicDigits(it)
+                }
+                SettingToggleRow("إخفاء الأرصدة (وضع الخصوصية)", "إخفاء المبالغ مؤقتاً عند استخدام التطبيق أمام الآخرين", uiState.prefs.hideBalances) {
+                    viewModel.toggleHideBalances()
+                }
+                Spacer(Modifier.height(8.dp))
+                Text("عملة التقييم الافتراضية لصافي الثروة:", style = MaterialTheme.typography.labelMedium)
+                Spacer(Modifier.height(4.dp))
+                ChipSelectorRow(
+                    items = uiState.currencies.map { it.code to it.code },
+                    selectedKey = uiState.evalCurrency,
+                    onSelect = { viewModel.setEvaluationCurrency(it) }
+                )
+            }
+
+            HesabatiCard {
+                Text("الأمان وحماية البيانات", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(8.dp))
+                SettingToggleRow("منع لقطات الشاشة وتسجيلها (FLAG_SECURE)", "حماية شاشاتك المالية من الالتقاط", uiState.prefs.blockScreenshots) {
+                    viewModel.setBlockScreenshots(it)
+                }
+                SettingToggleRow("فتح القفل بالبصمة (BiometricPrompt)", "استخدام بصمة الإصبع أو الوجه إلى جانب PIN", uiState.prefs.biometricEnabled) {
+                    viewModel.setBiometricEnabled(it)
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { showPinDialog = true },
+                        modifier = Modifier.weight(1f).height(48.dp).testTag("configure_pin_btn")
+                    ) {
+                        Text(if (uiState.prefs.pinEnabled) "تغيير رمز PIN" else "تفعيل رمز PIN")
+                    }
+                    if (uiState.prefs.pinEnabled) {
+                        OutlinedButton(
+                            onClick = { viewModel.lockSession() },
+                            modifier = Modifier.height(48.dp)
+                        ) { Text("قفل الآن") }
+                        TextButton(onClick = { viewModel.disablePin() }) { Text("إلغاء PIN") }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text("مهلة القفل التلقائي عند الخروج (بالدقائق):", style = MaterialTheme.typography.labelMedium)
+                Spacer(Modifier.height(4.dp))
+                ChipSelectorRow(
+                    items = listOf("0" to "فوري", "1" to "1 د", "5" to "5 د", "15" to "15 د"),
+                    selectedKey = uiState.prefs.autoLockMinutes.toString(),
+                    onSelect = { viewModel.setAutoLockMinutes(it.toIntOrNull() ?: 1) }
+                )
+            }
+
+            HesabatiCard {
+                Text("عن تطبيق حساباتي | HESABATI", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "أموالك تحت سيطرتك.\nنظام محاسبي وشخصي مستقل يعمل محلياً 100% بدون خوادم أو إنترنت، بمحرك قيد مزدوج حقيقي وقاعدة بيانات مشفّرة بالكامل (SQLCipher + Android Keystore).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = LocalHesabatiColors.current.textSecondary
+                )
+            }
+        }
+    }
+
+    if (showPinDialog) {
+        AlertDialog(
+            onDismissRequest = { showPinDialog = false },
+            title = { Text("تعيين رمز PIN للحماية") },
+            text = {
+                OutlinedTextField(
+                    value = newPin,
+                    onValueChange = { if (it.length <= 6) newPin = it.filter { c -> c.isDigit() } },
+                    label = { Text("رمز PIN (4 إلى 6 أرقام)") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.setPin(newPin)
+                        newPin = ""
+                        showPinDialog = false
+                    },
+                    enabled = newPin.length >= 4
+                ) { Text("حفظ الرمز") }
+            },
+            dismissButton = { TextButton(onClick = { showPinDialog = false }) { Text("إلغاء") } }
+        )
+    }
+}
+
+@Composable
+private fun SettingToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+            Text(subtitle, style = MaterialTheme.typography.labelSmall, color = LocalHesabatiColors.current.textSecondary)
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}

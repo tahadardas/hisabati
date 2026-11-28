@@ -1,0 +1,1097 @@
+package com.example.hesabati.feature.companies
+
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import com.example.hesabati.core.accounting.LedgerBalanceCalculator
+import com.example.hesabati.core.database.CustomerImportBatchEntity
+import com.example.hesabati.core.database.ExpenseFundingSplitEntity
+import com.example.hesabati.core.database.ReportSnapshotEntity
+import com.example.hesabati.core.designsystem.*
+import com.example.hesabati.core.model.*
+import com.example.hesabati.core.money.ArabicTextUtils
+import com.example.hesabati.core.money.MoneyFormatter
+import com.example.hesabati.core.reporting.ArabicPdfGenerator
+import com.example.hesabati.core.reporting.ReportingEngine
+import com.example.hesabati.core.reporting.ShareManager
+import com.example.hesabati.core.reporting.XlsxCsvEngine
+import com.example.hesabati.integration.ContactsImporter
+import com.example.hesabati.viewmodel.CompanyDashboardUi
+import com.example.hesabati.viewmodel.HesabatiUiState
+import com.example.hesabati.viewmodel.HesabatiViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.math.BigDecimal
+import java.time.LocalDate
+import java.time.ZoneId
+
+@Composable
+fun CompaniesScreen(
+    uiState: HesabatiUiState,
+    viewModel: HesabatiViewModel,
+    onQuickAction: (TransactionType) -> Unit
+) {
+    var selectedCompanyId by remember { mutableStateOf<String?>(null) }
+    var showAddCompanyDialog by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    val selectedDashboard = uiState.companyDashboards.firstOrNull { it.company.id == selectedCompanyId }
+
+    if (selectedDashboard != null) {
+        BackHandler { selectedCompanyId = null }
+        CompanyDetailScreen(
+            dashboard = selectedDashboard,
+            uiState = uiState,
+            viewModel = viewModel,
+            onBack = { selectedCompanyId = null },
+            onQuickAction = onQuickAction
+        )
+    } else {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.background)
+                .padding(horizontal = 16.dp)
+        ) {
+            Spacer(Modifier.height(12.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text("الشركات والإدارة المهنية", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                    Text("فصل كامل بين عهد الشركات والأموال الشخصية", style = MaterialTheme.typography.bodySmall, color = LocalHesabatiColors.current.textSecondary)
+                }
+                FilledTonalButton(
+                    onClick = { showAddCompanyDialog = true },
+                    modifier = Modifier.testTag("add_company_button")
+                ) {
+                    Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("شركة جديدة")
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+
+            if (uiState.companyDashboards.isEmpty()) {
+                EmptyStateCard(
+                    icon = Icons.Filled.Business,
+                    title = "لا توجد شركات مضافة بعد",
+                    description = "أضف الشركات التي تعمل معها لمتابعة السلف، مقبوضات الزبائن، التسليمات، التسويات، والتقارير اليومية عبر واتساب.",
+                    actionText = "إضافة أول شركة",
+                    onAction = { showAddCompanyDialog = true }
+                )
+            } else {
+                LazyColumn(
+                    contentPadding = PaddingValues(bottom = 96.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    items(uiState.companyDashboards, key = { it.company.id }) { cd ->
+                        val cur = cd.currencyCode
+                        val fmt = { v: BigDecimal -> MoneyFormatter.format(v, cur, uiState.prefs.useArabicDigits, uiState.prefs.hideBalances) }
+                        HesabatiCard(
+                            onClick = { selectedCompanyId = cd.company.id },
+                            modifier = Modifier.testTag("company_card_${cd.company.shortCode}")
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(cd.company.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                    val phoneSuffix = cd.company.primaryAccountantWhatsapp.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+                                    Text(
+                                        "المحاسب: ${cd.company.primaryAccountantName.ifBlank { "غير محدد" }}$phoneSuffix • العملة: $cur",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = LocalHesabatiColors.current.textSecondary
+                                    )
+                                }
+                                StatusBadge(cd.company.shortCode, LocalHesabatiColors.current.transfer)
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            HorizontalDivider()
+                            Spacer(Modifier.height(8.dp))
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Column {
+                                    Text("النقد بحوزتي", style = MaterialTheme.typography.labelSmall, color = LocalHesabatiColors.current.textSecondary)
+                                    Text(fmt(cd.cashInCustody), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = LocalHesabatiColors.current.transfer)
+                                }
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text("مصاريف غير معتمدة", style = MaterialTheme.typography.labelSmall, color = LocalHesabatiColors.current.textSecondary)
+                                    Text(fmt(cd.unapprovedExpensesTotal), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = LocalHesabatiColors.current.warning)
+                                }
+                                Column(horizontalAlignment = Alignment.End) {
+                                    Text("مستحقات لي", style = MaterialTheme.typography.labelSmall, color = LocalHesabatiColors.current.textSecondary)
+                                    Text(fmt(cd.receivablesForMe), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = LocalHesabatiColors.current.income)
+                                }
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            Button(
+                                onClick = {
+                                    scope.launch {
+                                        val (text, snapId) = generateAndSaveCompanyDailyReport(cd, uiState, viewModel)
+                                        if (cd.company.primaryAccountantWhatsapp.isBlank()) {
+                                            viewModel.showMessage("أضف رقم واتساب المحاسب داخل بطاقة الشركة للإرسال المباشر — سيتم فتح اختيار المحادثة")
+                                        }
+                                        val ch = ShareManager.shareDirectToWhatsAppPhone(
+                                            context = context,
+                                            phoneNumber = cd.company.primaryAccountantWhatsapp,
+                                            text = text,
+                                            preferBusiness = false
+                                        )
+                                        viewModel.runSafely {
+                                            viewModel.repository.recordShareAndConfirmation(
+                                                snapId,
+                                                cd.company.id,
+                                                ch,
+                                                cd.company.primaryAccountantWhatsapp
+                                            )
+                                        }
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = LocalHesabatiColors.current.income),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("company_card_whatsapp_${cd.company.shortCode}")
+                            ) {
+                                Icon(Icons.Filled.Send, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("إرسال التقرير بالواتساب للمحاسب", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showAddCompanyDialog) {
+        AddCompanyDialog(
+            uiState = uiState,
+            viewModel = viewModel,
+            onDismiss = { showAddCompanyDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun CompanyDetailScreen(
+    dashboard: CompanyDashboardUi,
+    uiState: HesabatiUiState,
+    viewModel: HesabatiViewModel,
+    onBack: () -> Unit,
+    onQuickAction: (TransactionType) -> Unit
+) {
+    val company = dashboard.company
+    val cur = dashboard.currencyCode
+    val semantic = LocalHesabatiColors.current
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    fun fmt(v: BigDecimal) = MoneyFormatter.format(v, cur, uiState.prefs.useArabicDigits, uiState.prefs.hideBalances)
+
+    var subTab by remember { mutableIntStateOf(0) }
+    var showWhatsAppPreview by remember { mutableStateOf(false) }
+    var showEditAccountantDialog by remember { mutableStateOf(false) }
+    var previewReportText by remember { mutableStateOf("") }
+    var previewSnapshotId by remember { mutableStateOf<String?>(null) }
+    var settlingSplit by remember { mutableStateOf<ExpenseFundingSplitEntity?>(null) }
+    var showAddCustomerDialog by remember { mutableStateOf(false) }
+    var customerSearch by remember { mutableStateOf("") }
+    var importedContactsPreview by remember { mutableStateOf<List<ContactsImporter.DeviceContactCandidate>?>(null) }
+    var importedRowsPreview by remember { mutableStateOf<List<XlsxCsvEngine.ParsedCustomerRow>?>(null) }
+
+    val contactsPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            scope.launch(Dispatchers.IO) {
+                val list = ContactsImporter.loadDeviceContacts(context)
+                withContext(Dispatchers.Main) { importedContactsPreview = list }
+            }
+        } else {
+            viewModel.showMessage("لم يتم منح صلاحية قراءة جهات الاتصال — يمكنك إضافة الزبائن يدوياً أو من Excel/CSV")
+        }
+    }
+
+    val excelCsvPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            scope.launch(Dispatchers.IO) {
+                val name = uri.lastPathSegment.orEmpty().lowercase()
+                val parsed = runCatching {
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        if (name.endsWith(".xlsx")) XlsxCsvEngine.parseCustomersFromXlsx(stream)
+                        else XlsxCsvEngine.parseCustomersFromCsv(stream)
+                    } ?: emptyList()
+                }.getOrElse { emptyList() }
+                withContext(Dispatchers.Main) {
+                    if (parsed.isEmpty()) viewModel.showMessage("تعذر قراءة بيانات الزبائن من الملف")
+                    else importedRowsPreview = parsed
+                }
+            }
+        }
+    }
+
+    val compAdvances = uiState.advances.filter { it.companyId == company.id }
+    val compCollections = uiState.collections.filter { it.companyId == company.id }
+    val compExpenses = uiState.companyExpenses.filter { it.companyId == company.id }
+    val compExpenseIds = compExpenses.map { it.id }.toSet()
+    val compSplits = uiState.expenseSplits.filter { it.companyExpenseId in compExpenseIds }
+    val compHandovers = uiState.handovers.filter { it.companyId == company.id }
+    val compSettlements = uiState.settlements.filter { it.companyId == company.id }
+    val compCustomerIds = uiState.companyCustomerLinks.filter { it.companyId == company.id }.map { it.customerId }.toSet()
+    val compCustomers = uiState.customers.filter { c ->
+        val inComp = compCustomerIds.isEmpty() || c.id in compCustomerIds
+        val q = ArabicTextUtils.normalizeArabicSearch(customerSearch)
+        inComp && (q.isBlank() || c.normalizedSearchName.contains(q) || c.normalizedPrimaryPhone.contains(q))
+    }
+
+    fun prepareDailyReport(sendDirectImmediately: Boolean = false) {
+        scope.launch {
+            val (text, snapId) = generateAndSaveCompanyDailyReport(dashboard, uiState, viewModel)
+            previewReportText = text
+            previewSnapshotId = snapId
+            if (sendDirectImmediately) {
+                if (company.primaryAccountantWhatsapp.isBlank()) {
+                    viewModel.showMessage("لم يتم تسجيل رقم واتساب للمحاسب — يمكنك إضافته من «تعديل رقم المحاسب» أو اختيار المحادثة الآن")
+                }
+                val ch = ShareManager.shareDirectToWhatsAppPhone(
+                    context = context,
+                    phoneNumber = company.primaryAccountantWhatsapp,
+                    text = text,
+                    preferBusiness = false
+                )
+                viewModel.runSafely {
+                    viewModel.repository.recordShareAndConfirmation(snapId, company.id, ch, company.primaryAccountantWhatsapp)
+                }
+            } else {
+                showWhatsAppPreview = true
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+    ) {
+        // Header
+        Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 2.dp) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "رجوع")
+                    }
+                    Column {
+                        Text(company.name, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                        val phoneLabel = company.primaryAccountantWhatsapp.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
+                        Text(
+                            "المحاسب: ${company.primaryAccountantName.ifBlank { "غير محدد" }}$phoneLabel • $cur",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = semantic.textSecondary
+                        )
+                    }
+                }
+                FilledTonalButton(
+                    onClick = { prepareDailyReport(sendDirectImmediately = false) },
+                    modifier = Modifier.testTag("company_whatsapp_report_button")
+                ) {
+                    Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("تقرير واتساب")
+                }
+            }
+        }
+
+        ScrollableTabRow(selectedTabIndex = subTab, edgePadding = 12.dp) {
+            Tab(selected = subTab == 0, onClick = { subTab = 0 }, text = { Text("لوحة الشركة") })
+            Tab(selected = subTab == 1, onClick = { subTab = 1 }, text = { Text("السلف (${compAdvances.size})") })
+            Tab(selected = subTab == 2, onClick = { subTab = 2 }, text = { Text("المقبوضات (${compCollections.size})") })
+            Tab(selected = subTab == 3, onClick = { subTab = 3 }, text = { Text("مركز التسويات") })
+            Tab(selected = subTab == 4, onClick = { subTab = 4 }, text = { Text("الزبائن (${compCustomers.size})") })
+        }
+
+        when (subTab) {
+            0 -> {
+                // 12-Metric Company Dashboard
+                LazyColumn(
+                    contentPadding = PaddingValues(16.dp, 12.dp, 16.dp, 96.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    item {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            MetricKpiTile("النقد بحوزتي", fmt(dashboard.cashInCustody), semantic.transfer, modifier = Modifier.weight(1f))
+                            MetricKpiTile("المتبقي من السلف نقداً", fmt(dashboard.remainingAdvancesCash), semantic.income, modifier = Modifier.weight(1f))
+                        }
+                    }
+                    item {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            MetricKpiTile("رصيد السلف لدى المحاسب", fmt(dashboard.advanceBalanceWithAccountant), MaterialTheme.colorScheme.primary, modifier = Modifier.weight(1f))
+                            MetricKpiTile("السلف المستلمة إجمالاً", fmt(dashboard.totalAdvancesReceived), semantic.textSecondary, modifier = Modifier.weight(1f))
+                        }
+                    }
+                    item {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            MetricKpiTile("مقبوضات الزبائن", fmt(dashboard.totalCustomerCollections), semantic.income, modifier = Modifier.weight(1f))
+                            MetricKpiTile("المقبوضات غير المسلمة", fmt(dashboard.undeliveredCollectionsCash), semantic.warning, modifier = Modifier.weight(1f))
+                        }
+                    }
+                    item {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            MetricKpiTile("مصاريف غير معتمدة", fmt(dashboard.unapprovedExpensesTotal), semantic.expense, modifier = Modifier.weight(1f))
+                            MetricKpiTile("مصاريف ممولة شخصياً (لي)", fmt(dashboard.receivablesForMe), semantic.income, modifier = Modifier.weight(1f))
+                        }
+                    }
+                    item {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            MetricKpiTile("إجمالي العهد عليّ", fmt(dashboard.payablesOnMe), semantic.warning, modifier = Modifier.weight(1f))
+                            MetricKpiTile(
+                                "آخر تقرير / تسوية",
+                                dashboard.lastDailyReportDate ?: "لا يوجد",
+                                subtitle = "تسوية: ${dashboard.lastSettlementDate ?: "لا يوجد"}",
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                    item {
+                        HesabatiCard {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("محاسب الشركة (إرسال واتساب مباشر)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                                    Text(
+                                        text = "${company.primaryAccountantName.ifBlank { "لم يُحدد اسم المحاسب" }} • ${company.primaryAccountantWhatsapp.ifBlank { "لم يُضف رقم واتساب بعد" }}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = semantic.textSecondary
+                                    )
+                                }
+                                TextButton(
+                                    onClick = { showEditAccountantDialog = true },
+                                    modifier = Modifier.testTag("edit_accountant_button")
+                                ) {
+                                    Icon(Icons.Filled.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("تعديل الرقم")
+                                }
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = { prepareDailyReport(sendDirectImmediately = true) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = semantic.income),
+                                    modifier = Modifier
+                                        .weight(1.3f)
+                                        .height(48.dp)
+                                        .testTag("send_company_accountant_whatsapp_button")
+                                ) {
+                                    Icon(Icons.Filled.Send, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("إرسال بالواتساب للمحاسب", fontWeight = FontWeight.Bold)
+                                }
+                                OutlinedButton(
+                                    onClick = { prepareDailyReport(sendDirectImmediately = false) },
+                                    modifier = Modifier.weight(0.9f).height(48.dp)
+                                ) {
+                                    Text("معاينة / PDF")
+                                }
+                            }
+                        }
+                    }
+                    item {
+                        SectionHeader("عمليات سريعة للشركة")
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = { onQuickAction(TransactionType.COMPANY_ADVANCE) }, modifier = Modifier.weight(1f)) { Text("سلفة") }
+                            Button(onClick = { onQuickAction(TransactionType.CUSTOMER_COLLECTION) }, modifier = Modifier.weight(1f)) { Text("قبض") }
+                            Button(onClick = { onQuickAction(TransactionType.COMPANY_EXPENSE) }, modifier = Modifier.weight(1f)) { Text("مصروف") }
+                            OutlinedButton(onClick = { onQuickAction(TransactionType.CASH_HANDOVER) }, modifier = Modifier.weight(1f)) { Text("تسليم") }
+                        }
+                    }
+                }
+            }
+
+            1 -> {
+                LazyColumn(contentPadding = PaddingValues(16.dp, 12.dp, 16.dp, 96.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (compAdvances.isEmpty()) {
+                        item {
+                            EmptyStateCard(Icons.Filled.AccountBalanceWallet, "لا توجد سلف مسجلة", "سجل استلام سلفة جديدة لهذه الشركة.", "استلام سلفة", { onQuickAction(TransactionType.COMPANY_ADVANCE) })
+                        }
+                    } else {
+                        items(compAdvances, key = { it.id }) { adv ->
+                            val derivedStatus = LedgerBalanceCalculator.deriveAdvanceStatus(adv.amount, adv.spentAmount, adv.approvedAmount, adv.returnedAmount)
+                            HesabatiCard {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                    Text("${adv.internalNumber} • ${ReportingEngine.formatDateArabic(adv.receivedAtEpochMs)}", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                                    StatusBadge(derivedStatus.labelAr, if (derivedStatus == AdvanceStatus.CLOSED) semantic.income else semantic.warning)
+                                }
+                                Spacer(Modifier.height(6.dp))
+                                Text(adv.description, style = MaterialTheme.typography.bodySmall, color = semantic.textSecondary)
+                                Spacer(Modifier.height(8.dp))
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("المبلغ: ${fmt(adv.amount)}", style = MaterialTheme.typography.labelMedium)
+                                    Text("المصروف: ${fmt(adv.spentAmount)}", style = MaterialTheme.typography.labelMedium)
+                                    Text("المعتمد: ${fmt(adv.approvedAmount)}", style = MaterialTheme.typography.labelMedium, color = semantic.income)
+                                }
+                                Spacer(Modifier.height(4.dp))
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("المتبقي نقداً: ${fmt(adv.remainingCash)}", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, color = semantic.transfer)
+                                    Text("الرصيد المحاسبي: ${fmt(adv.expectedAccountingBalance)}", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            2 -> {
+                LazyColumn(contentPadding = PaddingValues(16.dp, 12.dp, 16.dp, 96.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (compCollections.isEmpty()) {
+                        item {
+                            EmptyStateCard(Icons.Filled.CallReceived, "لا توجد مقبوضات من الزبائن", "سجّل عملية قبض من زبون لتتبعها وتسليمها للمحاسب.", "تسجيل قبض", { onQuickAction(TransactionType.CUSTOMER_COLLECTION) })
+                        }
+                    } else {
+                        items(compCollections, key = { it.id }) { col ->
+                            HesabatiCard {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(col.customerNameSnapshot, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                                        Text("${col.receiptNumber} • ${col.customerPhoneSnapshot} • ${ReportingEngine.formatDateArabic(col.collectedAtEpochMs)}", style = MaterialTheme.typography.labelSmall, color = semantic.textSecondary)
+                                    }
+                                    Text(fmt(col.amount), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = semantic.income)
+                                }
+                                Spacer(Modifier.height(6.dp))
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("المسلّم: ${fmt(col.handedOverAmount)}", style = MaterialTheme.typography.labelSmall)
+                                    Text("مصروف منه: ${fmt(col.spentFromCollectionAmount)}", style = MaterialTheme.typography.labelSmall)
+                                    Text("المتبقي نقداً: ${fmt(col.remainingCash)}", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = if (col.remainingCash > BigDecimal.ZERO) semantic.warning else semantic.income)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            3 -> {
+                // Settlement Center
+                val pendingSplits = compSplits.filter { it.pendingSettlementAmount > BigDecimal.ZERO }
+                LazyColumn(contentPadding = PaddingValues(16.dp, 12.dp, 16.dp, 96.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    item {
+                        SectionHeader("مصاريف بانتظار الاعتماد والتسوية (${pendingSplits.size})")
+                    }
+                    if (pendingSplits.isEmpty()) {
+                        item {
+                            EmptyStateCard(Icons.Filled.CheckCircle, "جميع المصاريف مسوّاة", "لا توجد مصاريف معلقة بانتظار اعتماد المحاسب حالياً.")
+                        }
+                    } else {
+                        items(pendingSplits, key = { it.id }) { split ->
+                            val exp = compExpenses.firstOrNull { it.id == split.companyExpenseId }
+                            HesabatiCard {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(exp?.description ?: "مصروف شركة", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                                        Text("المصدر: ${split.sourceType.labelAr} • المتبقي للاعتماد: ${fmt(split.pendingSettlementAmount)}", style = MaterialTheme.typography.bodySmall, color = semantic.warning)
+                                    }
+                                    if (split.sourceType == FundingSourceType.PERSONAL_CASH) {
+                                        FilledTonalButton(onClick = { onQuickAction(TransactionType.REIMBURSEMENT) }) {
+                                            Text("استرداد")
+                                        }
+                                    } else {
+                                        Button(
+                                            onClick = { settlingSplit = split },
+                                            modifier = Modifier.testTag("settle_split_button")
+                                        ) {
+                                            Text("اعتماد")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    item {
+                        SectionHeader("سجل التسويات المعتمدة (${compSettlements.size})")
+                    }
+                    items(compSettlements, key = { it.id }) { s ->
+                        HesabatiCard {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(s.settlementType.labelAr, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                                    Text("المحاسب: ${s.accountantName} • قيد خارجي: ${s.externalEntryNumber.ifBlank { "-" }}", style = MaterialTheme.typography.labelSmall, color = semantic.textSecondary)
+                                }
+                                Text(fmt(s.approvedAmount), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = semantic.income)
+                            }
+                        }
+                    }
+                }
+            }
+
+            4 -> {
+                // Customers & Import (Contacts, Excel, CSV, Template)
+                Column(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = customerSearch,
+                        onValueChange = { customerSearch = it },
+                        placeholder = { Text("بحث بالاسم العربي أو رقم الهاتف...") },
+                        leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilledTonalButton(onClick = { showAddCustomerDialog = true }, modifier = Modifier.weight(1f), contentPadding = PaddingValues(6.dp)) {
+                            Text("إضافة", style = MaterialTheme.typography.labelMedium)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED) {
+                                    scope.launch(Dispatchers.IO) {
+                                        val list = ContactsImporter.loadDeviceContacts(context)
+                                        withContext(Dispatchers.Main) { importedContactsPreview = list }
+                                    }
+                                } else {
+                                    contactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS)
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(6.dp)
+                        ) {
+                            Text("جهات الاتصال", style = MaterialTheme.typography.labelMedium)
+                        }
+                        OutlinedButton(
+                            onClick = { excelCsvPicker.launch(arrayOf("*/*")) },
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(6.dp)
+                        ) {
+                            Text("Excel/CSV", style = MaterialTheme.typography.labelMedium)
+                        }
+                        IconButton(onClick = {
+                            val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+                            val tpl = XlsxCsvEngine.writeXlsxWorkbook(
+                                File(dir, "hesabati_customers_template.xlsx"),
+                                "قالب الزبائن",
+                                listOf("الاسم", "الهاتف", "رقم الحساب", "العنوان", "ملاحظات"),
+                                listOf(listOf("شركة مثال التجارية", "+963900000000", "ACC-101", "دمشق", "زبون جملة"))
+                            )
+                            ShareManager.shareFileViaFileProvider(context, tpl, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "قالب استيراد الزبائن")
+                        }) {
+                            Icon(Icons.Filled.Download, contentDescription = "قالب Excel")
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    LazyColumn(contentPadding = PaddingValues(bottom = 96.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(compCustomers, key = { it.id }) { cust ->
+                            val link = uiState.companyCustomerLinks.firstOrNull { it.companyId == company.id && it.customerId == cust.id }
+                            HesabatiCard {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(cust.fullName, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                                        Text("${cust.primaryPhone.ifBlank { "بدون هاتف" }} • حساب: ${link?.companyAccountNumber?.ifBlank { "-" } ?: "-"}", style = MaterialTheme.typography.bodySmall, color = semantic.textSecondary)
+                                    }
+                                    Icon(Icons.Filled.Person, contentDescription = null, tint = semantic.income)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // WhatsApp Report Preview & Manual Confirmation Dialog
+    if (showWhatsAppPreview) {
+        AlertDialog(
+            onDismissRequest = { showWhatsAppPreview = false },
+            title = { Text("معاينة التقرير اليومي - ${company.name}") },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "المحاسب: ${company.primaryAccountantName.ifBlank { "غير محدد" }} (${company.primaryAccountantWhatsapp.ifBlank { "بدون رقم" }})",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = semantic.income,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { showEditAccountantDialog = true }) {
+                            Text("تعديل")
+                        }
+                    }
+                    Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(10.dp)) {
+                        Text(previewReportText, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(10.dp))
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedButton(onClick = {
+                            ShareManager.copyToClipboard(context, "تقرير حساباتي", previewReportText)
+                            viewModel.showMessage("تم نسخ التقرير")
+                        }, modifier = Modifier.weight(1f)) { Text("نسخ") }
+                        OutlinedButton(onClick = {
+                            val pdf = ArabicPdfGenerator.generateReportPdf(context, "التقرير المالي اليومي - ${company.name}", "صادر عن تطبيق حساباتي", previewReportText)
+                            ShareManager.shareFileViaFileProvider(context, pdf, "application/pdf", "التقرير اليومي PDF")
+                            previewSnapshotId?.let { id ->
+                                viewModel.runSafely { viewModel.repository.recordShareAndConfirmation(id, company.id, "PDF_SHARE", company.primaryAccountantWhatsapp) }
+                            }
+                        }, modifier = Modifier.weight(1f)) { Text("PDF عربي") }
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Button(
+                            onClick = {
+                                val ch = ShareManager.shareDirectToWhatsAppPhone(
+                                    context = context,
+                                    phoneNumber = company.primaryAccountantWhatsapp,
+                                    text = previewReportText,
+                                    preferBusiness = false
+                                )
+                                previewSnapshotId?.let { id ->
+                                    viewModel.runSafely { viewModel.repository.recordShareAndConfirmation(id, company.id, ch, company.primaryAccountantWhatsapp) }
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = semantic.income),
+                            modifier = Modifier.weight(1f).testTag("preview_send_accountant_whatsapp_button")
+                        ) { Text("واتساب المحاسب") }
+                        FilledTonalButton(
+                            onClick = {
+                                val ch = ShareManager.shareDirectToWhatsAppPhone(
+                                    context = context,
+                                    phoneNumber = company.primaryAccountantWhatsapp,
+                                    text = previewReportText,
+                                    preferBusiness = true
+                                )
+                                previewSnapshotId?.let { id ->
+                                    viewModel.runSafely { viewModel.repository.recordShareAndConfirmation(id, company.id, ch, company.primaryAccountantWhatsapp) }
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) { Text("واتساب أعمال") }
+                    }
+                    HorizontalDivider()
+                    Text("تأكيد يدوي (لا يُفترض الإرسال تلقائياً):", style = MaterialTheme.typography.labelMedium)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        TextButton(onClick = {
+                            previewSnapshotId?.let { id ->
+                                viewModel.runSafely("تم توثيق تأكيد إرسال التقرير يدوياً") {
+                                    viewModel.repository.confirmReportStage(id, company.id, ConfirmationStage.USER_CONFIRMED_SENT)
+                                }
+                            }
+                        }, modifier = Modifier.weight(1f)) { Text("أكدت الإرسال ✓") }
+                        TextButton(onClick = {
+                            previewSnapshotId?.let { id ->
+                                viewModel.runSafely("تم توثيق استلام المحاسب للتقرير") {
+                                    viewModel.repository.confirmReportStage(id, company.id, ConfirmationStage.ACCOUNTANT_CONFIRMED_RECEIPT, company.primaryAccountantName)
+                                }
+                            }
+                        }, modifier = Modifier.weight(1f)) { Text("أكد المحاسب الاستلام ✓") }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showWhatsAppPreview = false }) { Text("إغلاق") } }
+        )
+    }
+
+    if (showEditAccountantDialog) {
+        val focusManager = LocalFocusManager.current
+        var accName by remember(company.id) { mutableStateOf(company.primaryAccountantName) }
+        var accPhone by remember(company.id) { mutableStateOf(company.primaryAccountantWhatsapp) }
+        AlertDialog(
+            onDismissRequest = { showEditAccountantDialog = false },
+            title = { Text("بيانات محاسب ${company.name}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "أدخل رقم الواتساب مع الرمز الدولي (مثال: +9639xxxxxxxx) ليتم فتح محادثة المحاسب مباشرة عند الضغط على زر الإرسال.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = semantic.textSecondary
+                    )
+                    OutlinedTextField(
+                        value = accName,
+                        onValueChange = { accName = it },
+                        label = { Text("اسم المحاسب") },
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                        keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = accPhone,
+                        onValueChange = { accPhone = it },
+                        label = { Text("رقم واتساب المحاسب (مع الرمز الدولي)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone, imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("accountant_whatsapp_input")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    viewModel.updateCompanyAccountant(company.id, accName, accPhone)
+                    showEditAccountantDialog = false
+                }) { Text("حفظ") }
+            },
+            dismissButton = { TextButton(onClick = { showEditAccountantDialog = false }) { Text("إلغاء") } }
+        )
+    }
+
+    // Expense Split Approval / Partial Settlement Dialog
+    settlingSplit?.let { split ->
+        val focusManager = LocalFocusManager.current
+        var approveAmt by remember(split.id) { mutableStateOf(split.pendingSettlementAmount.stripTrailingZeros().toPlainString()) }
+        var accName by remember(split.id) { mutableStateOf(company.primaryAccountantName) }
+        var extRef by remember(split.id) { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { settlingSplit = null },
+            title = { Text("اعتماد وتسوية مصروف (${split.sourceType.labelAr})") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("ملاحظة محاسبية: الاعتماد يخفض العهدة ويصفر المصروف المعلق دون خصم النقد مجدداً.", style = MaterialTheme.typography.bodySmall, color = semantic.income)
+                    AmountFieldWithCalculator(approveAmt, { approveAmt = it }, "المبلغ المعتمد", cur, testTag = "settle_amount_input")
+                    OutlinedTextField(
+                        value = accName,
+                        onValueChange = { accName = it },
+                        label = { Text("اسم المحاسب المعتمد") },
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                        keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = extRef,
+                        onValueChange = { extRef = it },
+                        label = { Text("رقم القيد المحاسبي الخارجي (اختياري)") },
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
+                        singleLine = true
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val bd = approveAmt.toBigDecimalOrNull() ?: BigDecimal.ZERO
+                    viewModel.runSafely("تم اعتماد التسوية المحاسبية بنجاح") {
+                        viewModel.repository.settleCompanyExpenseSplit(split.id, bd, accName, extRef)
+                    }
+                    settlingSplit = null
+                }) { Text("اعتماد نهائي") }
+            },
+            dismissButton = { TextButton(onClick = { settlingSplit = null }) { Text("إلغاء") } }
+        )
+    }
+
+    // Add Customer Dialog
+    if (showAddCustomerDialog) {
+        val focusManager = LocalFocusManager.current
+        var cName by remember { mutableStateOf("") }
+        var cPhone by remember { mutableStateOf("") }
+        var cAcc by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showAddCustomerDialog = false },
+            title = { Text("إضافة زبون لشركة ${company.name}") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = cName,
+                        onValueChange = { cName = it },
+                        label = { Text("الاسم الكامل") },
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                        keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = cPhone,
+                        onValueChange = { cPhone = it },
+                        label = { Text("رقم الهاتف / واتساب") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone, imeAction = ImeAction.Next),
+                        keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = cAcc,
+                        onValueChange = { cAcc = it },
+                        label = { Text("رقم حساب الزبون في الشركة") },
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
+                        singleLine = true
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    viewModel.runSafely("تم حفظ بطاقة الزبون") {
+                        viewModel.repository.upsertCustomer(cName, cPhone, company.id, cAcc)
+                    }
+                    showAddCustomerDialog = false
+                }) { Text("حفظ") }
+            },
+            dismissButton = { TextButton(onClick = { showAddCustomerDialog = false }) { Text("إلغاء") } }
+        )
+    }
+
+    // Device Contacts Preview & Safe Duplicate-Checked Import
+    importedContactsPreview?.let { list ->
+        val selectedPhones = remember(list) { mutableStateListOf<String>().apply { addAll(list.take(20).map { it.normalizedPhone }) } }
+        AlertDialog(
+            onDismissRequest = { importedContactsPreview = null },
+            title = { Text("معاينة استيراد جهات الاتصال (${list.size})") },
+            text = {
+                LazyColumn(modifier = Modifier.heightIn(max = 320.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(list.take(50), key = { it.normalizedPhone }) { c ->
+                        val checked = c.normalizedPhone in selectedPhones
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(checked = checked, onCheckedChange = { if (it) selectedPhones.add(c.normalizedPhone) else selectedPhones.remove(c.normalizedPhone) })
+                            Column {
+                                Text(c.displayName, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                                Text(c.phone, style = MaterialTheme.typography.labelSmall, color = semantic.textSecondary)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val chosen = list.filter { it.normalizedPhone in selectedPhones }
+                    viewModel.runSafely("تم استيراد الزبائن المختارين مع فحص التكرار") {
+                        var imported = 0
+                        var skipped = 0
+                        for (item in chosen) {
+                            val dup = viewModel.repository.findCustomerByPhone(item.phone)
+                            if (dup != null) { skipped++; continue }
+                            viewModel.repository.upsertCustomer(item.displayName, item.phone, company.id)
+                            imported++
+                        }
+                        viewModel.repository.insertImportBatch(CustomerImportBatchEntity(sourceType = "CONTACTS", fileName = "جهات الاتصال", companyId = company.id, importedCount = imported, updatedCount = 0, skippedCount = skipped))
+                    }
+                    importedContactsPreview = null
+                }) { Text("استيراد (${selectedPhones.size})") }
+            },
+            dismissButton = { TextButton(onClick = { importedContactsPreview = null }) { Text("إلغاء") } }
+        )
+    }
+
+    // Excel / CSV Import Preview Dialog
+    importedRowsPreview?.let { rows ->
+        val validCount = rows.count { it.error == null }
+        val errorCount = rows.count { it.error != null }
+        AlertDialog(
+            onDismissRequest = { importedRowsPreview = null },
+            title = { Text("معاينة استيراد Excel / CSV") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("صفوف صالحة: $validCount | صفوف بأخطاء: $errorCount", style = MaterialTheme.typography.labelLarge, color = semantic.income)
+                    rows.take(8).forEach { r ->
+                        Text("${r.rowNumber}. ${r.fullName} — ${r.phone} ${r.error ?: ""}", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    viewModel.runSafely("تم استيراد الزبائن من الملف بنجاح") {
+                        var imported = 0
+                        var skipped = 0
+                        for (r in rows.filter { it.error == null }) {
+                            val dup = viewModel.repository.findCustomerByPhone(r.phone) ?: viewModel.repository.findCustomerByNormalizedName(r.fullName)
+                            if (dup != null) { skipped++; continue }
+                            viewModel.repository.upsertCustomer(r.fullName, r.phone, company.id, r.accountNumber, address = r.address, notes = r.notes)
+                            imported++
+                        }
+                        viewModel.repository.insertImportBatch(CustomerImportBatchEntity(sourceType = "XLSX_CSV", fileName = "ملف خارجي", companyId = company.id, importedCount = imported, updatedCount = 0, skippedCount = skipped))
+                    }
+                    importedRowsPreview = null
+                }) { Text("تأكيد الاستيراد") }
+            },
+            dismissButton = { TextButton(onClick = { importedRowsPreview = null }) { Text("إلغاء") } }
+        )
+    }
+}
+
+/**
+ * Computes exact ledger-based carried-forward opening cash and strictly currency-isolated
+ * company daily report text, saving an immutable ReportSnapshotEntity.
+ */
+private suspend fun generateAndSaveCompanyDailyReport(
+    dashboard: CompanyDashboardUi,
+    uiState: HesabatiUiState,
+    viewModel: HesabatiViewModel
+): Pair<String, String> = withContext(Dispatchers.IO) {
+    val company = dashboard.company
+    val cur = dashboard.currencyCode
+    val todayStart = LocalDate.now().atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+
+    val compAdvances = uiState.advances.filter { it.companyId == company.id }
+    val compCollections = uiState.collections.filter { it.companyId == company.id }
+    val compExpensesForCur = uiState.companyExpenses.filter { it.companyId == company.id && it.currencyCode.equals(cur, true) }
+    val curExpenseIds = compExpensesForCur.map { it.id }.toSet()
+    val compSplitsForCur = uiState.expenseSplits.filter { it.companyExpenseId in curExpenseIds }
+    val compHandovers = uiState.handovers.filter { it.companyId == company.id }
+
+    val todayAdvs = compAdvances.filter { it.receivedAtEpochMs >= todayStart && it.currencyCode.equals(cur, true) }
+    val todayCols = compCollections.filter { it.collectedAtEpochMs >= todayStart && it.currencyCode.equals(cur, true) }
+    val todayExps = compExpensesForCur.filter { it.expenseDateEpochMs >= todayStart }
+        .map { exp -> exp to compSplitsForCur.filter { it.companyExpenseId == exp.id } }
+    val todayHands = compHandovers.filter { it.handedOverAtEpochMs >= todayStart && it.currencyCode.equals(cur, true) }
+
+    val (carriedAdv, carriedCol) = viewModel.repository.computeCompanyOpeningCashForDate(
+        companyOwnerId = company.ownerId,
+        currencyCode = cur,
+        dayStartEpochMs = todayStart
+    )
+
+    val pendingAdvSet = compSplitsForCur
+        .filter { it.sourceType == FundingSourceType.COMPANY_ADVANCE }
+        .fold(BigDecimal.ZERO) { a, s -> a.add(s.pendingSettlementAmount) }
+    val pendingColSet = compSplitsForCur
+        .filter { it.sourceType == FundingSourceType.CUSTOMER_COLLECTION }
+        .fold(BigDecimal.ZERO) { a, s -> a.add(s.pendingSettlementAmount) }
+
+    val repNum = viewModel.repository.generateReportNumber("DR-${LocalDate.now().year}")
+    val reportData = ReportingEngine.CompanyDailyReportData(
+        reportNumber = repNum,
+        company = company,
+        dateText = ReportingEngine.formatDateArabic(System.currentTimeMillis()),
+        currencyCode = cur,
+        carriedForwardAdvanceCash = carriedAdv,
+        carriedForwardCollectionsCash = carriedCol,
+        todayAdvances = todayAdvs,
+        todayCollections = todayCols,
+        todayExpenses = todayExps,
+        todayHandovers = todayHands,
+        closingAdvanceCash = dashboard.remainingAdvancesCash,
+        closingCollectionsCash = dashboard.undeliveredCollectionsCash,
+        pendingAdvanceSettlement = pendingAdvSet,
+        pendingCollectionSettlement = pendingColSet,
+        pendingPersonalReceivable = dashboard.receivablesForMe
+    )
+    val text = ReportingEngine.buildCompanyDailyWhatsAppText(reportData, uiState.prefs.useArabicDigits)
+    val snap = ReportSnapshotEntity(
+        reportNumber = repNum,
+        reportType = ReportType.COMPANY_DAILY,
+        companyId = company.id,
+        currencyCode = cur,
+        title = "التقرير اليومي - ${company.name}",
+        formattedTextContent = text
+    )
+    viewModel.repository.saveReportSnapshot(snap)
+    text to snap.id
+}
+
+@Composable
+private fun AddCompanyDialog(
+    uiState: HesabatiUiState,
+    viewModel: HesabatiViewModel,
+    onDismiss: () -> Unit
+) {
+    val focusManager = LocalFocusManager.current
+    var name by remember { mutableStateOf("") }
+    var shortCode by remember { mutableStateOf("") }
+    var baseCurrency by remember { mutableStateOf("USD") }
+    var accName by remember { mutableStateOf("") }
+    var accWhatsapp by remember { mutableStateOf("") }
+    var openingAdv by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("إضافة شركة مستقلة") },
+        text = {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("اسم الشركة") },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                    keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = shortCode,
+                    onValueChange = { shortCode = it },
+                    label = { Text("اختصار (مثال: ABC)") },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                    keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
+                    singleLine = true
+                )
+                ChipSelectorRow(uiState.currencies.map { it.code to "${it.code} (${it.symbol})" }, baseCurrency, { baseCurrency = it })
+                OutlinedTextField(
+                    value = accName,
+                    onValueChange = { accName = it },
+                    label = { Text("اسم المحاسب الأساسي") },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                    keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = accWhatsapp,
+                    onValueChange = { accWhatsapp = it },
+                    label = { Text("واتساب المحاسب") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone, imeAction = ImeAction.Next),
+                    keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
+                    singleLine = true
+                )
+                AmountFieldWithCalculator(openingAdv, { openingAdv = it }, "رصيد سلفة افتتاحي (اختياري)", baseCurrency, imeAction = ImeAction.Done)
+            }
+        },
+        confirmButton = {
+            Button(onClick = {
+                viewModel.runSafely("تمت إضافة الشركة بنجاح") {
+                    viewModel.repository.createCompany(
+                        name = name,
+                        shortCode = shortCode,
+                        baseCurrency = baseCurrency,
+                        accountantName = accName,
+                        accountantWhatsapp = accWhatsapp,
+                        openingAdvanceBalance = openingAdv.toBigDecimalOrNull() ?: BigDecimal.ZERO,
+                        openingWalletId = uiState.wallets.firstOrNull {
+                            it.wallet.defaultCurrencyCode.equals(baseCurrency, ignoreCase = true)
+                        }?.wallet?.id
+                    )
+                }
+                onDismiss()
+            }) { Text("حفظ الشركة") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("إلغاء") } }
+    )
+}

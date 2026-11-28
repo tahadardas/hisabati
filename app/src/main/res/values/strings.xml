@@ -1,0 +1,17 @@
+<resources>
+    <string name="app_name">حساباتي</string>
+    <string name="app_tagline">أموالك تحت سيطرتك.</string>
+    <string name="nav_dashboard">الرئيسية</string>
+    <string name="nav_transactions">الحركات</string>
+    <string name="nav_companies">الشركات</string>
+    <string name="nav_personal">أموالي</string>
+    <string name="nav_more">المزيد</string>
+    <string name="action_add_transaction">إضافة حركة</string>
+    <string name="action_save">حفظ</string>
+    <string name="action_cancel">إلغاء</string>
+    <string name="action_confirm">تأكيد</string>
+    <string name="action_back">رجوع</string>
+    <string name="cd_app_logo">شعار تطبيق حساباتي</string>
+    <string name="cd_hide_balances">إخفاء أو إظهار الأرصدة</string>
+    <string name="cd_add_transaction">إضافة عملية مالية جديدة</string>
+</resources>

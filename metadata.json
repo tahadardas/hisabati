@@ -1,0 +1,6 @@
+{
+  "name": "حساباتي",
+  "description": "نظام محاسبي وإدارة مالية شخصية ومهنية متكامل يعمل دون إنترنت مع محافظ هجينة ومحرك قيد مزدوج وتشفير كامل.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

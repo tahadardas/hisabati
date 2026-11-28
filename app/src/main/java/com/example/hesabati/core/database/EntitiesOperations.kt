@@ -1,0 +1,522 @@
+package com.example.hesabati.core.database
+
+import androidx.room.Entity
+import androidx.room.ForeignKey
+import androidx.room.Index
+import androidx.room.PrimaryKey
+import com.example.hesabati.core.model.ConfirmationStage
+import com.example.hesabati.core.model.DebtDirection
+import com.example.hesabati.core.model.DebtStatus
+import com.example.hesabati.core.model.FundingSourceType
+import com.example.hesabati.core.model.GoldAssetType
+import com.example.hesabati.core.model.GoldDisposalMethod
+import com.example.hesabati.core.model.PaymentMethod
+import com.example.hesabati.core.model.ReportType
+import com.example.hesabati.core.model.SettlementType
+import java.math.BigDecimal
+import java.util.UUID
+
+// ======================== PROFESSIONAL FINANCE: ADVANCES, COLLECTIONS, EXPENSES, HANDOVERS ========================
+
+@Entity(
+    tableName = "advances",
+    indices = [Index("companyId"), Index("transactionId", unique = true)]
+)
+data class AdvanceEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val internalNumber: String,
+    val transactionId: String,
+    val companyId: String,
+    val walletId: String,
+    val amount: BigDecimal,
+    val currencyCode: String,
+    val spentAmount: BigDecimal = BigDecimal.ZERO,
+    val approvedAmount: BigDecimal = BigDecimal.ZERO,
+    val returnedAmount: BigDecimal = BigDecimal.ZERO,
+    val accountantConfirmedBalance: BigDecimal? = null,
+    val deliveredBy: String = "",
+    val companyVoucherNumber: String = "",
+    val description: String = "",
+    val receivedAtEpochMs: Long,
+    val attachmentUri: String? = null
+) {
+    val remainingCash: BigDecimal get() = amount.subtract(spentAmount).subtract(returnedAmount)
+    val expectedAccountingBalance: BigDecimal get() = amount.subtract(approvedAmount).subtract(returnedAmount)
+    val matchingVariance: BigDecimal? get() = accountantConfirmedBalance?.subtract(expectedAccountingBalance)
+}
+
+@Entity(
+    tableName = "collections",
+    indices = [Index("companyId"), Index("customerId"), Index("transactionId", unique = true), Index("collectedAtEpochMs")]
+)
+data class CollectionEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val transactionId: String,
+    val companyId: String,
+    val customerId: String?,
+    // Snapshot preserved permanently so editing customer card never mutates historical reports
+    val customerAccountNumberSnapshot: String = "",
+    val customerNameSnapshot: String,
+    val customerPhoneSnapshot: String = "",
+    val amount: BigDecimal,
+    val currencyCode: String,
+    val walletId: String,
+    val paymentMethod: PaymentMethod = PaymentMethod.CASH,
+    val receiptNumber: String = "",
+    val description: String = "",
+    val attachmentUri: String? = null,
+    val handedOverAmount: BigDecimal = BigDecimal.ZERO,
+    val spentFromCollectionAmount: BigDecimal = BigDecimal.ZERO,
+    val approvedExpenseAmount: BigDecimal = BigDecimal.ZERO,
+    val refundedAmount: BigDecimal = BigDecimal.ZERO,
+    val collectedAtEpochMs: Long
+) {
+    val remainingCash: BigDecimal
+        get() = amount.subtract(handedOverAmount).subtract(spentFromCollectionAmount).subtract(refundedAmount)
+}
+
+@Entity(
+    tableName = "company_expenses",
+    indices = [Index("companyId"), Index("transactionId", unique = true), Index("expenseDateEpochMs")]
+)
+data class CompanyExpenseEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val transactionId: String,
+    val companyId: String,
+    val expenseCategory: String,
+    val totalAmount: BigDecimal,
+    val currencyCode: String,
+    val approvedAmount: BigDecimal = BigDecimal.ZERO,
+    val rejectedAmount: BigDecimal = BigDecimal.ZERO,
+    val rejectionReason: String = "",
+    val description: String,
+    val voucherNumber: String = "",
+    val attachmentUri: String? = null,
+    val expenseDateEpochMs: Long
+) {
+    val unapprovedAmount: BigDecimal
+        get() = totalAmount.subtract(approvedAmount).subtract(rejectedAmount).max(BigDecimal.ZERO)
+}
+
+@Entity(
+    tableName = "expense_funding_splits",
+    foreignKeys = [
+        ForeignKey(entity = CompanyExpenseEntity::class, parentColumns = ["id"], childColumns = ["companyExpenseId"], onDelete = ForeignKey.CASCADE)
+    ],
+    indices = [Index("companyExpenseId"), Index("advanceId"), Index("collectionId")]
+)
+data class ExpenseFundingSplitEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val companyExpenseId: String,
+    val sourceType: FundingSourceType,
+    val walletId: String,
+    val ownerId: String,
+    val advanceId: String? = null,
+    val collectionId: String? = null,
+    val otherCompanyId: String? = null,
+    val amount: BigDecimal,
+    val approvedAmount: BigDecimal = BigDecimal.ZERO,
+    val reimbursedAmount: BigDecimal = BigDecimal.ZERO
+) {
+    val pendingSettlementAmount: BigDecimal
+        get() = amount.subtract(approvedAmount).subtract(reimbursedAmount).max(BigDecimal.ZERO)
+}
+
+@Entity(
+    tableName = "handovers",
+    indices = [Index("companyId"), Index("transactionId", unique = true), Index("handedOverAtEpochMs")]
+)
+data class HandoverEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val transactionId: String,
+    val companyId: String,
+    val accountantName: String,
+    val sourceType: FundingSourceType,
+    val walletId: String,
+    val amount: BigDecimal,
+    val currencyCode: String,
+    val paymentMethod: PaymentMethod = PaymentMethod.CASH,
+    val proofReference: String = "",
+    val notes: String = "",
+    val handedOverAtEpochMs: Long
+)
+
+@Entity(
+    tableName = "handover_allocations",
+    foreignKeys = [
+        ForeignKey(entity = HandoverEntity::class, parentColumns = ["id"], childColumns = ["handoverId"], onDelete = ForeignKey.CASCADE)
+    ],
+    indices = [Index("handoverId"), Index("collectionId"), Index("advanceId")]
+)
+data class HandoverAllocationEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val handoverId: String,
+    val collectionId: String? = null,
+    val advanceId: String? = null,
+    val allocatedAmount: BigDecimal
+)
+
+// ======================== SETTLEMENTS & CONFIRMATIONS ========================
+
+@Entity(
+    tableName = "settlements",
+    indices = [Index("companyId"), Index("approvalDateEpochMs")]
+)
+data class SettlementEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val transactionId: String?,
+    val companyId: String,
+    val accountantName: String,
+    val settlementType: SettlementType,
+    val fundingSourceType: FundingSourceType,
+    val approvedAmount: BigDecimal,
+    val currencyCode: String,
+    val externalEntryNumber: String = "",
+    val notes: String = "",
+    val rejectionReason: String = "",
+    val approvalDateEpochMs: Long,
+    val recordedAtEpochMs: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "settlement_items",
+    foreignKeys = [
+        ForeignKey(entity = SettlementEntity::class, parentColumns = ["id"], childColumns = ["settlementId"], onDelete = ForeignKey.CASCADE)
+    ],
+    indices = [Index("settlementId"), Index("expenseSplitId")]
+)
+data class SettlementItemEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val settlementId: String,
+    val expenseSplitId: String? = null,
+    val advanceId: String? = null,
+    val collectionId: String? = null,
+    val settledAmount: BigDecimal
+)
+
+@Entity(
+    tableName = "accountant_confirmations",
+    indices = [Index("companyId"), Index("reportSnapshotId")]
+)
+data class AccountantConfirmationEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val companyId: String,
+    val reportSnapshotId: String?,
+    val stage: ConfirmationStage,
+    val confirmedByAccountantName: String = "",
+    val notes: String = "",
+    val confirmedAtEpochMs: Long = System.currentTimeMillis()
+)
+
+// ======================== PERSONAL FINANCE, BUDGETS, SAVINGS, PROJECTS ========================
+
+@Entity(tableName = "personal_categories")
+data class PersonalCategoryEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val nameAr: String,
+    val parentCategoryId: String? = null,
+    val iconKey: String = "category",
+    val isIncome: Boolean = false,
+    val isDefault: Boolean = true,
+    val isActive: Boolean = true
+)
+
+@Entity(tableName = "recurring_obligations")
+data class RecurringObligationEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val title: String,
+    val categoryId: String?,
+    val amount: BigDecimal,
+    val currencyCode: String,
+    val dayOfMonth: Int = 1,
+    val isEssential: Boolean = true,
+    val isIncomeTemplate: Boolean = false,
+    val lastExecutedMonthKey: String? = null, // "2026-11"
+    val isActive: Boolean = true
+)
+
+@Entity(
+    tableName = "budgets",
+    indices = [Index(value = ["categoryId", "monthKey", "currencyCode"], unique = true)]
+)
+data class BudgetEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val categoryId: String,
+    val categoryNameAr: String,
+    val monthKey: String, // YYYY-MM
+    val currencyCode: String,
+    val allocatedAmount: BigDecimal,
+    val rolloverUnused: Boolean = false,
+    val alertThresholdPercent: Int = 80
+)
+
+@Entity(tableName = "saving_goals")
+data class SavingGoalEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val name: String,
+    val iconKey: String = "savings",
+    val currencyCode: String,
+    val targetAmount: BigDecimal,
+    val allocatedAmount: BigDecimal = BigDecimal.ZERO,
+    val monthlyContribution: BigDecimal = BigDecimal.ZERO,
+    val targetDateEpochMs: Long? = null,
+    val priority: Int = 1,
+    val linkedWalletId: String? = null,
+    val isEmergencyFund: Boolean = false,
+    val isCompleted: Boolean = false,
+    val createdAtEpochMs: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "saving_allocations",
+    indices = [Index("savingGoalId")]
+)
+data class SavingAllocationEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val savingGoalId: String,
+    val amountDelta: BigDecimal, // positive = allocate, negative = release
+    val currencyCode: String,
+    val note: String = "",
+    val createdAtEpochMs: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "projects")
+data class ProjectEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val name: String,
+    val description: String = "",
+    val currencyCode: String,
+    val budgetAmount: BigDecimal,
+    val targetAmount: BigDecimal,
+    val allocatedFunding: BigDecimal = BigDecimal.ZERO,
+    val spentAmount: BigDecimal = BigDecimal.ZERO,
+    val isCompleted: Boolean = false,
+    val createdAtEpochMs: Long = System.currentTimeMillis()
+)
+
+// ======================== GOLD & DEBTS ========================
+
+@Entity(
+    tableName = "gold_lots",
+    indices = [Index("acquiredAtEpochMs")]
+)
+data class GoldLotEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val transactionId: String,
+    val label: String,
+    val assetType: GoldAssetType,
+    val karat: BigDecimal,
+    val originalGrossWeightGrams: BigDecimal,
+    val remainingGrossWeightGrams: BigDecimal,
+    val nonGoldWeightGrams: BigDecimal = BigDecimal.ZERO,
+    val purchasePrice: BigDecimal,
+    val craftingFee: BigDecimal = BigDecimal.ZERO,
+    val commission: BigDecimal = BigDecimal.ZERO,
+    val currencyCode: String,
+    val storageLocation: String = "",
+    val isDivisible: Boolean = true,
+    val notes: String = "",
+    val attachmentUri: String? = null,
+    val acquiredAtEpochMs: Long
+) {
+    val totalAcquisitionCost: BigDecimal get() = purchasePrice.add(craftingFee).add(commission)
+}
+
+@Entity(
+    tableName = "gold_disposals",
+    indices = [Index("goldLotId"), Index("transactionId")]
+)
+data class GoldDisposalEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val transactionId: String,
+    val goldLotId: String,
+    val method: GoldDisposalMethod,
+    val soldGrossWeightGrams: BigDecimal,
+    val allocatedCostBasis: BigDecimal,
+    val saleProceeds: BigDecimal,
+    val realizedProfitLoss: BigDecimal,
+    val currencyCode: String,
+    val soldAtEpochMs: Long
+)
+
+@Entity(
+    tableName = "gold_prices",
+    indices = [Index("effectiveDateEpochMs")]
+)
+data class GoldPriceEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val pricePer24kGram: BigDecimal,
+    val currencyCode: String,
+    val sourceNote: String = "سعر يدوي",
+    val effectiveDateEpochMs: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "debts",
+    indices = [Index("direction"), Index("status"), Index("dueDateEpochMs")]
+)
+data class DebtEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val transactionId: String?,
+    val direction: DebtDirection,
+    val counterpartyName: String,
+    val counterpartyPhone: String = "",
+    val companyId: String? = null,
+    val originalAmount: BigDecimal,
+    val paidAmount: BigDecimal = BigDecimal.ZERO,
+    val currencyCode: String,
+    val installmentCount: Int = 1,
+    val dueDateEpochMs: Long? = null,
+    val status: DebtStatus = DebtStatus.ACTIVE,
+    val notes: String = "",
+    val createdAtEpochMs: Long = System.currentTimeMillis(),
+    val documentNumber: String = "",
+    val counterpartyNationalId: String = "",
+    val witnessName: String = "",
+    val witnessPhone: String = "",
+    val handoverMethod: String = "نقداً باليد",
+    val proofSentAtEpochMs: Long? = null,
+    val proofConfirmedAtEpochMs: Long? = null,
+    val proofConfirmationNote: String = ""
+) {
+    val remainingAmount: BigDecimal get() = originalAmount.subtract(paidAmount).max(BigDecimal.ZERO)
+}
+
+@Entity(
+    tableName = "debt_payments",
+    foreignKeys = [
+        ForeignKey(entity = DebtEntity::class, parentColumns = ["id"], childColumns = ["debtId"], onDelete = ForeignKey.CASCADE)
+    ],
+    indices = [Index("debtId")]
+)
+data class DebtPaymentEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val debtId: String,
+    val transactionId: String,
+    val principalPaid: BigDecimal,
+    val interestOrFeePaid: BigDecimal = BigDecimal.ZERO,
+    val currencyCode: String,
+    val paidAtEpochMs: Long,
+    val note: String = ""
+)
+
+// ======================== RECONCILIATION, CLOSINGS, REPORTS, AUDIT, BACKUP ========================
+
+@Entity(
+    tableName = "reconciliations",
+    indices = [Index("walletId"), Index("reconciledAtEpochMs")]
+)
+data class ReconciliationEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val walletId: String,
+    val currencyCode: String,
+    val bookBalance: BigDecimal,
+    val actualCountedBalance: BigDecimal,
+    val variance: BigDecimal,
+    val denominationsJson: String = "",
+    val reason: String = "",
+    val notes: String = "",
+    val isSettled: Boolean = false,
+    val adjustmentTransactionId: String? = null,
+    val reconciledAtEpochMs: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "daily_closings",
+    indices = [Index(value = ["scopeKey", "closingDateKey"], unique = true)]
+)
+data class DailyClosingEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val scopeKey: String, // "ALL" or companyId
+    val closingDateKey: String, // YYYY-MM-DD
+    val openingBalanceSummary: String,
+    val closingBalanceSummary: String,
+    val pendingItemsCount: Int,
+    val isFinalized: Boolean = true,
+    val reopenedReason: String? = null,
+    val closedAtEpochMs: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "year_closings",
+    indices = [Index(value = ["fiscalYearId"], unique = true)]
+)
+data class YearClosingEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val fiscalYearId: String,
+    val nextFiscalYearId: String,
+    val idempotencyKey: String,
+    val preClosingBackupPath: String,
+    val summaryJson: String,
+    val closedAtEpochMs: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "report_snapshots",
+    indices = [Index("companyId"), Index("reportType"), Index("createdAtEpochMs")]
+)
+data class ReportSnapshotEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val reportNumber: String,
+    val reportType: ReportType,
+    val companyId: String?,
+    val currencyCode: String,
+    val title: String,
+    val formattedTextContent: String,
+    val confirmationStage: ConfirmationStage = ConfirmationStage.REPORT_SHARED,
+    val createdAtEpochMs: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "share_history",
+    indices = [Index("reportSnapshotId")]
+)
+data class ShareHistoryEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val reportSnapshotId: String,
+    val channel: String, // WHATSAPP, WHATSAPP_BUSINESS, PDF_SHARE, EXCEL_EXPORT, COPY
+    val recipientInfo: String,
+    val userConfirmedSent: Boolean = false,
+    val sharedAtEpochMs: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "audit_logs",
+    indices = [Index("createdAtEpochMs"), Index("entityType")]
+)
+data class AuditLogEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val action: String,
+    val entityType: String,
+    val entityId: String,
+    val summary: String,
+    val createdAtEpochMs: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "backup_history",
+    indices = [Index("createdAtEpochMs")]
+)
+data class BackupHistoryEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val fileName: String,
+    val filePath: String,
+    val sizeBytes: Long,
+    val checksumSha256: String,
+    val tier: String, // DAILY, WEEKLY, MONTHLY, MANUAL, PRE_CLOSING
+    val destination: String, // LOCAL, SAF_EXPORT
+    val createdAtEpochMs: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "favorite_templates")
+data class FavoriteTemplateEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val title: String,
+    val transactionTypeName: String,
+    val companyId: String?,
+    val walletId: String?,
+    val currencyCode: String,
+    val defaultAmount: BigDecimal,
+    val categoryId: String?,
+    val description: String
+)

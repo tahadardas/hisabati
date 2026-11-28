@@ -1,0 +1,301 @@
+package com.example.hesabati.core.security
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import java.security.KeyStore
+import java.security.SecureRandom
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.PBEKeySpec
+
+private val Context.hesabatiDataStore: DataStore<Preferences> by preferencesDataStore(name = "hesabati_prefs")
+
+data class AppPreferencesState(
+    val onboardingCompleted: Boolean = false,
+    val evaluationCurrency: String = "USD",
+    val darkMode: Boolean = false,
+    val useArabicDigits: Boolean = false,
+    val hideBalances: Boolean = false,
+    val blockScreenshots: Boolean = false,
+    val pinEnabled: Boolean = false,
+    val biometricEnabled: Boolean = false,
+    val autoLockMinutes: Int = 5,
+    val failedPinAttempts: Int = 0,
+    val pinLockoutUntilEpochMs: Long = 0L,
+    val lastCompanyId: String = "",
+    val lastWalletId: String = "",
+    val lastCurrencyCode: String = "USD",
+    val lastCategoryId: String = "",
+    val dailyReminderHour: Int = 20,
+    val dailyBackupEnabled: Boolean = true,
+    val lockScreenHideNotificationDetails: Boolean = true,
+    val userFullName: String = "",
+    val userNationalId: String = "",
+    val savedTransactionDraftRaw: String = ""
+)
+
+/**
+ * Security & Key Management Engine:
+ * - Generates a 256-bit cryptographically random SQLCipher passphrase.
+ * - Wraps the passphrase using an Android Keystore AES-256-GCM hardware-backed Master Key.
+ * - Hashes user PIN using PBKDF2WithHmacSHA256 (100,000 iterations) with random 16-byte salt.
+ * - Enforces PIN retry limit (5 attempts -> temporary cooldown) and privacy controls.
+ * - Never logs keys, PINs, or financial data to Logcat.
+ */
+class SecurityManager(private val context: Context) {
+
+    private val dataStore = context.hesabatiDataStore
+
+    companion object {
+        private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+        private const val MASTER_KEY_ALIAS = "hesabati_db_master_key_v1"
+        private const val AES_GCM_MODE = "AES/GCM/NoPadding"
+        private const val PIN_ITERATIONS = 100_000
+        const val MAX_PIN_ATTEMPTS = 5
+        const val LOCKOUT_DURATION_MS = 60_000L
+
+        private val KEY_WRAPPED_DB_PASS = stringPreferencesKey("wrapped_db_pass_v1")
+        private val KEY_PIN_HASH = stringPreferencesKey("pin_hash_v1")
+        private val KEY_PIN_SALT = stringPreferencesKey("pin_salt_v1")
+        private val KEY_ONBOARDING_DONE = booleanPreferencesKey("onboarding_done")
+        private val KEY_EVAL_CURRENCY = stringPreferencesKey("eval_currency")
+        private val KEY_DARK_MODE = booleanPreferencesKey("dark_mode")
+        private val KEY_ARABIC_DIGITS = booleanPreferencesKey("arabic_digits")
+        private val KEY_HIDE_BALANCES = booleanPreferencesKey("hide_balances")
+        private val KEY_BLOCK_SCREENSHOTS = booleanPreferencesKey("block_screenshots")
+        private val KEY_PIN_ENABLED = booleanPreferencesKey("pin_enabled")
+        private val KEY_BIOMETRIC_ENABLED = booleanPreferencesKey("biometric_enabled")
+        private val KEY_AUTO_LOCK_MIN = intPreferencesKey("auto_lock_minutes")
+        private val KEY_FAILED_PIN_ATTEMPTS = intPreferencesKey("failed_pin_attempts")
+        private val KEY_PIN_LOCKOUT_UNTIL = longPreferencesKey("pin_lockout_until")
+        private val KEY_LAST_COMPANY = stringPreferencesKey("last_company_id")
+        private val KEY_LAST_WALLET = stringPreferencesKey("last_wallet_id")
+        private val KEY_LAST_CURRENCY = stringPreferencesKey("last_currency_code")
+        private val KEY_LAST_CATEGORY = stringPreferencesKey("last_category_id")
+        private val KEY_REMINDER_HOUR = intPreferencesKey("daily_reminder_hour")
+        private val KEY_DAILY_BACKUP = booleanPreferencesKey("daily_backup_enabled")
+        private val KEY_LOCK_NOTIF_PRIVACY = booleanPreferencesKey("lock_notif_privacy")
+        private val KEY_USER_FULL_NAME = stringPreferencesKey("user_full_name")
+        private val KEY_USER_NATIONAL_ID = stringPreferencesKey("user_national_id")
+        private val KEY_TRANSACTION_DRAFT = stringPreferencesKey("saved_transaction_draft_v1")
+    }
+
+    val preferencesFlow: Flow<AppPreferencesState> = dataStore.data.map { p ->
+        AppPreferencesState(
+            onboardingCompleted = p[KEY_ONBOARDING_DONE] ?: false,
+            evaluationCurrency = p[KEY_EVAL_CURRENCY] ?: "USD",
+            darkMode = p[KEY_DARK_MODE] ?: false,
+            useArabicDigits = p[KEY_ARABIC_DIGITS] ?: false,
+            hideBalances = p[KEY_HIDE_BALANCES] ?: false,
+            blockScreenshots = p[KEY_BLOCK_SCREENSHOTS] ?: false,
+            pinEnabled = p[KEY_PIN_ENABLED] ?: false,
+            biometricEnabled = p[KEY_BIOMETRIC_ENABLED] ?: false,
+            autoLockMinutes = p[KEY_AUTO_LOCK_MIN] ?: 5,
+            failedPinAttempts = p[KEY_FAILED_PIN_ATTEMPTS] ?: 0,
+            pinLockoutUntilEpochMs = p[KEY_PIN_LOCKOUT_UNTIL] ?: 0L,
+            lastCompanyId = p[KEY_LAST_COMPANY] ?: "",
+            lastWalletId = p[KEY_LAST_WALLET] ?: "",
+            lastCurrencyCode = p[KEY_LAST_CURRENCY] ?: "USD",
+            lastCategoryId = p[KEY_LAST_CATEGORY] ?: "",
+            dailyReminderHour = p[KEY_REMINDER_HOUR] ?: 20,
+            dailyBackupEnabled = p[KEY_DAILY_BACKUP] ?: true,
+            lockScreenHideNotificationDetails = p[KEY_LOCK_NOTIF_PRIVACY] ?: true,
+            userFullName = p[KEY_USER_FULL_NAME] ?: "",
+            userNationalId = p[KEY_USER_NATIONAL_ID] ?: "",
+            savedTransactionDraftRaw = p[KEY_TRANSACTION_DRAFT] ?: ""
+        )
+    }
+
+    /**
+     * Retrieves or generates the 32-byte random SQLCipher database key, protected by Android Keystore.
+     */
+    suspend fun getOrCreateDatabasePassphrase(): ByteArray {
+        val existingWrapped = dataStore.data.first()[KEY_WRAPPED_DB_PASS]
+        if (!existingWrapped.isNullOrBlank()) {
+            return unwrapWithKeystore(existingWrapped)
+        }
+        val rawKey = ByteArray(32)
+        SecureRandom().nextBytes(rawKey)
+        val wrapped = wrapWithKeystore(rawKey)
+        dataStore.edit { it[KEY_WRAPPED_DB_PASS] = wrapped }
+        return rawKey
+    }
+
+    private fun getOrCreateMasterKey(): SecretKey {
+        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        val existing = keyStore.getKey(MASTER_KEY_ALIAS, null) as? SecretKey
+        if (existing != null) return existing
+
+        val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+        val spec = KeyGenParameterSpec.Builder(
+            MASTER_KEY_ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .setRandomizedEncryptionRequired(true)
+            .build()
+        keyGenerator.init(spec)
+        return keyGenerator.generateKey()
+    }
+
+    private fun wrapWithKeystore(plainBytes: ByteArray): String {
+        val cipher = Cipher.getInstance(AES_GCM_MODE)
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateMasterKey())
+        val iv = cipher.iv
+        val ciphertext = cipher.doFinal(plainBytes)
+        val combined = ByteArray(1 + iv.size + ciphertext.size)
+        combined[0] = iv.size.toByte()
+        System.arraycopy(iv, 0, combined, 1, iv.size)
+        System.arraycopy(ciphertext, 0, combined, 1 + iv.size, ciphertext.size)
+        return Base64.encodeToString(combined, Base64.NO_WRAP)
+    }
+
+    private fun unwrapWithKeystore(encoded: String): ByteArray {
+        val combined = Base64.decode(encoded, Base64.NO_WRAP)
+        val ivLen = combined[0].toInt() and 0xFF
+        val iv = combined.copyOfRange(1, 1 + ivLen)
+        val ciphertext = combined.copyOfRange(1 + ivLen, combined.size)
+        val cipher = Cipher.getInstance(AES_GCM_MODE)
+        cipher.init(Cipher.DECRYPT_MODE, getOrCreateMasterKey(), GCMParameterSpec(128, iv))
+        return cipher.doFinal(ciphertext)
+    }
+
+    suspend fun setPin(pin: String) {
+        require(pin.length in 4..8 && pin.all { it.isDigit() }) { "الرمز السري يجب أن يتكون من 4 إلى 8 أرقام" }
+        val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        val hash = hashPin(pin, salt)
+        dataStore.edit {
+            it[KEY_PIN_SALT] = Base64.encodeToString(salt, Base64.NO_WRAP)
+            it[KEY_PIN_HASH] = Base64.encodeToString(hash, Base64.NO_WRAP)
+            it[KEY_PIN_ENABLED] = true
+            it[KEY_FAILED_PIN_ATTEMPTS] = 0
+            it[KEY_PIN_LOCKOUT_UNTIL] = 0L
+        }
+    }
+
+    suspend fun disablePin() {
+        dataStore.edit {
+            it[KEY_PIN_ENABLED] = false
+            it[KEY_BIOMETRIC_ENABLED] = false
+            it.remove(KEY_PIN_HASH)
+            it.remove(KEY_PIN_SALT)
+            it[KEY_FAILED_PIN_ATTEMPTS] = 0
+            it[KEY_PIN_LOCKOUT_UNTIL] = 0L
+        }
+    }
+
+    sealed class PinVerifyResult {
+        data object Success : PinVerifyResult()
+        data class Failed(val remainingAttempts: Int) : PinVerifyResult()
+        data class LockedOut(val secondsRemaining: Long) : PinVerifyResult()
+    }
+
+    suspend fun verifyPin(pin: String): PinVerifyResult {
+        val prefs = dataStore.data.first()
+        val now = System.currentTimeMillis()
+        val lockoutUntil = prefs[KEY_PIN_LOCKOUT_UNTIL] ?: 0L
+        if (now < lockoutUntil) {
+            return PinVerifyResult.LockedOut(((lockoutUntil - now) / 1000L).coerceAtLeast(1L))
+        }
+        val saltB64 = prefs[KEY_PIN_SALT] ?: return PinVerifyResult.Success
+        val hashB64 = prefs[KEY_PIN_HASH] ?: return PinVerifyResult.Success
+        val salt = Base64.decode(saltB64, Base64.NO_WRAP)
+        val expected = Base64.decode(hashB64, Base64.NO_WRAP)
+        val candidate = hashPin(pin, salt)
+        val matches = constantTimeEquals(expected, candidate)
+        return if (matches) {
+            dataStore.edit {
+                it[KEY_FAILED_PIN_ATTEMPTS] = 0
+                it[KEY_PIN_LOCKOUT_UNTIL] = 0L
+            }
+            PinVerifyResult.Success
+        } else {
+            val attempts = (prefs[KEY_FAILED_PIN_ATTEMPTS] ?: 0) + 1
+            if (attempts >= MAX_PIN_ATTEMPTS) {
+                dataStore.edit {
+                    it[KEY_FAILED_PIN_ATTEMPTS] = 0
+                    it[KEY_PIN_LOCKOUT_UNTIL] = now + LOCKOUT_DURATION_MS
+                }
+                PinVerifyResult.LockedOut(LOCKOUT_DURATION_MS / 1000L)
+            } else {
+                dataStore.edit { it[KEY_FAILED_PIN_ATTEMPTS] = attempts }
+                PinVerifyResult.Failed(MAX_PIN_ATTEMPTS - attempts)
+            }
+        }
+    }
+
+    private fun hashPin(pin: String, salt: ByteArray): ByteArray {
+        val spec = PBEKeySpec(pin.toCharArray(), salt, PIN_ITERATIONS, 256)
+        val skf = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+        return skf.generateSecret(spec).encoded
+    }
+
+    private fun constantTimeEquals(a: ByteArray, b: ByteArray): Boolean {
+        if (a.size != b.size) return false
+        var diff = 0
+        for (i in a.indices) diff = diff or (a[i].toInt() xor b[i].toInt())
+        return diff == 0
+    }
+
+    // ======================== PREFERENCES MUTATORS ========================
+
+    suspend fun completeOnboarding() = dataStore.edit { it[KEY_ONBOARDING_DONE] = true }
+    suspend fun setEvaluationCurrency(code: String) = dataStore.edit { it[KEY_EVAL_CURRENCY] = code }
+    suspend fun setDarkMode(enabled: Boolean) = dataStore.edit { it[KEY_DARK_MODE] = enabled }
+    suspend fun setArabicDigits(enabled: Boolean) = dataStore.edit { it[KEY_ARABIC_DIGITS] = enabled }
+    suspend fun toggleHideBalances() = dataStore.edit { it[KEY_HIDE_BALANCES] = !(it[KEY_HIDE_BALANCES] ?: false) }
+    suspend fun setBlockScreenshots(enabled: Boolean) = dataStore.edit { it[KEY_BLOCK_SCREENSHOTS] = enabled }
+    suspend fun setBiometricEnabled(enabled: Boolean) = dataStore.edit { it[KEY_BIOMETRIC_ENABLED] = enabled }
+    suspend fun setAutoLockMinutes(minutes: Int) = dataStore.edit { it[KEY_AUTO_LOCK_MIN] = minutes }
+    suspend fun setDailyBackupEnabled(enabled: Boolean) = dataStore.edit { it[KEY_DAILY_BACKUP] = enabled }
+
+    suspend fun setUserLegalIdentity(fullName: String, nationalId: String = "") {
+        dataStore.edit { prefs ->
+            prefs[KEY_USER_FULL_NAME] = fullName.trim()
+            prefs[KEY_USER_NATIONAL_ID] = nationalId.trim()
+        }
+    }
+
+    suspend fun rememberLastEntryDefaults(
+        companyId: String? = null,
+        walletId: String? = null,
+        currencyCode: String? = null,
+        categoryId: String? = null
+    ) {
+        dataStore.edit { prefs ->
+            if (!companyId.isNullOrBlank()) prefs[KEY_LAST_COMPANY] = companyId
+            if (!walletId.isNullOrBlank()) prefs[KEY_LAST_WALLET] = walletId
+            if (!currencyCode.isNullOrBlank()) prefs[KEY_LAST_CURRENCY] = currencyCode
+            if (!categoryId.isNullOrBlank()) prefs[KEY_LAST_CATEGORY] = categoryId
+        }
+    }
+
+    suspend fun saveTransactionDraft(rawDraft: String) {
+        dataStore.edit { prefs ->
+            if (rawDraft.isBlank()) prefs.remove(KEY_TRANSACTION_DRAFT)
+            else prefs[KEY_TRANSACTION_DRAFT] = rawDraft
+        }
+    }
+
+    suspend fun clearTransactionDraft() {
+        dataStore.edit { prefs -> prefs.remove(KEY_TRANSACTION_DRAFT) }
+    }
+}

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- Exclude encrypted database, keystore-wrapped secrets, and sensitive caches from unencrypted Auto Backup -->
+    <exclude domain="database" path="." />
+    <exclude domain="sharedpref" path="." />
+    <exclude domain="file" path="datastore/" />
+    <exclude domain="file" path="attachments/" />
+    <exclude domain="file" path="backups/" />
+</full-backup-content>
