@@ -571,6 +571,10 @@ fun SecurityLockScreen(
                                     enteredPin = ""
                                     errorMsg = "تم القفل مؤقتاً لمدة ${res.secondsRemaining} ثانية لحماية بياناتك"
                                 }
+                                is SecurityManager.PinVerifyResult.CorruptedConfig -> {
+                                    enteredPin = ""
+                                    errorMsg = res.message
+                                }
                             }
                         }
                     },

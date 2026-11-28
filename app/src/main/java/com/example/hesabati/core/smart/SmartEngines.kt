@@ -310,10 +310,15 @@ object GoldValuationEngine {
         val totalAcquisitionCost: BigDecimal,
         val originalGrossWeightGrams: BigDecimal,
         val currencyCode: String,
-        val isDivisible: Boolean = true
+        val isDivisible: Boolean = true,
+        val remainingNonGoldWeightGrams: BigDecimal = nonGoldWeightGrams,
+        val remainingBookCost: BigDecimal = totalAcquisitionCost
     ) {
+        val originalNetGoldWeightGrams: BigDecimal
+            get() = originalGrossWeightGrams.subtract(nonGoldWeightGrams).max(BigDecimal.ZERO)
+
         val remainingGoldWeightGrams: BigDecimal
-            get() = remainingGrossWeightGrams.subtract(nonGoldWeightGrams).max(BigDecimal.ZERO)
+            get() = remainingGrossWeightGrams.subtract(remainingNonGoldWeightGrams).max(BigDecimal.ZERO)
 
         val remainingPureGoldGrams: BigDecimal
             get() = computePureWeight(remainingGoldWeightGrams, karat)
@@ -327,7 +332,11 @@ object GoldValuationEngine {
     data class GoldDisposalAllocation(
         val lotId: String,
         val soldGrossWeightGrams: BigDecimal,
-        val allocatedCostBasis: BigDecimal
+        val allocatedCostBasis: BigDecimal,
+        val karat: BigDecimal = BigDecimal(24),
+        val soldNonGoldWeightGrams: BigDecimal = BigDecimal.ZERO,
+        val soldNetGoldWeightGrams: BigDecimal = soldGrossWeightGrams,
+        val acquisitionCurrencyCode: String = ""
     )
 
     data class GoldDisposalResult(
@@ -348,12 +357,48 @@ object GoldValuationEngine {
     )
 
     /**
-     * Exact pure gold weight formula: Pure Weight = Gold Weight * Karat / 24
+     * Exact pure gold weight formula: Pure Weight = Net Gold Weight * Karat / 24
      */
     fun computePureWeight(goldWeightGrams: BigDecimal, karat: BigDecimal): BigDecimal {
         require(goldWeightGrams >= BigDecimal.ZERO) { "الوزن لا يمكن أن يكون سالباً" }
         require(karat > BigDecimal.ZERO && karat <= BigDecimal(24)) { "العيار يجب أن يكون بين 1 و 24" }
         return goldWeightGrams.multiply(karat).divide(BigDecimal(24), 4, RoundingMode.HALF_UP)
+    }
+
+    private fun allocateFromLot(lot: GoldLotInput, takeGross: BigDecimal): GoldDisposalAllocation {
+        val isFinalDisposal = takeGross.compareTo(lot.remainingGrossWeightGrams) == 0
+        val soldNonGold = if (isFinalDisposal) {
+            lot.remainingNonGoldWeightGrams
+        } else if (lot.remainingNonGoldWeightGrams <= BigDecimal.ZERO || lot.remainingGrossWeightGrams <= BigDecimal.ZERO) {
+            BigDecimal.ZERO
+        } else {
+            lot.remainingNonGoldWeightGrams
+                .multiply(takeGross)
+                .divide(lot.remainingGrossWeightGrams, 4, RoundingMode.HALF_UP)
+                .min(lot.remainingNonGoldWeightGrams)
+                .min(takeGross)
+        }
+        val soldNetGold = takeGross.subtract(soldNonGold).max(BigDecimal.ZERO)
+        // Zero rounding residue guarantee: selling the full remaining weight consumes 100% of remainingBookCost
+        val allocatedCost = if (isFinalDisposal) {
+            lot.remainingBookCost.setScale(2, RoundingMode.HALF_UP)
+        } else if (lot.remainingGrossWeightGrams <= BigDecimal.ZERO) {
+            BigDecimal.ZERO
+        } else {
+            lot.remainingBookCost
+                .multiply(takeGross)
+                .divide(lot.remainingGrossWeightGrams, 2, RoundingMode.HALF_UP)
+                .min(lot.remainingBookCost)
+        }
+        return GoldDisposalAllocation(
+            lotId = lot.id,
+            soldGrossWeightGrams = takeGross,
+            allocatedCostBasis = allocatedCost,
+            karat = lot.karat,
+            soldNonGoldWeightGrams = soldNonGold,
+            soldNetGoldWeightGrams = soldNetGold,
+            acquisitionCurrencyCode = lot.currencyCode
+        )
     }
 
     fun calculateDisposal(
@@ -366,6 +411,9 @@ object GoldValuationEngine {
         if (sellGrossWeightGrams <= BigDecimal.ZERO) {
             throw AccountingException("الوزن المباع يجب أن يكون أكبر من صفر")
         }
+        if (saleProceeds <= BigDecimal.ZERO) {
+            throw AccountingException("قيمة البيع يجب أن تكون أكبر من صفر")
+        }
         val allocations = mutableListOf<GoldDisposalAllocation>()
         var totalCost = BigDecimal.ZERO
 
@@ -373,15 +421,18 @@ object GoldValuationEngine {
             GoldDisposalMethod.SPECIFIC_LOT -> {
                 val lot = lots.firstOrNull { it.id == specificLotId }
                     ?: throw AccountingException("المقتنى الذهبي المحدد غير موجود")
+                if (lot.remainingGrossWeightGrams <= BigDecimal.ZERO) {
+                    throw AccountingException("المقتنى الذهبي المحدد مباع بالكامل بالفعل")
+                }
                 if (!lot.isDivisible && sellGrossWeightGrams.compareTo(lot.remainingGrossWeightGrams) != 0) {
-                    throw AccountingException("هذا المقتنى غير قابل للتجزئة ويجب بيعه كاملاً")
+                    throw AccountingException("هذا المقتنى غير قابل للتجزئة ويجب بيعه كاملاً (${lot.remainingGrossWeightGrams} غ)")
                 }
                 if (sellGrossWeightGrams > lot.remainingGrossWeightGrams) {
-                    throw AccountingException("الوزن المباع يتجاوز الوزن المتبقي في المقتنى")
+                    throw AccountingException("الوزن المباع يتجاوز الوزن المتبقي في المقتنى (${lot.remainingGrossWeightGrams} غ)")
                 }
-                val cost = lot.unitCostPerGrossGram.multiply(sellGrossWeightGrams).setScale(2, RoundingMode.HALF_UP)
-                allocations += GoldDisposalAllocation(lot.id, sellGrossWeightGrams, cost)
-                totalCost = cost
+                val alloc = allocateFromLot(lot, sellGrossWeightGrams)
+                allocations += alloc
+                totalCost = alloc.allocatedCostBasis
             }
             GoldDisposalMethod.FIFO -> {
                 val availableTotal = lots.fold(BigDecimal.ZERO) { acc, l -> acc.add(l.remainingGrossWeightGrams) }
@@ -389,14 +440,37 @@ object GoldValuationEngine {
                     throw AccountingException("الوزن المطلوب بيعه ($sellGrossWeightGrams غ) يتجاوز رصيد الذهب المتاح ($availableTotal غ)")
                 }
                 var remainingToSell = sellGrossWeightGrams
+                var skippedIndivisible = false
                 for (lot in lots.sortedBy { it.acquiredAtEpochMs }) {
                     if (remainingToSell <= BigDecimal.ZERO) break
                     if (lot.remainingGrossWeightGrams <= BigDecimal.ZERO) continue
-                    val take = remainingToSell.min(lot.remainingGrossWeightGrams)
-                    val cost = lot.unitCostPerGrossGram.multiply(take).setScale(2, RoundingMode.HALF_UP)
-                    allocations += GoldDisposalAllocation(lot.id, take, cost)
-                    totalCost = totalCost.add(cost)
-                    remainingToSell = remainingToSell.subtract(take)
+
+                    if (!lot.isDivisible) {
+                        // Indivisible lots (e.g. gold coins / jewelry) can ONLY be sold whole, never partially split in FIFO
+                        if (remainingToSell >= lot.remainingGrossWeightGrams) {
+                            val alloc = allocateFromLot(lot, lot.remainingGrossWeightGrams)
+                            allocations += alloc
+                            totalCost = totalCost.add(alloc.allocatedCostBasis)
+                            remainingToSell = remainingToSell.subtract(lot.remainingGrossWeightGrams)
+                        } else {
+                            skippedIndivisible = true
+                            continue
+                        }
+                    } else {
+                        val take = remainingToSell.min(lot.remainingGrossWeightGrams)
+                        val alloc = allocateFromLot(lot, take)
+                        allocations += alloc
+                        totalCost = totalCost.add(alloc.allocatedCostBasis)
+                        remainingToSell = remainingToSell.subtract(take)
+                    }
+                }
+                if (remainingToSell > BigDecimal.ZERO) {
+                    val hint = if (skippedIndivisible) {
+                        "توجد مقتنيات غير قابلة للتجزئة (مثل الليرات/الحلي) لا يمكن بيع جزء منها بطريقة FIFO. استخدم خيار «تحديد مباشر للمقتنى» أو أدخل وزناً يطابق القطع الكاملة."
+                    } else {
+                        "الوزن المتاح غير كافٍ لإتمام البيع ($remainingToSell غ غير مغطاة)."
+                    }
+                    throw AccountingException(hint)
                 }
             }
         }
@@ -417,8 +491,7 @@ object GoldValuationEngine {
             if (lot.remainingGrossWeightGrams <= BigDecimal.ZERO) continue
             totalGross = totalGross.add(lot.remainingGrossWeightGrams)
             totalPure = totalPure.add(lot.remainingPureGoldGrams)
-            val remCost = lot.unitCostPerGrossGram.multiply(lot.remainingGrossWeightGrams).setScale(2, RoundingMode.HALF_UP)
-            totalCost = totalCost.add(remCost)
+            totalCost = totalCost.add(lot.remainingBookCost)
         }
         val avgCost = if (totalPure > BigDecimal.ZERO) {
             totalCost.divide(totalPure, 2, RoundingMode.HALF_UP)

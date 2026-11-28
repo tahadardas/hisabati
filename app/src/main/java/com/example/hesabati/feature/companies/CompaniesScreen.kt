@@ -35,6 +35,7 @@ import androidx.core.content.ContextCompat
 import com.example.hesabati.core.accounting.LedgerBalanceCalculator
 import com.example.hesabati.core.database.CustomerImportBatchEntity
 import com.example.hesabati.core.database.ExpenseFundingSplitEntity
+import com.example.hesabati.core.database.IntercompanyFinancingEntity
 import com.example.hesabati.core.database.ReportSnapshotEntity
 import com.example.hesabati.core.designsystem.*
 import com.example.hesabati.core.model.*
@@ -231,6 +232,8 @@ private fun CompanyDetailScreen(
     var previewReportText by remember { mutableStateOf("") }
     var previewSnapshotId by remember { mutableStateOf<String?>(null) }
     var settlingSplit by remember { mutableStateOf<ExpenseFundingSplitEntity?>(null) }
+    var approvingIntercompany by remember { mutableStateOf<IntercompanyFinancingEntity?>(null) }
+    var settlingIntercompany by remember { mutableStateOf<IntercompanyFinancingEntity?>(null) }
     var showAddCustomerDialog by remember { mutableStateOf(false) }
     var customerSearch by remember { mutableStateOf("") }
     var importedContactsPreview by remember { mutableStateOf<List<ContactsImporter.DeviceContactCandidate>?>(null) }
@@ -272,6 +275,7 @@ private fun CompanyDetailScreen(
     val compSplits = uiState.expenseSplits.filter { it.companyExpenseId in compExpenseIds }
     val compHandovers = uiState.handovers.filter { it.companyId == company.id }
     val compSettlements = uiState.settlements.filter { it.companyId == company.id }
+    val compIntercompany = uiState.intercompanyFinancings.filter { it.borrowerCompanyId == company.id || it.lenderCompanyId == company.id }
     val compCustomerIds = uiState.companyCustomerLinks.filter { it.companyId == company.id }.map { it.customerId }.toSet()
     val compCustomers = uiState.customers.filter { c ->
         val inComp = compCustomerIds.isEmpty() || c.id in compCustomerIds
@@ -511,41 +515,123 @@ private fun CompanyDetailScreen(
             }
 
             3 -> {
-                // Settlement Center
-                val pendingSplits = compSplits.filter { it.pendingSettlementAmount > BigDecimal.ZERO }
+                // Settlement Center (strictly separates accounting approval vs cash reimbursement + Intercompany)
+                val pendingSplits = compSplits.filter {
+                    it.pendingApprovalAmount > BigDecimal.ZERO ||
+                        (it.sourceType == FundingSourceType.PERSONAL_CASH && it.remainingToReimburse > BigDecimal.ZERO)
+                }
+                val activeIntercompany = compIntercompany.filter {
+                    it.remainingToApprove > BigDecimal.ZERO || it.remainingToSettle > BigDecimal.ZERO
+                }
                 LazyColumn(contentPadding = PaddingValues(16.dp, 12.dp, 16.dp, 96.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     item {
-                        SectionHeader("مصاريف بانتظار الاعتماد والتسوية (${pendingSplits.size})")
+                        SectionHeader("مصاريف بانتظار الاعتماد أو الاسترداد (${pendingSplits.size})")
                     }
                     if (pendingSplits.isEmpty()) {
                         item {
-                            EmptyStateCard(Icons.Filled.CheckCircle, "جميع المصاريف مسوّاة", "لا توجد مصاريف معلقة بانتظار اعتماد المحاسب حالياً.")
+                            EmptyStateCard(Icons.Filled.CheckCircle, "جميع المصاريف مسوّاة", "لا توجد مصاريف معلقة بانتظار اعتماد المحاسب أو الاسترداد حالياً.")
                         }
                     } else {
                         items(pendingSplits, key = { it.id }) { split ->
                             val exp = compExpenses.firstOrNull { it.id == split.companyExpenseId }
                             HesabatiCard {
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                    Column(Modifier.weight(1f)) {
-                                        Text(exp?.description ?: "مصروف شركة", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                                        Text("المصدر: ${split.sourceType.labelAr} • المتبقي للاعتماد: ${fmt(split.pendingSettlementAmount)}", style = MaterialTheme.typography.bodySmall, color = semantic.warning)
-                                    }
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(exp?.description ?: "مصروف شركة", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                                     if (split.sourceType == FundingSourceType.PERSONAL_CASH) {
-                                        FilledTonalButton(onClick = { onQuickAction(TransactionType.REIMBURSEMENT) }) {
-                                            Text("استرداد")
+                                        Text(
+                                            "المصدر: ${split.sourceType.labelAr} • متبقي للاعتماد المحاسبي: ${fmt(split.pendingApprovalAmount)} • متبقي للاسترداد النقدي: ${fmt(split.remainingToReimburse)}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = semantic.warning
+                                        )
+                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            if (split.pendingApprovalAmount > BigDecimal.ZERO) {
+                                                Button(
+                                                    onClick = { settlingSplit = split },
+                                                    modifier = Modifier.weight(1f).testTag("settle_personal_split_button_${split.id}")
+                                                ) {
+                                                    Text("اعتماد محاسبي")
+                                                }
+                                            }
+                                            if (split.remainingToReimburse > BigDecimal.ZERO) {
+                                                FilledTonalButton(
+                                                    onClick = { onQuickAction(TransactionType.REIMBURSEMENT) },
+                                                    modifier = Modifier.weight(1f).testTag("reimburse_personal_split_button_${split.id}")
+                                                ) {
+                                                    Text("استرداد نقدي")
+                                                }
+                                            }
                                         }
                                     } else {
-                                        Button(
-                                            onClick = { settlingSplit = split },
-                                            modifier = Modifier.testTag("settle_split_button")
-                                        ) {
-                                            Text("اعتماد")
+                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                            Text(
+                                                "المصدر: ${split.sourceType.labelAr} • المتبقي للاعتماد: ${fmt(split.pendingApprovalAmount)}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = semantic.warning,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            Button(
+                                                onClick = { settlingSplit = split },
+                                                modifier = Modifier.testTag("settle_split_button")
+                                            ) {
+                                                Text("اعتماد")
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                     }
+
+                    if (activeIntercompany.isNotEmpty()) {
+                        item {
+                            SectionHeader("التمويل الاستثنائي بين الشركات (${activeIntercompany.size})")
+                        }
+                        items(activeIntercompany, key = { it.id }) { ic ->
+                            val isBorrower = ic.borrowerCompanyId == company.id
+                            val otherCompName = uiState.companies.firstOrNull {
+                                it.id == if (isBorrower) ic.lenderCompanyId else ic.borrowerCompanyId
+                            }?.name ?: "شركة أخرى"
+                            val fmtIc = { v: BigDecimal -> MoneyFormatter.format(v, ic.currencyCode, uiState.prefs.useArabicDigits, uiState.prefs.hideBalances) }
+                            HesabatiCard {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            if (isBorrower) "مدين لـ $otherCompName" else "دائن على $otherCompName",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        StatusBadge(
+                                            text = if (isBorrower) "التزام بين شركات" else "مستحق من شركة",
+                                            color = if (isBorrower) semantic.warning else semantic.income
+                                        )
+                                    }
+                                    Text(
+                                        "الأصل: ${fmtIc(ic.amount)} • متبقي للاعتماد: ${fmtIc(ic.remainingToApprove)} • متبقي للتسوية النقدية: ${fmtIc(ic.remainingToSettle)}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = semantic.textSecondary
+                                    )
+                                    if (ic.notes.isNotBlank()) {
+                                        Text(ic.notes, style = MaterialTheme.typography.labelSmall, color = semantic.textSecondary)
+                                    }
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        if (ic.remainingToApprove > BigDecimal.ZERO) {
+                                            OutlinedButton(
+                                                onClick = { approvingIntercompany = ic },
+                                                modifier = Modifier.weight(1f).testTag("approve_ic_${ic.id}")
+                                            ) { Text("اعتماد") }
+                                        }
+                                        if (ic.remainingToSettle > BigDecimal.ZERO) {
+                                            Button(
+                                                onClick = { settlingIntercompany = ic },
+                                                modifier = Modifier.weight(1f).testTag("settle_ic_${ic.id}")
+                                            ) { Text("تسوية نقدية") }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     item {
                         SectionHeader("سجل التسويات المعتمدة (${compSettlements.size})")
                     }
@@ -776,7 +862,7 @@ private fun CompanyDetailScreen(
     // Expense Split Approval / Partial Settlement Dialog
     settlingSplit?.let { split ->
         val focusManager = LocalFocusManager.current
-        var approveAmt by remember(split.id) { mutableStateOf(split.pendingSettlementAmount.stripTrailingZeros().toPlainString()) }
+        var approveAmt by remember(split.id) { mutableStateOf(split.pendingApprovalAmount.stripTrailingZeros().toPlainString()) }
         var accName by remember(split.id) { mutableStateOf(company.primaryAccountantName) }
         var extRef by remember(split.id) { mutableStateOf("") }
         AlertDialog(
@@ -787,7 +873,15 @@ private fun CompanyDetailScreen(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text("ملاحظة محاسبية: الاعتماد يخفض العهدة ويصفر المصروف المعلق دون خصم النقد مجدداً.", style = MaterialTheme.typography.bodySmall, color = semantic.income)
+                    Text(
+                        text = if (split.sourceType == FundingSourceType.PERSONAL_CASH) {
+                            "ملاحظة محاسبية: الاعتماد المحاسبي يوثّق اعتراف الشركة بالمصروف دون صرف نقد، وتبقى المطالبة للاسترداد النقدي منفصلة."
+                        } else {
+                            "ملاحظة محاسبية: الاعتماد يخفض العهدة ويصفر المصروف المعلق دون خصم النقد مجدداً."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = semantic.income
+                    )
                     AmountFieldWithCalculator(approveAmt, { approveAmt = it }, "المبلغ المعتمد", cur, testTag = "settle_amount_input")
                     OutlinedTextField(
                         value = accName,
@@ -810,13 +904,123 @@ private fun CompanyDetailScreen(
             confirmButton = {
                 Button(onClick = {
                     val bd = approveAmt.toBigDecimalOrNull() ?: BigDecimal.ZERO
-                    viewModel.runSafely("تم اعتماد التسوية المحاسبية بنجاح") {
+                    viewModel.runSafely(
+                        successMsg = "تم اعتماد التسوية المحاسبية بنجاح",
+                        onResult = { res -> if (res.isSuccess) settlingSplit = null }
+                    ) {
                         viewModel.repository.settleCompanyExpenseSplit(split.id, bd, accName, extRef)
                     }
-                    settlingSplit = null
                 }) { Text("اعتماد نهائي") }
             },
             dismissButton = { TextButton(onClick = { settlingSplit = null }) { Text("إلغاء") } }
+        )
+    }
+
+    // Intercompany Financing Approval Dialog
+    approvingIntercompany?.let { ic ->
+        val focusManager = LocalFocusManager.current
+        var amtText by remember(ic.id) { mutableStateOf(ic.remainingToApprove.stripTrailingZeros().toPlainString()) }
+        var accName by remember(ic.id) { mutableStateOf(company.primaryAccountantName) }
+        var extRef by remember(ic.id) { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { approvingIntercompany = null },
+            title = { Text("اعتماد تمويل بين الشركات") },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AmountFieldWithCalculator(amtText, { amtText = it }, "المبلغ المعتمد", ic.currencyCode)
+                    OutlinedTextField(
+                        value = accName,
+                        onValueChange = { accName = it },
+                        label = { Text("اسم المحاسب") },
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                        keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = extRef,
+                        onValueChange = { extRef = it },
+                        label = { Text("مرجع القيد الخارجي (اختياري)") },
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
+                        singleLine = true
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val bd = amtText.toBigDecimalOrNull() ?: BigDecimal.ZERO
+                    viewModel.runSafely(
+                        successMsg = "تم اعتماد التمويل بين الشركات بنجاح",
+                        onResult = { res -> if (res.isSuccess) approvingIntercompany = null }
+                    ) {
+                        viewModel.repository.approveIntercompanyFinancing(ic.id, bd, accName, extRef)
+                    }
+                }) { Text("اعتماد") }
+            },
+            dismissButton = { TextButton(onClick = { approvingIntercompany = null }) { Text("إلغاء") } }
+        )
+    }
+
+    // Intercompany Cash Settlement Dialog
+    settlingIntercompany?.let { ic ->
+        val icWallets = uiState.wallets.filter { it.wallet.defaultCurrencyCode.equals(ic.currencyCode, ignoreCase = true) }
+        var amtText by remember(ic.id) { mutableStateOf(ic.remainingToSettle.stripTrailingZeros().toPlainString()) }
+        var debtorWalletId by remember(ic.id) { mutableStateOf(icWallets.firstOrNull()?.wallet?.id.orEmpty()) }
+        var creditorWalletId by remember(ic.id) { mutableStateOf(icWallets.firstOrNull()?.wallet?.id.orEmpty()) }
+        var debtorSource by remember(ic.id) { mutableStateOf(FundingSourceType.COMPANY_ADVANCE) }
+        var notes by remember(ic.id) { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { settlingIntercompany = null },
+            title = { Text("تسوية نقدية بين الشركتين") },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AmountFieldWithCalculator(amtText, { amtText = it }, "مبلغ التسوية", ic.currencyCode)
+                    Text("مصدر التسديد من الشركة المدينة:", style = MaterialTheme.typography.labelMedium)
+                    ChipSelectorRow(
+                        items = listOf(
+                            FundingSourceType.COMPANY_ADVANCE.name to "من السلفة",
+                            FundingSourceType.CUSTOMER_COLLECTION.name to "من المقبوضات"
+                        ),
+                        selectedKey = debtorSource.name,
+                        onSelect = { debtorSource = FundingSourceType.valueOf(it) }
+                    )
+                    if (icWallets.isNotEmpty()) {
+                        Text("محفظة الدفع (${ic.currencyCode}):", style = MaterialTheme.typography.labelMedium)
+                        ChipSelectorRow(icWallets.map { it.wallet.id to it.wallet.name }, debtorWalletId, { debtorWalletId = it })
+                        Text("محفظة الاستلام للدائنة (${ic.currencyCode}):", style = MaterialTheme.typography.labelMedium)
+                        ChipSelectorRow(icWallets.map { it.wallet.id to it.wallet.name }, creditorWalletId, { creditorWalletId = it })
+                    }
+                    OutlinedTextField(
+                        value = notes,
+                        onValueChange = { notes = it },
+                        label = { Text("ملاحظات التسوية (اختياري)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = debtorWalletId.isNotBlank() && creditorWalletId.isNotBlank(),
+                    onClick = {
+                        val bd = amtText.toBigDecimalOrNull() ?: BigDecimal.ZERO
+                        viewModel.runSafely(
+                            successMsg = "تم ترحيل التسوية النقدية بين الشركتين بنجاح",
+                            onResult = { res -> if (res.isSuccess) settlingIntercompany = null }
+                        ) {
+                            viewModel.repository.settleIntercompanyFinancing(
+                                financingId = ic.id,
+                                debtorWalletId = debtorWalletId,
+                                creditorWalletId = creditorWalletId,
+                                debtorSourceType = debtorSource,
+                                amount = bd,
+                                notes = notes
+                            )
+                        }
+                    }
+                ) { Text("ترحيل التسوية") }
+            },
+            dismissButton = { TextButton(onClick = { settlingIntercompany = null }) { Text("إلغاء") } }
         )
     }
 
@@ -983,10 +1187,19 @@ private suspend fun generateAndSaveCompanyDailyReport(
 
     val pendingAdvSet = compSplitsForCur
         .filter { it.sourceType == FundingSourceType.COMPANY_ADVANCE }
-        .fold(BigDecimal.ZERO) { a, s -> a.add(s.pendingSettlementAmount) }
+        .fold(BigDecimal.ZERO) { a, s -> a.add(s.pendingApprovalAmount) }
     val pendingColSet = compSplitsForCur
         .filter { it.sourceType == FundingSourceType.CUSTOMER_COLLECTION }
-        .fold(BigDecimal.ZERO) { a, s -> a.add(s.pendingSettlementAmount) }
+        .fold(BigDecimal.ZERO) { a, s -> a.add(s.pendingApprovalAmount) }
+    val approvedExpsTotal = compExpensesForCur.fold(BigDecimal.ZERO) { a, e -> a.add(e.approvedAmount) }
+    val unapprovedExpsTotal = compExpensesForCur.fold(BigDecimal.ZERO) { a, e -> a.add(e.unapprovedAmount) }
+    val icSummaryLines = uiState.intercompanyFinancings
+        .filter { (it.borrowerCompanyId == company.id || it.lenderCompanyId == company.id) && it.currencyCode.equals(cur, true) && it.remainingToSettle > BigDecimal.ZERO }
+        .map { ic ->
+            val fmtIc = MoneyFormatter.format(ic.remainingToSettle, cur, uiState.prefs.useArabicDigits, hideBalances = false)
+            if (ic.borrowerCompanyId == company.id) "تمويل استثنائي مستحق السداد (متبقي للتسوية): $fmtIc"
+            else "تمويل استثنائي ممنوح لشركة أخرى (متبقي للاسترداد): $fmtIc"
+        }
 
     val repNum = viewModel.repository.generateReportNumber("DR-${LocalDate.now().year}")
     val reportData = ReportingEngine.CompanyDailyReportData(
@@ -1004,7 +1217,10 @@ private suspend fun generateAndSaveCompanyDailyReport(
         closingCollectionsCash = dashboard.undeliveredCollectionsCash,
         pendingAdvanceSettlement = pendingAdvSet,
         pendingCollectionSettlement = pendingColSet,
-        pendingPersonalReceivable = dashboard.receivablesForMe
+        pendingPersonalReceivable = dashboard.receivablesForMe,
+        approvedExpensesTotal = approvedExpsTotal,
+        unapprovedExpensesTotal = unapprovedExpsTotal,
+        intercompanySummaryLines = icSummaryLines
     )
     val text = ReportingEngine.buildCompanyDailyWhatsAppText(reportData, uiState.prefs.useArabicDigits)
     val snap = ReportSnapshotEntity(

@@ -33,7 +33,8 @@ enum class TransactionType(val labelAr: String, val isCompanyRelated: Boolean, v
     INTERCOMPANY_SETTLEMENT("تسوية بين شركات", true, false),
     RECONCILIATION_ADJUSTMENT("فرق جرد", false, false),
     OPENING_BALANCE("رصيد افتتاحي", false, false),
-    REVERSAL("قيد تصحيحي / عكسي", false, false)
+    REVERSAL("قيد تصحيحي / عكسي", false, false),
+    YEAR_CLOSING("إغلاق سنة مالية", false, false)
 }
 
 enum class TransactionStatus(val labelAr: String) {
@@ -107,7 +108,8 @@ enum class SettlementType(val labelAr: String) {
     COLLECTION_MATCH("مطابقة المقبوضات"),
     PERSONAL_REIMBURSEMENT("استرداد مستحقات شخصية"),
     PARTIAL_APPROVAL("اعتماد جزئي"),
-    REJECTION("رفض مع سبب")
+    REJECTION("رفض مع سبب"),
+    INTERCOMPANY_APPROVAL("اعتماد تمويل بين شركات")
 }
 
 enum class ConfirmationStage(val labelAr: String) {

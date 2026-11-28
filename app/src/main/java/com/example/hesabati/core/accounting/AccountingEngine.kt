@@ -79,7 +79,8 @@ data class FundingSplit(
     val advanceId: String? = null,
     val collectionId: String? = null,
     val otherCompanyId: String? = null,
-    val allowIntercompanyException: Boolean = false
+    val allowIntercompanyException: Boolean = false,
+    val lenderSourceType: FundingSourceType = FundingSourceType.COMPANY_ADVANCE
 )
 
 data class JournalLineDraft(
@@ -169,8 +170,9 @@ sealed class PostingCommand {
         override val dateEpochMs: Long,
         override val description: String,
         val companyOwnerId: String,
-        val sourceType: FundingSourceType, // COMPANY_ADVANCE or CUSTOMER_COLLECTION
-        val money: Money
+        val sourceType: FundingSourceType, // COMPANY_ADVANCE, CUSTOMER_COLLECTION, or OTHER_COMPANY_EXCEPTION
+        val money: Money,
+        val liabilitySourceType: FundingSourceType = sourceType
     ) : PostingCommand()
 
     data class CashHandover(
@@ -260,6 +262,7 @@ sealed class PostingCommand {
         val commissionInSoldCurrency: BigDecimal = BigDecimal.ZERO,
         val functionalCurrency: String,
         val soldFunctionalValue: BigDecimal,
+        val commissionFunctionalValue: BigDecimal = BigDecimal.ZERO,
         val isBuy: Boolean = true
     ) : PostingCommand()
 
@@ -281,7 +284,8 @@ sealed class PostingCommand {
         override val description: String,
         val personalWallet: WalletDescriptor,
         val proceeds: Money,
-        val costBasis: Money
+        val costBasis: Money,
+        val fxRateFromCostToProceeds: BigDecimal? = null
     ) : PostingCommand()
 
     data class DebtOperation(
@@ -316,7 +320,10 @@ sealed class PostingCommand {
         val debtorCompanyId: String,
         val creditorCompanyId: String,
         val wallet: WalletDescriptor,
-        val money: Money
+        val money: Money,
+        val creditorWallet: WalletDescriptor = wallet,
+        val debtorSourceType: FundingSourceType = FundingSourceType.COMPANY_ADVANCE,
+        val creditorSourceType: FundingSourceType = FundingSourceType.COMPANY_ADVANCE
     ) : PostingCommand()
 
     data class ReconciliationAdjustment(
@@ -351,6 +358,15 @@ sealed class PostingCommand {
         override val dateEpochMs: Long,
         override val description: String,
         val originalLines: List<JournalLineDraft>
+    ) : PostingCommand()
+
+    data class YearClosing(
+        override val transactionId: String = UUID.randomUUID().toString(),
+        override val idempotencyKey: String = UUID.randomUUID().toString(),
+        override val fiscalYearId: String,
+        override val dateEpochMs: Long,
+        override val description: String,
+        val closingLines: List<JournalLineDraft>
     ) : PostingCommand()
 }
 
@@ -421,10 +437,14 @@ object AccountingPostingRules {
                             if (split.otherCompanyId == command.companyOwnerId) {
                                 throw AccountingException("الشركة الممولة مطابقة لنفس الشركة")
                             }
+                            val lenderSource = split.lenderSourceType
+                            if (lenderSource != FundingSourceType.COMPANY_ADVANCE && lenderSource != FundingSourceType.CUSTOMER_COLLECTION) {
+                                throw AccountingException("مصدر التمويل الاستثنائي من الشركة الممولة يجب أن يكون سلفة أو مقبوضات زبائن")
+                            }
                             requireWalletOwner(wallet, split.otherCompanyId)
                             // Record intercompany reciprocal receivable/payable cleanly without hiding ownership
                             generated += debitLine(AccountRole.INTERCOMPANY_RECEIVABLE, split.otherCompanyId, null, FundingSourceType.OTHER_COMPANY_EXCEPTION, splitMoney, "تمويل استثنائي لصالح ${command.companyOwnerId}")
-                            generated += creditLine(AccountRole.CASH, split.otherCompanyId, wallet.walletId, FundingSourceType.COMPANY_ADVANCE, splitMoney, command.description)
+                            generated += creditLine(AccountRole.CASH, split.otherCompanyId, wallet.walletId, lenderSource, splitMoney, command.description)
                             generated += debitLine(AccountRole.PENDING_ADVANCE_EXPENSE, command.companyOwnerId, null, FundingSourceType.OTHER_COMPANY_EXCEPTION, splitMoney, command.description)
                             generated += creditLine(AccountRole.INTERCOMPANY_PAYABLE, command.companyOwnerId, null, FundingSourceType.OTHER_COMPANY_EXCEPTION, splitMoney, "التزام متبادل تجاه ${split.otherCompanyId}")
                         }
@@ -548,19 +568,21 @@ object AccountingPostingRules {
             is PostingCommand.FxExchange -> {
                 requirePositive(command.soldMoney.normalizedAmount)
                 requirePositive(command.boughtMoney.normalizedAmount)
-                require(command.commissionInSoldCurrency >= BigDecimal.ZERO) { "العمولة لا يمكن أن تكون سالبة" }
+                if (command.commissionInSoldCurrency < BigDecimal.ZERO) {
+                    throw AccountingException("عمولة الصرافة لا يمكن أن تكون سالبة")
+                }
                 if (command.soldMoney.currencyCode.equals(command.boughtMoney.currencyCode, ignoreCase = true)) {
                     throw AccountingException("عملة البيع والشراء متطابقتان في عملية الصرافة")
                 }
+                if (command.functionalCurrency.isBlank()) {
+                    throw AccountingException("عملة التقييم الوظيفية مطلوبة لقيد الصرافة")
+                }
                 requireWalletOwner(command.fromWallet, command.ownerId)
                 requireWalletOwner(command.toWallet, command.ownerId)
-                val rawFuncVal = command.soldFunctionalValue.setScale(2, RoundingMode.HALF_UP)
-                val funcVal = if (rawFuncVal <= BigDecimal.ZERO && command.soldFunctionalValue > BigDecimal.ZERO) {
-                    BigDecimal("0.01")
-                } else {
-                    rawFuncVal
+                val funcVal = command.soldFunctionalValue.setScale(2, RoundingMode.HALF_UP)
+                if (funcVal <= BigDecimal.ZERO) {
+                    throw AccountingException("القيمة الوظيفية لعملية الصرافة غير صالحة أو مفقودة — يرجى إدخال سعر صرف صحيح")
                 }
-                requirePositive(funcVal)
                 val fxSource = if (command.ownerId == PERSONAL_OWNER_ID) {
                     FundingSourceType.PERSONAL_CASH
                 } else {
@@ -594,9 +616,39 @@ object AccountingPostingRules {
                     )
                 )
                 if (command.commissionInSoldCurrency > BigDecimal.ZERO) {
-                    val commMoney = Money(command.commissionInSoldCurrency, command.soldMoney.currencyCode)
-                    lines += debitLine(AccountRole.INTEREST_AND_FEES, command.ownerId, null, fxSource, commMoney, "عمولة صرافة")
-                    lines += creditLine(AccountRole.CASH, command.ownerId, command.fromWallet.walletId, fxSource, commMoney, "عمولة صرافة")
+                    val commFuncVal = if (command.commissionFunctionalValue > BigDecimal.ZERO) {
+                        command.commissionFunctionalValue.setScale(2, RoundingMode.HALF_UP)
+                    } else {
+                        funcVal.multiply(command.commissionInSoldCurrency)
+                            .divide(command.soldMoney.normalizedAmount, 2, RoundingMode.HALF_UP)
+                    }
+                    if (commFuncVal <= BigDecimal.ZERO) {
+                        throw AccountingException("القيمة الوظيفية لعمولة الصرافة غير صالحة")
+                    }
+                    lines += JournalLineDraft(
+                        accountId = AccountRole.INTEREST_AND_FEES.accountId(command.ownerId),
+                        accountRole = AccountRole.INTEREST_AND_FEES,
+                        ownerId = command.ownerId,
+                        walletId = null,
+                        fundingSourceType = fxSource,
+                        currencyCode = command.soldMoney.currencyCode,
+                        debit = command.commissionInSoldCurrency,
+                        functionalCurrencyCode = command.functionalCurrency,
+                        functionalDebit = commFuncVal,
+                        memo = "عمولة صرافة"
+                    )
+                    lines += JournalLineDraft(
+                        accountId = AccountRole.CASH.accountId(command.ownerId),
+                        accountRole = AccountRole.CASH,
+                        ownerId = command.ownerId,
+                        walletId = command.fromWallet.walletId,
+                        fundingSourceType = fxSource,
+                        currencyCode = command.soldMoney.currencyCode,
+                        credit = command.commissionInSoldCurrency,
+                        functionalCurrencyCode = command.functionalCurrency,
+                        functionalCredit = commFuncVal,
+                        memo = "عمولة صرافة"
+                    )
                 }
                 (if (command.isBuy) TransactionType.FX_BUY else TransactionType.FX_SELL) to lines
             }
@@ -613,18 +665,60 @@ object AccountingPostingRules {
             is PostingCommand.GoldSale -> {
                 requirePositive(command.proceeds.normalizedAmount)
                 requirePositive(command.costBasis.normalizedAmount)
-                if (!command.proceeds.currencyCode.equals(command.costBasis.currencyCode, ignoreCase = true)) {
-                    throw AccountingException("عملة بيع الذهب (${command.proceeds.currencyCode}) يجب أن تطابق عملة تكلفة الشراء (${command.costBasis.currencyCode})")
-                }
                 requireWalletOwner(command.personalWallet, PERSONAL_OWNER_ID)
-                val diff = command.proceeds - command.costBasis
-                val lines = mutableListOf(
-                    debitLine(AccountRole.CASH, PERSONAL_OWNER_ID, command.personalWallet.walletId, FundingSourceType.PERSONAL_CASH, command.proceeds, command.description),
-                    creditLine(AccountRole.GOLD_ASSET, PERSONAL_OWNER_ID, null, FundingSourceType.PERSONAL_CASH, command.costBasis, command.description)
-                )
-                when {
-                    diff.isPositive() -> lines += creditLine(AccountRole.GOLD_REALIZED_GAIN, PERSONAL_OWNER_ID, null, FundingSourceType.PERSONAL_CASH, diff, "ربح بيع ذهب محقق")
-                    diff.isNegative() -> lines += debitLine(AccountRole.GOLD_REALIZED_LOSS, PERSONAL_OWNER_ID, null, FundingSourceType.PERSONAL_CASH, diff.abs(), "خسارة بيع ذهب محققة")
+                val sameCurrency = command.proceeds.currencyCode.equals(command.costBasis.currencyCode, ignoreCase = true)
+                val lines = mutableListOf<JournalLineDraft>()
+                if (sameCurrency) {
+                    val diff = command.proceeds - command.costBasis
+                    lines += debitLine(AccountRole.CASH, PERSONAL_OWNER_ID, command.personalWallet.walletId, FundingSourceType.PERSONAL_CASH, command.proceeds, command.description)
+                    lines += creditLine(AccountRole.GOLD_ASSET, PERSONAL_OWNER_ID, null, FundingSourceType.PERSONAL_CASH, command.costBasis, command.description)
+                    when {
+                        diff.isPositive() -> lines += creditLine(AccountRole.GOLD_REALIZED_GAIN, PERSONAL_OWNER_ID, null, FundingSourceType.PERSONAL_CASH, diff, "ربح بيع ذهب محقق")
+                        diff.isNegative() -> lines += debitLine(AccountRole.GOLD_REALIZED_LOSS, PERSONAL_OWNER_ID, null, FundingSourceType.PERSONAL_CASH, diff.abs(), "خسارة بيع ذهب محققة")
+                    }
+                } else {
+                    val fxRate = command.fxRateFromCostToProceeds
+                    if (fxRate == null || fxRate <= BigDecimal.ZERO) {
+                        throw AccountingException(
+                            "عملة بيع الذهب (${command.proceeds.currencyCode}) تختلف عن عملة تكلفة الشراء (${command.costBasis.currencyCode}) — يرجى إدخال سعر صرف يدوي موجب لإتمام البيع"
+                        )
+                    }
+                    val proceedsCur = command.proceeds.currencyCode
+                    val convertedCostInProceeds = command.costBasis.normalizedAmount.multiply(fxRate).setScale(2, RoundingMode.HALF_UP)
+                    if (convertedCostInProceeds <= BigDecimal.ZERO) {
+                        throw AccountingException("القيمة المعادلة لتكلفة الذهب بعملة البيع غير صالحة")
+                    }
+                    val diff = command.proceeds.normalizedAmount.subtract(convertedCostInProceeds).setScale(2, RoundingMode.HALF_UP)
+                    // Debit Cash in proceeds currency (functional = proceedsCur)
+                    lines += JournalLineDraft(
+                        accountId = AccountRole.CASH.accountId(PERSONAL_OWNER_ID),
+                        accountRole = AccountRole.CASH,
+                        ownerId = PERSONAL_OWNER_ID,
+                        walletId = command.personalWallet.walletId,
+                        fundingSourceType = FundingSourceType.PERSONAL_CASH,
+                        currencyCode = proceedsCur,
+                        debit = command.proceeds.normalizedAmount,
+                        functionalCurrencyCode = proceedsCur,
+                        functionalDebit = command.proceeds.normalizedAmount,
+                        memo = command.description
+                    )
+                    // Credit Gold Asset in original acquisition currency with functional value in proceeds currency
+                    lines += JournalLineDraft(
+                        accountId = AccountRole.GOLD_ASSET.accountId(PERSONAL_OWNER_ID),
+                        accountRole = AccountRole.GOLD_ASSET,
+                        ownerId = PERSONAL_OWNER_ID,
+                        walletId = null,
+                        fundingSourceType = FundingSourceType.PERSONAL_CASH,
+                        currencyCode = command.costBasis.currencyCode,
+                        credit = command.costBasis.normalizedAmount,
+                        functionalCurrencyCode = proceedsCur,
+                        functionalCredit = convertedCostInProceeds,
+                        memo = "تكلفة ذهب مباع (${command.costBasis.currencyCode} بسعر صرف $fxRate)"
+                    )
+                    when {
+                        diff > BigDecimal.ZERO -> lines += creditLine(AccountRole.GOLD_REALIZED_GAIN, PERSONAL_OWNER_ID, null, FundingSourceType.PERSONAL_CASH, Money(diff, proceedsCur), "ربح بيع ذهب محقق")
+                        diff < BigDecimal.ZERO -> lines += debitLine(AccountRole.GOLD_REALIZED_LOSS, PERSONAL_OWNER_ID, null, FundingSourceType.PERSONAL_CASH, Money(diff.abs(), proceedsCur), "خسارة بيع ذهب محققة")
+                    }
                 }
                 TransactionType.GOLD_SALE to lines
             }
@@ -672,13 +766,21 @@ object AccountingPostingRules {
 
             is PostingCommand.IntercompanySettlement -> {
                 requirePositive(command.money.normalizedAmount)
-                require(command.debtorCompanyId != command.creditorCompanyId) { "الشركتان متطابقتان" }
+                if (command.debtorCompanyId == command.creditorCompanyId) {
+                    throw AccountingException("الشركتان متطابقتان")
+                }
+                if (command.debtorSourceType != FundingSourceType.COMPANY_ADVANCE && command.debtorSourceType != FundingSourceType.CUSTOMER_COLLECTION) {
+                    throw AccountingException("مصدر تسوية الشركة المدينة يجب أن يكون سلفة أو مقبوضات زبائن")
+                }
+                if (command.creditorSourceType != FundingSourceType.COMPANY_ADVANCE && command.creditorSourceType != FundingSourceType.CUSTOMER_COLLECTION) {
+                    throw AccountingException("مصدر استلام الشركة الدائنة يجب أن يكون سلفة أو مقبوضات زبائن")
+                }
                 requireWalletOwner(command.wallet, command.debtorCompanyId)
-                requireWalletOwner(command.wallet, command.creditorCompanyId)
+                requireWalletOwner(command.creditorWallet, command.creditorCompanyId)
                 TransactionType.INTERCOMPANY_SETTLEMENT to listOf(
                     debitLine(AccountRole.INTERCOMPANY_PAYABLE, command.debtorCompanyId, null, FundingSourceType.OTHER_COMPANY_EXCEPTION, command.money, command.description),
-                    creditLine(AccountRole.CASH, command.debtorCompanyId, command.wallet.walletId, FundingSourceType.COMPANY_ADVANCE, command.money, command.description),
-                    debitLine(AccountRole.CASH, command.creditorCompanyId, command.wallet.walletId, FundingSourceType.COMPANY_ADVANCE, command.money, command.description),
+                    creditLine(AccountRole.CASH, command.debtorCompanyId, command.wallet.walletId, command.debtorSourceType, command.money, command.description),
+                    debitLine(AccountRole.CASH, command.creditorCompanyId, command.creditorWallet.walletId, command.creditorSourceType, command.money, command.description),
                     creditLine(AccountRole.INTERCOMPANY_RECEIVABLE, command.creditorCompanyId, null, FundingSourceType.OTHER_COMPANY_EXCEPTION, command.money, command.description)
                 )
             }
@@ -740,6 +842,11 @@ object AccountingPostingRules {
                 }
                 TransactionType.REVERSAL to reversedLines
             }
+
+            is PostingCommand.YearClosing -> {
+                if (command.closingLines.size < 2) throw AccountingException("قيد إغلاق السنة المالية يجب أن يحتوي على سطرين على الأقل")
+                TransactionType.YEAR_CLOSING to command.closingLines
+            }
         }
 
         val draft = JournalEntryDraft(
@@ -790,8 +897,12 @@ object AccountingPostingRules {
                 is PostingCommand.OpeningBalance -> add(command.wallet)
                 is PostingCommand.ReconciliationAdjustment -> add(command.wallet)
                 is PostingCommand.CustomerRefund -> add(command.wallet)
-                is PostingCommand.IntercompanySettlement -> add(command.wallet)
+                is PostingCommand.IntercompanySettlement -> {
+                    add(command.wallet)
+                    add(command.creditorWallet)
+                }
                 is PostingCommand.Reversal -> Unit
+                is PostingCommand.YearClosing -> Unit
             }
         }
         for (line in draft.lines) {

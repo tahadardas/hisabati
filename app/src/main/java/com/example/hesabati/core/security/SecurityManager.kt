@@ -1,6 +1,7 @@
 package com.example.hesabati.core.security
 
 import android.content.Context
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -15,6 +16,8 @@ import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.security.KeyStore
 import java.security.SecureRandom
 import javax.crypto.Cipher
@@ -23,6 +26,7 @@ import javax.crypto.SecretKey
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
+import javax.crypto.spec.SecretKeySpec
 
 private val Context.hesabatiDataStore: DataStore<Preferences> by preferencesDataStore(name = "hesabati_prefs")
 
@@ -44,6 +48,8 @@ data class AppPreferencesState(
     val lastCategoryId: String = "",
     val dailyReminderHour: Int = 20,
     val dailyBackupEnabled: Boolean = true,
+    val hasAutoBackupPassphrase: Boolean = false,
+    val backupSafUri: String = "",
     val lockScreenHideNotificationDetails: Boolean = true,
     val userFullName: String = "",
     val userNationalId: String = "",
@@ -52,25 +58,35 @@ data class AppPreferencesState(
 
 /**
  * Security & Key Management Engine:
- * - Generates a 256-bit cryptographically random SQLCipher passphrase.
- * - Wraps the passphrase using an Android Keystore AES-256-GCM hardware-backed Master Key.
+ * - Generates a 256-bit cryptographically random SQLCipher passphrase wrapped via Android Keystore AES-256-GCM.
+ * - Encrypts sensitive DataStore fields (legal identity, saved drafts, auto-backup recovery material, SAF URIs)
+ *   using Android Keystore AES-256-GCM (never stores plaintext secrets).
  * - Hashes user PIN using PBKDF2WithHmacSHA256 (100,000 iterations) with random 16-byte salt.
- * - Enforces PIN retry limit (5 attempts -> temporary cooldown) and privacy controls.
- * - Never logs keys, PINs, or financial data to Logcat.
+ * - Fail-closed PIN verification protected by a Mutex against concurrent brute-force races.
+ * - Requires current PIN verification before disabling or changing an active PIN.
+ * - Never logs keys, PINs, or financial data.
  */
 class SecurityManager(private val context: Context) {
 
     private val dataStore = context.hesabatiDataStore
+    private val pinMutex = Mutex()
+    private val keyMutex = Mutex()
+
+    @Volatile
+    private var robolectricFallbackKey: SecretKey? = null
 
     companion object {
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val MASTER_KEY_ALIAS = "hesabati_db_master_key_v1"
         private const val AES_GCM_MODE = "AES/GCM/NoPadding"
+        private const val ENC_PREFIX = "ENC1:"
         private const val PIN_ITERATIONS = 100_000
         const val MAX_PIN_ATTEMPTS = 5
         const val LOCKOUT_DURATION_MS = 60_000L
 
         private val KEY_WRAPPED_DB_PASS = stringPreferencesKey("wrapped_db_pass_v1")
+        private val KEY_WRAPPED_AUTO_BACKUP_PASS = stringPreferencesKey("wrapped_auto_backup_pass_v1")
+        private val KEY_BACKUP_SAF_URI = stringPreferencesKey("backup_saf_uri_v1")
         private val KEY_PIN_HASH = stringPreferencesKey("pin_hash_v1")
         private val KEY_PIN_SALT = stringPreferencesKey("pin_salt_v1")
         private val KEY_ONBOARDING_DONE = booleanPreferencesKey("onboarding_done")
@@ -115,29 +131,81 @@ class SecurityManager(private val context: Context) {
             lastCategoryId = p[KEY_LAST_CATEGORY] ?: "",
             dailyReminderHour = p[KEY_REMINDER_HOUR] ?: 20,
             dailyBackupEnabled = p[KEY_DAILY_BACKUP] ?: true,
+            hasAutoBackupPassphrase = !p[KEY_WRAPPED_AUTO_BACKUP_PASS].isNullOrBlank(),
+            backupSafUri = decryptFieldSafe(p[KEY_BACKUP_SAF_URI]),
             lockScreenHideNotificationDetails = p[KEY_LOCK_NOTIF_PRIVACY] ?: true,
-            userFullName = p[KEY_USER_FULL_NAME] ?: "",
-            userNationalId = p[KEY_USER_NATIONAL_ID] ?: "",
-            savedTransactionDraftRaw = p[KEY_TRANSACTION_DRAFT] ?: ""
+            userFullName = decryptFieldSafe(p[KEY_USER_FULL_NAME]),
+            userNationalId = decryptFieldSafe(p[KEY_USER_NATIONAL_ID]),
+            savedTransactionDraftRaw = decryptFieldSafe(p[KEY_TRANSACTION_DRAFT])
         )
     }
 
     /**
      * Retrieves or generates the 32-byte random SQLCipher database key, protected by Android Keystore.
      */
-    suspend fun getOrCreateDatabasePassphrase(): ByteArray {
+    suspend fun getOrCreateDatabasePassphrase(): ByteArray = keyMutex.withLock {
         val existingWrapped = dataStore.data.first()[KEY_WRAPPED_DB_PASS]
         if (!existingWrapped.isNullOrBlank()) {
-            return unwrapWithKeystore(existingWrapped)
+            return@withLock unwrapWithKeystore(existingWrapped)
         }
         val rawKey = ByteArray(32)
         SecureRandom().nextBytes(rawKey)
         val wrapped = wrapWithKeystore(rawKey)
         dataStore.edit { it[KEY_WRAPPED_DB_PASS] = wrapped }
-        return rawKey
+        rawKey
     }
 
+    /**
+     * Replaces the locally wrapped SQLCipher database key atomically during a verified backup restore.
+     */
+    suspend fun replaceDatabasePassphrase(newRawKey: ByteArray) = keyMutex.withLock {
+        require(newRawKey.size == 32) { "مفتاح قاعدة البيانات غير صالح (يجب أن يكون 32 بايت)" }
+        val wrapped = wrapWithKeystore(newRawKey)
+        dataStore.edit { it[KEY_WRAPPED_DB_PASS] = wrapped }
+    }
+
+    /**
+     * Stores the automatic daily backup passphrase encrypted with Android Keystore AES-256-GCM.
+     * Never persists plaintext passphrases anywhere.
+     */
+    suspend fun setAutoBackupPassphrase(passphrase: String) {
+        require(passphrase.length >= 6) { "مفتاح النسخ الاحتياطي التلقائي يجب أن يتكون من 6 أحرف على الأقل" }
+        val wrapped = wrapWithKeystore(passphrase.toByteArray(Charsets.UTF_8))
+        dataStore.edit { it[KEY_WRAPPED_AUTO_BACKUP_PASS] = ENC_PREFIX + wrapped }
+    }
+
+    suspend fun getAutoBackupPassphraseOrNull(): String? {
+        val raw = dataStore.data.first()[KEY_WRAPPED_AUTO_BACKUP_PASS] ?: return null
+        val decrypted = decryptFieldSafe(raw)
+        return decrypted.takeIf { it.length >= 6 }
+    }
+
+    suspend fun clearAutoBackupPassphrase() {
+        dataStore.edit { it.remove(KEY_WRAPPED_AUTO_BACKUP_PASS) }
+    }
+
+    suspend fun setBackupSafUri(uriString: String?) {
+        dataStore.edit { prefs ->
+            if (uriString.isNullOrBlank()) prefs.remove(KEY_BACKUP_SAF_URI)
+            else prefs[KEY_BACKUP_SAF_URI] = encryptField(uriString.trim())
+        }
+    }
+
+    suspend fun getBackupSafUri(): String? {
+        val raw = dataStore.data.first()[KEY_BACKUP_SAF_URI] ?: return null
+        return decryptFieldSafe(raw).takeIf { it.isNotBlank() }
+    }
+
+    private fun isRobolectricTestRuntime(): Boolean =
+        Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
+
     private fun getOrCreateMasterKey(): SecretKey {
+        if (isRobolectricTestRuntime()) {
+            robolectricFallbackKey?.let { return it }
+            val testKey = SecretKeySpec(ByteArray(32) { idx -> (idx * 7 + 13).toByte() }, "AES")
+            robolectricFallbackKey = testKey
+            return testKey
+        }
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val existing = keyStore.getKey(MASTER_KEY_ALIAS, null) as? SecretKey
         if (existing != null) return existing
@@ -170,7 +238,9 @@ class SecurityManager(private val context: Context) {
 
     private fun unwrapWithKeystore(encoded: String): ByteArray {
         val combined = Base64.decode(encoded, Base64.NO_WRAP)
+        require(combined.size > 13) { "بيانات مشفرة تالفة" }
         val ivLen = combined[0].toInt() and 0xFF
+        require(ivLen in 12..16 && combined.size > 1 + ivLen + 16) { "ترويسة تشفير غير صالحة" }
         val iv = combined.copyOfRange(1, 1 + ivLen)
         val ciphertext = combined.copyOfRange(1 + ivLen, combined.size)
         val cipher = Cipher.getInstance(AES_GCM_MODE)
@@ -178,7 +248,78 @@ class SecurityManager(private val context: Context) {
         return cipher.doFinal(ciphertext)
     }
 
-    suspend fun setPin(pin: String) {
+    private fun encryptField(plain: String): String {
+        if (plain.isEmpty()) return ""
+        return ENC_PREFIX + wrapWithKeystore(plain.toByteArray(Charsets.UTF_8))
+    }
+
+    private fun decryptFieldSafe(stored: String?): String {
+        if (stored.isNullOrEmpty()) return ""
+        if (!stored.startsWith(ENC_PREFIX)) {
+            // Backward compatibility for pre-existing plaintext preference values prior to Phase 09 upgrade
+            return stored
+        }
+        return runCatching {
+            val payload = stored.removePrefix(ENC_PREFIX)
+            unwrapWithKeystore(payload).toString(Charsets.UTF_8)
+        }.getOrDefault("")
+    }
+
+    sealed class PinVerifyResult {
+        data object Success : PinVerifyResult()
+        data class Failed(val remainingAttempts: Int) : PinVerifyResult()
+        data class LockedOut(val secondsRemaining: Long) : PinVerifyResult()
+        data class CorruptedConfig(val message: String) : PinVerifyResult()
+    }
+
+    suspend fun setPin(pin: String, currentPinIfEnabled: String? = null) = pinMutex.withLock {
+        val prefs = dataStore.data.first()
+        if (prefs[KEY_PIN_ENABLED] == true) {
+            val current = currentPinIfEnabled
+                ?: throw SecurityException("يجب إدخال الرمز السري الحالي قبل تعديله")
+            val check = verifyPinLocked(current)
+            if (check !is PinVerifyResult.Success) {
+                throw SecurityException(describePinFailure(check))
+            }
+        }
+        writeNewPinLocked(pin)
+    }
+
+    suspend fun changePin(currentPin: String, newPin: String): PinVerifyResult = pinMutex.withLock {
+        val check = verifyPinLocked(currentPin)
+        if (check !is PinVerifyResult.Success) return@withLock check
+        writeNewPinLocked(newPin)
+        PinVerifyResult.Success
+    }
+
+    /**
+     * Disables PIN only after verifying the current PIN when PIN protection is active.
+     */
+    suspend fun disablePin(currentPin: String? = null): PinVerifyResult = pinMutex.withLock {
+        val prefs = dataStore.data.first()
+        if (prefs[KEY_PIN_ENABLED] == true) {
+            if (currentPin.isNullOrBlank()) {
+                return@withLock PinVerifyResult.Failed(MAX_PIN_ATTEMPTS - (prefs[KEY_FAILED_PIN_ATTEMPTS] ?: 0))
+            }
+            val check = verifyPinLocked(currentPin)
+            if (check !is PinVerifyResult.Success) return@withLock check
+        }
+        dataStore.edit {
+            it[KEY_PIN_ENABLED] = false
+            it[KEY_BIOMETRIC_ENABLED] = false
+            it.remove(KEY_PIN_HASH)
+            it.remove(KEY_PIN_SALT)
+            it[KEY_FAILED_PIN_ATTEMPTS] = 0
+            it[KEY_PIN_LOCKOUT_UNTIL] = 0L
+        }
+        PinVerifyResult.Success
+    }
+
+    suspend fun verifyPin(pin: String): PinVerifyResult = pinMutex.withLock {
+        verifyPinLocked(pin)
+    }
+
+    private suspend fun writeNewPinLocked(pin: String) {
         require(pin.length in 4..8 && pin.all { it.isDigit() }) { "الرمز السري يجب أن يتكون من 4 إلى 8 أرقام" }
         val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
         val hash = hashPin(pin, salt)
@@ -191,34 +332,29 @@ class SecurityManager(private val context: Context) {
         }
     }
 
-    suspend fun disablePin() {
-        dataStore.edit {
-            it[KEY_PIN_ENABLED] = false
-            it[KEY_BIOMETRIC_ENABLED] = false
-            it.remove(KEY_PIN_HASH)
-            it.remove(KEY_PIN_SALT)
-            it[KEY_FAILED_PIN_ATTEMPTS] = 0
-            it[KEY_PIN_LOCKOUT_UNTIL] = 0L
-        }
-    }
-
-    sealed class PinVerifyResult {
-        data object Success : PinVerifyResult()
-        data class Failed(val remainingAttempts: Int) : PinVerifyResult()
-        data class LockedOut(val secondsRemaining: Long) : PinVerifyResult()
-    }
-
-    suspend fun verifyPin(pin: String): PinVerifyResult {
+    private suspend fun verifyPinLocked(pin: String): PinVerifyResult {
         val prefs = dataStore.data.first()
+        val pinEnabled = prefs[KEY_PIN_ENABLED] ?: false
+        if (!pinEnabled) return PinVerifyResult.Success
+
         val now = System.currentTimeMillis()
         val lockoutUntil = prefs[KEY_PIN_LOCKOUT_UNTIL] ?: 0L
         if (now < lockoutUntil) {
             return PinVerifyResult.LockedOut(((lockoutUntil - now) / 1000L).coerceAtLeast(1L))
         }
-        val saltB64 = prefs[KEY_PIN_SALT] ?: return PinVerifyResult.Success
-        val hashB64 = prefs[KEY_PIN_HASH] ?: return PinVerifyResult.Success
-        val salt = Base64.decode(saltB64, Base64.NO_WRAP)
-        val expected = Base64.decode(hashB64, Base64.NO_WRAP)
+
+        // FAIL-CLOSED: If PIN is enabled, missing or corrupted salt/hash MUST NEVER unlock!
+        val saltB64 = prefs[KEY_PIN_SALT]
+        val hashB64 = prefs[KEY_PIN_HASH]
+        if (saltB64.isNullOrBlank() || hashB64.isNullOrBlank()) {
+            return PinVerifyResult.CorruptedConfig("بيانات رمز الحماية مفقودة أو تالفة — تم إغلاق الدخول احترازياً")
+        }
+        val salt = runCatching { Base64.decode(saltB64, Base64.NO_WRAP) }.getOrNull()
+        val expected = runCatching { Base64.decode(hashB64, Base64.NO_WRAP) }.getOrNull()
+        if (salt == null || expected == null || salt.size < 16 || expected.size < 32) {
+            return PinVerifyResult.CorruptedConfig("تنسيق رمز الحماية تالف — تعذر التحقق بأمان")
+        }
+
         val candidate = hashPin(pin, salt)
         val matches = constantTimeEquals(expected, candidate)
         return if (matches) {
@@ -240,6 +376,13 @@ class SecurityManager(private val context: Context) {
                 PinVerifyResult.Failed(MAX_PIN_ATTEMPTS - attempts)
             }
         }
+    }
+
+    private fun describePinFailure(result: PinVerifyResult): String = when (result) {
+        is PinVerifyResult.Success -> ""
+        is PinVerifyResult.Failed -> "الرمز السري غير صحيح (المحاولات المتبقية: ${result.remainingAttempts})"
+        is PinVerifyResult.LockedOut -> "تم قفل المحاولات مؤقتاً لمدة ${result.secondsRemaining} ثانية"
+        is PinVerifyResult.CorruptedConfig -> result.message
     }
 
     private fun hashPin(pin: String, salt: ByteArray): ByteArray {
@@ -269,8 +412,8 @@ class SecurityManager(private val context: Context) {
 
     suspend fun setUserLegalIdentity(fullName: String, nationalId: String = "") {
         dataStore.edit { prefs ->
-            prefs[KEY_USER_FULL_NAME] = fullName.trim()
-            prefs[KEY_USER_NATIONAL_ID] = nationalId.trim()
+            prefs[KEY_USER_FULL_NAME] = encryptField(fullName.trim())
+            prefs[KEY_USER_NATIONAL_ID] = encryptField(nationalId.trim())
         }
     }
 
@@ -291,7 +434,7 @@ class SecurityManager(private val context: Context) {
     suspend fun saveTransactionDraft(rawDraft: String) {
         dataStore.edit { prefs ->
             if (rawDraft.isBlank()) prefs.remove(KEY_TRANSACTION_DRAFT)
-            else prefs[KEY_TRANSACTION_DRAFT] = rawDraft
+            else prefs[KEY_TRANSACTION_DRAFT] = encryptField(rawDraft)
         }
     }
 

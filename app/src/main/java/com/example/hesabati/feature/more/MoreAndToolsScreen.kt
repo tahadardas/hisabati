@@ -31,7 +31,10 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import android.net.Uri
+import com.example.hesabati.core.accounting.FinancialIntegrityChecker
 import com.example.hesabati.core.accounting.PERSONAL_OWNER_ID
+import com.example.hesabati.core.database.DailyClosingEntity
 import com.example.hesabati.core.designsystem.*
 import com.example.hesabati.core.model.FiscalYearStatus
 import com.example.hesabati.core.model.FundingSourceType
@@ -40,6 +43,7 @@ import com.example.hesabati.core.reporting.ArabicPdfGenerator
 import com.example.hesabati.core.reporting.ReportingEngine
 import com.example.hesabati.core.reporting.ShareManager
 import com.example.hesabati.core.reporting.XlsxCsvEngine
+import com.example.hesabati.core.security.SecurityManager
 import com.example.hesabati.integration.StandardAccountingExcelIntegration
 import com.example.hesabati.viewmodel.HesabatiUiState
 import com.example.hesabati.viewmodel.HesabatiViewModel
@@ -71,6 +75,7 @@ fun MoreAndToolsScreen(
         BackHandler { activeSubRoute = null }
         when (activeSubRoute) {
             "reports" -> ReportsCenterSubScreen(uiState, viewModel, onBack = { activeSubRoute = null })
+            "integrity_check" -> FinancialIntegritySubScreen(uiState, viewModel, onBack = { activeSubRoute = null })
             "exchange_rates" -> ExchangeRatesSubScreen(uiState, viewModel, onBack = { activeSubRoute = null })
             "reconciliation" -> CashReconciliationSubScreen(uiState, viewModel, onBack = { activeSubRoute = null })
             "daily_closing" -> DailyClosingSubScreen(uiState, viewModel, onBack = { activeSubRoute = null })
@@ -133,6 +138,15 @@ fun MoreAndToolsScreen(
                 subtitle = "تقارير عربية PDF، تصدير Excel (.xlsx) وCSV، وملف تصدير للبرامج المحاسبية (ERP)",
                 tag = "menu_reports",
                 onClick = { activeSubRoute = "reports" }
+            )
+        }
+        item {
+            MoreMenuItem(
+                icon = Icons.Filled.HealthAndSafety,
+                title = "فحص سلامة البيانات المالية (16 فحصاً)",
+                subtitle = "مدقق محاسبي للقراءة فقط يتحقق من توازن القيود، الذهب، الديون، المدخرات والمحافظ دون أي تعديل",
+                tag = "menu_integrity_check",
+                onClick = { activeSubRoute = "integrity_check" }
             )
         }
         item {
@@ -293,8 +307,12 @@ private fun ReportsCenterSubScreen(
             }
             appendLine("━━━━━━━━━━━━━━━━━━━━")
             appendLine("حالة ميزان المراجعة: ${if (uiState.isTrialBalanceBalanced) "متوازن 100%" else "غير متوازن"}")
+            if (!uiState.isValuationComplete) {
+                appendLine("تنبيه تقييم: توجد عملات بدون سعر صرف يدوي (${uiState.missingRateCurrencies.joinToString(", ")}) ولم تُدمج في الإجمالي.")
+            }
         }
     }
+    var balanceMode by remember { mutableStateOf("FUNCTIONAL") }
 
     Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         SubScreenTopBar("مركز التقارير وميزان المراجعة", onBack)
@@ -397,43 +415,199 @@ private fun ReportsCenterSubScreen(
             }
 
             item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("ميزان المراجعة (Trial Balance)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    StatusBadge(
-                        text = if (uiState.isTrialBalanceBalanced) "متوازن" else "غير متوازن",
-                        color = if (uiState.isTrialBalanceBalanced) semantic.income else semantic.expense
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("ميزان المراجعة وأرصدة العملات", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        StatusBadge(
+                            text = if (uiState.isTrialBalanceBalanced) "متوازن 100%" else "غير متوازن",
+                            color = if (uiState.isTrialBalanceBalanced) semantic.income else semantic.expense
+                        )
+                    }
+                    ChipSelectorRow(
+                        items = listOf(
+                            "FUNCTIONAL" to "ميزان المراجعة الوظيفي (المتوازن)",
+                            "ORIGINAL" to "أرصدة العملات الأصلية"
+                        ),
+                        selectedKey = balanceMode,
+                        onSelect = { balanceMode = it }
                     )
                 }
             }
 
-            if (uiState.trialBalanceRows.isEmpty()) {
-                item {
-                    EmptyStateCard(
-                        icon = Icons.Filled.Balance,
-                        title = "لا توجد قيود مرحّلة بعد",
-                        description = "ستظهر جميع الحسابات المدينة والدائنة هنا تلقائياً فور تسجيل أول حركة."
-                    )
+            if (balanceMode == "FUNCTIONAL") {
+                if (uiState.functionalTrialBalanceRows.isEmpty()) {
+                    item {
+                        EmptyStateCard(
+                            icon = Icons.Filled.Balance,
+                            title = "لا توجد قيود مرحّلة بعد",
+                            description = "ستظهر جميع الحسابات المدينة والدائنة بالعملة الوظيفية المتوازنة هنا تلقائياً."
+                        )
+                    }
+                } else {
+                    items(uiState.functionalTrialBalanceRows) { row ->
+                        HesabatiCard {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("${row.accountRole.codePrefix} • ${row.accountRole.titleAr}", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                                    Text("${row.ownerName} • عملة وظيفية: ${row.functionalCurrencyCode}", style = MaterialTheme.typography.labelSmall, color = semantic.textSecondary)
+                                }
+                                Column(horizontalAlignment = Alignment.End) {
+                                    Text("مدين: ${fmt(row.totalFunctionalDebit, row.functionalCurrencyCode)}", style = MaterialTheme.typography.labelMedium, color = semantic.income)
+                                    Text("دائن: ${fmt(row.totalFunctionalCredit, row.functionalCurrencyCode)}", style = MaterialTheme.typography.labelMedium, color = semantic.transfer)
+                                }
+                            }
+                        }
+                    }
                 }
             } else {
-                items(uiState.trialBalanceRows) { row ->
-                    HesabatiCard {
+                if (uiState.originalCurrencyBalanceRows.isEmpty()) {
+                    item {
+                        EmptyStateCard(
+                            icon = Icons.Filled.CurrencyExchange,
+                            title = "لا توجد أرصدة عملات أصلية بعد",
+                            description = "ستظهر أرصدة كل حساب بعملته الأصلية (بما في ذلك حسابات الصرافة متعددة العملات) هنا."
+                        )
+                    }
+                } else {
+                    items(uiState.originalCurrencyBalanceRows) { row ->
+                        HesabatiCard {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("${row.accountRole.codePrefix} • ${row.accountRole.titleAr}", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                                    Text("${row.ownerName} • عملة أصلية: ${row.currencyCode}", style = MaterialTheme.typography.labelSmall, color = semantic.textSecondary)
+                                }
+                                Column(horizontalAlignment = Alignment.End) {
+                                    Text("مدين: ${fmt(row.totalDebit, row.currencyCode)}", style = MaterialTheme.typography.labelSmall, color = semantic.income)
+                                    Text("دائن: ${fmt(row.totalCredit, row.currencyCode)}", style = MaterialTheme.typography.labelSmall, color = semantic.transfer)
+                                    Text("الصافي: ${fmt(row.netDebitMinusCredit, row.currencyCode)}", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// =====================================================================
+// 1B. READ-ONLY FINANCIAL INTEGRITY CHECKER (16 INVARIANTS)
+// =====================================================================
+
+@Composable
+private fun FinancialIntegritySubScreen(
+    uiState: HesabatiUiState,
+    viewModel: HesabatiViewModel,
+    onBack: () -> Unit
+) {
+    val semantic = LocalHesabatiColors.current
+    val report = uiState.integrityReport
+
+    Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        SubScreenTopBar("فحص سلامة البيانات المالية", onBack)
+        LazyColumn(
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item {
+                HesabatiCard {
+                    Text("المدقق المحاسبي التلقائي (للقراءة فقط)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "يفحص 16 قاعدة محاسبية صارمة: توازن القيود اليومية وميزان المراجعة الوظيفي، منع الأرصدة النقدية السالبة، تطابق عهد السلف والمقبوضات والذهب والديون والمدخرات، وصلاحية المحافظ والسنوات المالية — دون تعديل أي بيانات.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = semantic.textSecondary
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Button(
+                        onClick = { viewModel.runFinancialIntegrityCheck() },
+                        enabled = !uiState.isRunningIntegrityCheck,
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("run_integrity_check_btn")
+                    ) {
+                        if (uiState.isRunningIntegrityCheck) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
+                            Spacer(Modifier.width(8.dp))
+                            Text("جاري الفحص المحاسبي الشامل...")
+                        } else {
+                            Icon(Icons.Filled.VerifiedUser, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("تشغيل الفحص الآن")
+                        }
+                    }
+                }
+            }
+
+            if (report != null) {
+                item {
+                    HesabatiCard(
+                        containerColor = if (report.isHealthy) semantic.income.copy(alpha = 0.08f) else semantic.expense.copy(alpha = 0.08f)
+                    ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("${row.accountRole.codePrefix} • ${row.accountRole.titleAr}", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                                Text("${row.ownerName} (${row.currencyCode})", style = MaterialTheme.typography.labelSmall, color = semantic.textSecondary)
+                            Text(
+                                text = if (report.isHealthy) "الحالة: قاعدة البيانات سليمة 100%" else "تم اكتشاف ملاحظات تتطلب المراجعة",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = if (report.isHealthy) semantic.income else semantic.expense
+                            )
+                            StatusBadge(
+                                text = "${report.passedChecks}/${report.totalChecks}",
+                                color = if (report.isHealthy) semantic.income else semantic.expense
+                            )
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "وقت الفحص: ${ReportingEngine.formatDateArabic(report.checkedAtEpochMs)}\n" +
+                                "• الحركات المفحوصة: ${report.checkedTransactionsCount} • القيود: ${report.checkedJournalEntriesCount} • السطور: ${report.checkedJournalLinesCount}\n" +
+                                "• مشاكل حرجة: ${report.criticalCount} • تحذيرات: ${report.warningCount}",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+
+                if (report.issues.isEmpty()) {
+                    item {
+                        EmptyStateCard(
+                            icon = Icons.Filled.CheckCircle,
+                            title = "جميع الفحوصات الـ 16 ناجحة",
+                            description = "لم يتم العثور على أي اختلالات في القيود المزدوجة أو الجداول التشغيلية."
+                        )
+                    }
+                } else {
+                    items(report.issues) { issue ->
+                        val color = when (issue.severity) {
+                            FinancialIntegrityChecker.IntegritySeverity.CRITICAL -> semantic.expense
+                            FinancialIntegrityChecker.IntegritySeverity.WARNING -> semantic.warning
+                            FinancialIntegrityChecker.IntegritySeverity.INFO -> semantic.transfer
+                        }
+                        HesabatiCard {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(issue.category, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                                StatusBadge(issue.severity.labelAr, color)
                             }
-                            Column(horizontalAlignment = Alignment.End) {
-                                Text("مدين: ${fmt(row.totalDebit, row.currencyCode)}", style = MaterialTheme.typography.labelMedium, color = semantic.income)
-                                Text("دائن: ${fmt(row.totalCredit, row.currencyCode)}", style = MaterialTheme.typography.labelMedium, color = semantic.transfer)
-                            }
+                            Spacer(Modifier.height(4.dp))
+                            Text(issue.descriptionAr, style = MaterialTheme.typography.bodySmall)
+                            Spacer(Modifier.height(4.dp))
+                            Text("الإجراء المقترح: ${issue.suggestedActionAr}", style = MaterialTheme.typography.labelSmall, color = color)
                         }
                     }
                 }
@@ -864,6 +1038,9 @@ private fun DailyClosingSubScreen(
     val todayKey = remember { LocalDate.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd")) }
     val pendingItems = uiState.collections.count { it.remainingCash > BigDecimal.ZERO } +
         uiState.companyExpenses.count { it.unapprovedAmount > BigDecimal.ZERO }
+    val todayAlreadyClosed = uiState.dailyClosings.any { it.closingDateKey == todayKey && it.scopeKey == "ALL" && it.isFinalized }
+    var reopeningClosing by remember { mutableStateOf<DailyClosingEntity?>(null) }
+    var reopenReason by remember { mutableStateOf("") }
 
     Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         SubScreenTopBar("معالج الإغلاق اليومي", onBack)
@@ -885,18 +1062,16 @@ private fun DailyClosingSubScreen(
                             viewModel.runSafely("تم اعتماد وحفظ الإغلاق اليومي لتاريخ $todayKey") {
                                 viewModel.repository.saveDailyClosing(
                                     scopeKey = "ALL",
-                                    dateKey = todayKey,
-                                    openingSummary = "نقد شخصي: ${uiState.personalCash}",
-                                    closingSummary = "ثروة: ${uiState.netWorth} | عهدة شركات: ${uiState.totalCompanyFundsInCustody}",
-                                    pendingCount = pendingItems
+                                    dateKey = todayKey
                                 )
                             }
                         },
+                        enabled = !todayAlreadyClosed,
                         modifier = Modifier.fillMaxWidth().height(48.dp).testTag("confirm_daily_closing_btn")
                     ) {
                         Icon(Icons.Filled.TaskAlt, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
-                        Text("اعتماد وحفظ الإغلاق اليومي")
+                        Text(if (todayAlreadyClosed) "يوم $todayKey مغلق ومعتمد" else "اعتماد وحفظ الإغلاق اليومي")
                     }
                 }
             }
@@ -905,17 +1080,74 @@ private fun DailyClosingSubScreen(
                 item { SectionHeader(title = "سجل الإغلاقات اليومية") }
                 items(uiState.dailyClosings, key = { it.id }) { dc ->
                     HesabatiCard {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Column {
-                                Text("إغلاق يوم ${dc.closingDateKey}", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("إغلاق يوم ${dc.closingDateKey} (${dc.scopeKey})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                                if (dc.openingBalanceSummary.isNotBlank()) {
+                                    Text(dc.openingBalanceSummary, style = MaterialTheme.typography.labelSmall, color = LocalHesabatiColors.current.textSecondary)
+                                }
                                 Text(dc.closingBalanceSummary, style = MaterialTheme.typography.bodySmall, color = LocalHesabatiColors.current.textSecondary)
                             }
-                            StatusBadge(text = "مغلق", color = LocalHesabatiColors.current.income)
+                            Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                StatusBadge(
+                                    text = if (dc.isFinalized) "مغلق" else "أُعيد فتحه",
+                                    color = if (dc.isFinalized) LocalHesabatiColors.current.income else LocalHesabatiColors.current.warning
+                                )
+                                if (dc.isFinalized) {
+                                    TextButton(
+                                        onClick = {
+                                            reopeningClosing = dc
+                                            reopenReason = ""
+                                        },
+                                        modifier = Modifier.testTag("reopen_closing_${dc.closingDateKey}")
+                                    ) {
+                                        Text("إعادة فتح")
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    reopeningClosing?.let { dc ->
+        AlertDialog(
+            onDismissRequest = { reopeningClosing = null },
+            title = { Text("إعادة فتح يوم ${dc.closingDateKey}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("إعادة فتح يوم مغلق تُوثّق في سجل التدقيق المحاسبي وتسمح بتسجيل أو تعديل حركات ضمن هذا اليوم.")
+                    OutlinedTextField(
+                        value = reopenReason,
+                        onValueChange = { reopenReason = it },
+                        label = { Text("سبب إعادة الفتح (إلزامي)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = reopenReason.trim().length >= 3,
+                    onClick = {
+                        val r = reopenReason.trim()
+                        viewModel.runSafely(
+                            successMsg = "تمت إعادة فتح يوم ${dc.closingDateKey} وتوثيق السبب",
+                            onResult = { res -> if (res.isSuccess) reopeningClosing = null }
+                        ) {
+                            viewModel.repository.reopenDailyClosing(dc.scopeKey, dc.closingDateKey, r)
+                        }
+                    }
+                ) { Text("تأكيد إعادة الفتح") }
+            },
+            dismissButton = { TextButton(onClick = { reopeningClosing = null }) { Text("إلغاء") } }
+        )
     }
 }
 
@@ -1003,15 +1235,28 @@ private fun FiscalYearSubScreen(
                 }
             },
             confirmButton = {
-                Button(onClick = {
-                    val pass = backupPassphrase
-                    viewModel.runSafely("تم إغلاق ${activeFy.label} وفتح السنة المالية الجديدة بنجاح") {
-                        val bkp = viewModel.backupEngine.createLocalBackup(pass, tier = "PRE_YEAR_CLOSE")
-                        viewModel.repository.closeFiscalYear(activeFy.id, bkp.filePath)
+                Button(
+                    enabled = backupPassphrase.length >= 6,
+                    onClick = {
+                        val pass = backupPassphrase
+                        viewModel.runSafely(
+                            successMsg = "تم إغلاق ${activeFy.label} وفتح السنة المالية الجديدة بنجاح",
+                            onResult = { res ->
+                                if (res.isSuccess) {
+                                    backupPassphrase = ""
+                                    showCloseConfirm = false
+                                }
+                            }
+                        ) {
+                            val bkp = viewModel.backupEngine.createLocalBackup(pass, tier = "PRE_YEAR_CLOSE")
+                            viewModel.repository.closeFiscalYear(
+                                fiscalYearId = activeFy.id,
+                                preClosingBackupPath = bkp.filePath,
+                                verifyBackupFileExists = true
+                            )
+                        }
                     }
-                    backupPassphrase = ""
-                    showCloseConfirm = false
-                }) { Text("تنفيذ الإغلاق") }
+                ) { Text("تنفيذ الإغلاق") }
             },
             dismissButton = { TextButton(onClick = { showCloseConfirm = false }) { Text("إلغاء") } }
         )
@@ -1070,8 +1315,10 @@ private fun BackupAndRestoreSubScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var passphrase by remember { mutableStateOf("") }
+    var autoPassphrase by remember { mutableStateOf("") }
+    var showAutoPassDialog by remember { mutableStateOf(false) }
     var pendingExportFile by remember { mutableStateOf<File?>(null) }
-    var restoreBytes by remember { mutableStateOf<ByteArray?>(null) }
+    var restoreUri by remember { mutableStateOf<Uri?>(null) }
     var restorePassphrase by remember { mutableStateOf("") }
     var showRestoreDialog by remember { mutableStateOf(false) }
 
@@ -1092,15 +1339,27 @@ private fun BackupAndRestoreSubScreen(
         }
     }
 
+    val safAutoTargetLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }
+            viewModel.setBackupSafUri(uri.toString())
+        }
+    }
+
     val safImportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            runCatching { context.contentResolver.openInputStream(uri)?.use { it.readBytes() } }
-                .getOrNull()?.let { bytes ->
-                    restoreBytes = bytes
-                    showRestoreDialog = true
-                }
+            restoreUri = uri
+            restorePassphrase = ""
+            showRestoreDialog = true
         }
     }
 
@@ -1112,10 +1371,10 @@ private fun BackupAndRestoreSubScreen(
         ) {
             item {
                 HesabatiCard {
-                    Text("إنشاء نسخة احتياطية مشفرة (.hesabati-backup)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text("إنشاء نسخة احتياطية مشفرة (.hesabati-backup v2)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "تُشفّر قاعدة البيانات بالكامل باستخدام AES-256-GCM + PBKDF2 مع فحص SHA-256 بعد تفريغ WAL لضمان اتساق البيانات. يمكنك حفظها محلياً أو رفعها مباشرة إلى Google Drive عبر منتقي ملفات أندرويد (SAF) دون أذونات خطيرة.",
+                        "تُشفّر قاعدة البيانات ومفتاح التشفير معاً داخل حاوية AES-256-GCM + PBKDF2 مع فحص SHA-256 بعد تفريغ WAL لضمان الاستعادة على أي جهاز جديد بأمان كامل.",
                         style = MaterialTheme.typography.bodySmall,
                         color = LocalHesabatiColors.current.textSecondary
                     )
@@ -1133,10 +1392,12 @@ private fun BackupAndRestoreSubScreen(
                         Button(
                             onClick = {
                                 val p = passphrase
-                                viewModel.runSafely("تم إنشاء النسخة الاحتياطية المشفرة بنجاح") {
+                                viewModel.runSafely(
+                                    successMsg = "تم إنشاء النسخة الاحتياطية المشفرة بنجاح",
+                                    onResult = { res -> if (res.isSuccess) passphrase = "" }
+                                ) {
                                     viewModel.backupEngine.createLocalBackup(p, tier = "MANUAL")
                                 }
-                                passphrase = ""
                             },
                             enabled = passphrase.length >= 6,
                             modifier = Modifier.weight(1f).height(48.dp).testTag("create_local_backup_btn")
@@ -1152,6 +1413,68 @@ private fun BackupAndRestoreSubScreen(
                             Icon(Icons.Filled.Restore, contentDescription = null)
                             Spacer(Modifier.width(6.dp))
                             Text("استعادة نسخة")
+                        }
+                    }
+                }
+            }
+
+            item {
+                HesabatiCard {
+                    Text("النسخ الاحتياطي التلقائي اليومي (WorkManager)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(6.dp))
+                    SettingToggleRow(
+                        title = "تفعيل النسخ اليومي التلقائي",
+                        subtitle = "يحتفظ بـ 7 يومية + 4 أسبوعية + 12 شهرية مع حماية النسخ اليدوية وما قبل الإغلاق",
+                        checked = uiState.prefs.dailyBackupEnabled
+                    ) { viewModel.setDailyBackupEnabled(it) }
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("عبارة التشفير للنسخ التلقائي", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                text = if (uiState.prefs.hasAutoBackupPassphrase) "مضبوطة ومحمية داخل Android Keystore ✓" else "غير مضبوطة — يجب ضبطها ليتمكن النسخ التلقائي من العمل",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (uiState.prefs.hasAutoBackupPassphrase) LocalHesabatiColors.current.income else LocalHesabatiColors.current.warning
+                            )
+                        }
+                        Row {
+                            TextButton(onClick = { showAutoPassDialog = true }) {
+                                Text(if (uiState.prefs.hasAutoBackupPassphrase) "تغيير" else "ضبط")
+                            }
+                            if (uiState.prefs.hasAutoBackupPassphrase) {
+                                TextButton(onClick = { viewModel.clearAutoBackupPassphrase() }) {
+                                    Text("مسح", color = LocalHesabatiColors.current.expense)
+                                }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("تصدير تلقائي عبر SAF / Google Drive", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                text = if (!uiState.prefs.backupSafUri.isNullOrBlank()) "مربوط بملف تصدير خارجي ✓" else "اختياري — اختر ملفاً على Google Drive أو الذاكرة",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = LocalHesabatiColors.current.textSecondary
+                            )
+                        }
+                        Row {
+                            TextButton(onClick = { safAutoTargetLauncher.launch("hesabati_auto_latest.hesabati-backup") }) {
+                                Text("اختيار")
+                            }
+                            if (!uiState.prefs.backupSafUri.isNullOrBlank()) {
+                                TextButton(onClick = { viewModel.setBackupSafUri(null) }) {
+                                    Text("إلغاء", color = LocalHesabatiColors.current.expense)
+                                }
+                            }
                         }
                     }
                 }
@@ -1202,13 +1525,48 @@ private fun BackupAndRestoreSubScreen(
         }
     }
 
-    if (showRestoreDialog && restoreBytes != null) {
+    if (showAutoPassDialog) {
         AlertDialog(
-            onDismissRequest = { showRestoreDialog = false },
-            title = { Text("استعادة نسخة مشفرة") },
+            onDismissRequest = { showAutoPassDialog = false },
+            title = { Text("عبارة النسخ الاحتياطي التلقائي") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("أدخل كلمة الاستعادة. سيتم التحقق من التشفير وChecksum وأخذ نسخة تراجع تلقائية قبل الاستبدال:")
+                    Text("تُحفظ العبارة مشفّرة عبر Android Keystore لاستخدامها في النسخ اليومي التلقائي. احفظ نسخة منها لديك للاستعادة على جهاز جديد.")
+                    OutlinedTextField(
+                        value = autoPassphrase,
+                        onValueChange = { autoPassphrase = it },
+                        label = { Text("عبارة التشفير (6 أحرف فأكثر)") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = autoPassphrase.length >= 6,
+                    onClick = {
+                        val p = autoPassphrase
+                        viewModel.setAutoBackupPassphrase(p) { res ->
+                            if (res.isSuccess) {
+                                autoPassphrase = ""
+                                showAutoPassDialog = false
+                            }
+                        }
+                    }
+                ) { Text("حفظ بأمان") }
+            },
+            dismissButton = { TextButton(onClick = { showAutoPassDialog = false }) { Text("إلغاء") } }
+        )
+    }
+
+    if (showRestoreDialog && restoreUri != null) {
+        AlertDialog(
+            onDismissRequest = { showRestoreDialog = false },
+            title = { Text("استعادة نسخة مشفرة (استبدال ذرّي آمن)") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("أدخل كلمة الاستعادة. سيتم التحقق من التشفير وSHA-256 وفحص سلامة قاعدة البيانات في منطقة عزل مؤقتة (Staging) مع نسخة تراجع تلقائية قبل أي استبدال:")
                     OutlinedTextField(
                         value = restorePassphrase,
                         onValueChange = { restorePassphrase = it },
@@ -1220,14 +1578,16 @@ private fun BackupAndRestoreSubScreen(
                 }
             },
             confirmButton = {
-                Button(onClick = {
-                    val bytes = restoreBytes ?: return@Button
-                    scope.launch {
-                        val res = viewModel.backupEngine.restoreFromEncryptedBytes(bytes, restorePassphrase)
-                        viewModel.showMessage(res.getOrElse { it.message ?: "فشلت الاستعادة" })
-                        if (res.isSuccess) showRestoreDialog = false
+                Button(
+                    enabled = restorePassphrase.isNotBlank(),
+                    onClick = {
+                        val uri = restoreUri ?: return@Button
+                        viewModel.restoreBackupFromUri(uri, restorePassphrase) {
+                            showRestoreDialog = false
+                            restorePassphrase = ""
+                        }
                     }
-                }) { Text("استعادة آمنة") }
+                ) { Text("استعادة آمنة") }
             },
             dismissButton = { TextButton(onClick = { showRestoreDialog = false }) { Text("إلغاء") } }
         )
@@ -1245,6 +1605,8 @@ private fun SettingsAndSecuritySubScreen(
     onBack: () -> Unit
 ) {
     var showPinDialog by remember { mutableStateOf(false) }
+    var showDisablePinDialog by remember { mutableStateOf(false) }
+    var currentPinInput by remember { mutableStateOf("") }
     var newPin by remember { mutableStateOf("") }
 
     Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
@@ -1290,7 +1652,11 @@ private fun SettingsAndSecuritySubScreen(
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
-                        onClick = { showPinDialog = true },
+                        onClick = {
+                            currentPinInput = ""
+                            newPin = ""
+                            showPinDialog = true
+                        },
                         modifier = Modifier.weight(1f).height(48.dp).testTag("configure_pin_btn")
                     ) {
                         Text(if (uiState.prefs.pinEnabled) "تغيير رمز PIN" else "تفعيل رمز PIN")
@@ -1300,7 +1666,10 @@ private fun SettingsAndSecuritySubScreen(
                             onClick = { viewModel.lockSession() },
                             modifier = Modifier.height(48.dp)
                         ) { Text("قفل الآن") }
-                        TextButton(onClick = { viewModel.disablePin() }) { Text("إلغاء PIN") }
+                        TextButton(onClick = {
+                            currentPinInput = ""
+                            showDisablePinDialog = true
+                        }) { Text("إلغاء PIN") }
                     }
                 }
                 Spacer(Modifier.height(8.dp))
@@ -1326,31 +1695,94 @@ private fun SettingsAndSecuritySubScreen(
     }
 
     if (showPinDialog) {
+        val isChanging = uiState.prefs.pinEnabled
         AlertDialog(
             onDismissRequest = { showPinDialog = false },
-            title = { Text("تعيين رمز PIN للحماية") },
+            title = { Text(if (isChanging) "تغيير رمز PIN للحماية" else "تعيين رمز PIN للحماية") },
             text = {
-                OutlinedTextField(
-                    value = newPin,
-                    onValueChange = { if (it.length <= 6) newPin = it.filter { c -> c.isDigit() } },
-                    label = { Text("رمز PIN (4 إلى 6 أرقام)") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                    visualTransformation = PasswordVisualTransformation(),
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (isChanging) {
+                        OutlinedTextField(
+                            value = currentPinInput,
+                            onValueChange = { if (it.length <= 6) currentPinInput = it.filter { c -> c.isDigit() } },
+                            label = { Text("رمز PIN الحالي (مطلوب للتحقق)") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    OutlinedTextField(
+                        value = newPin,
+                        onValueChange = { if (it.length <= 6) newPin = it.filter { c -> c.isDigit() } },
+                        label = { Text(if (isChanging) "رمز PIN الجديد (4 إلى 6 أرقام)" else "رمز PIN (4 إلى 6 أرقام)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        viewModel.setPin(newPin)
-                        newPin = ""
-                        showPinDialog = false
+                        if (isChanging) {
+                            viewModel.changePin(currentPinInput, newPin) { res ->
+                                if (res is SecurityManager.PinVerifyResult.Success) {
+                                    currentPinInput = ""
+                                    newPin = ""
+                                    showPinDialog = false
+                                }
+                            }
+                        } else {
+                            viewModel.setPin(newPin) { res ->
+                                if (res.isSuccess) {
+                                    newPin = ""
+                                    showPinDialog = false
+                                }
+                            }
+                        }
                     },
-                    enabled = newPin.length >= 4
+                    enabled = newPin.length >= 4 && (!isChanging || currentPinInput.length >= 4)
                 ) { Text("حفظ الرمز") }
             },
             dismissButton = { TextButton(onClick = { showPinDialog = false }) { Text("إلغاء") } }
+        )
+    }
+
+    if (showDisablePinDialog) {
+        AlertDialog(
+            onDismissRequest = { showDisablePinDialog = false },
+            title = { Text("تأكيد إلغاء رمز PIN") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("لأمان حسابك، يجب التحقق من رمز PIN الحالي قبل إلغاء الحماية:")
+                    OutlinedTextField(
+                        value = currentPinInput,
+                        onValueChange = { if (it.length <= 6) currentPinInput = it.filter { c -> c.isDigit() } },
+                        label = { Text("رمز PIN الحالي") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = currentPinInput.length >= 4,
+                    onClick = {
+                        viewModel.disablePin(currentPinInput) { res ->
+                            if (res is SecurityManager.PinVerifyResult.Success) {
+                                currentPinInput = ""
+                                showDisablePinDialog = false
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = LocalHesabatiColors.current.expense)
+                ) { Text("تأكيد الإلغاء") }
+            },
+            dismissButton = { TextButton(onClick = { showDisablePinDialog = false }) { Text("تراجع") } }
         )
     }
 }

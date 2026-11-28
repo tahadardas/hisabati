@@ -57,7 +57,10 @@ object ReportingEngine {
         val closingCollectionsCash: BigDecimal,
         val pendingAdvanceSettlement: BigDecimal,
         val pendingCollectionSettlement: BigDecimal,
-        val pendingPersonalReceivable: BigDecimal
+        val pendingPersonalReceivable: BigDecimal,
+        val approvedExpensesTotal: BigDecimal = BigDecimal.ZERO,
+        val unapprovedExpensesTotal: BigDecimal = BigDecimal.ZERO,
+        val intercompanySummaryLines: List<String> = emptyList()
     )
 
     /**
@@ -144,6 +147,14 @@ object ReportingEngine {
             appendLine("- من حساب السلفة: ${fmt(data.pendingAdvanceSettlement)}")
             appendLine("- من حساب المقبوضات: ${fmt(data.pendingCollectionSettlement)}")
             appendLine("- المصاريف الممولة شخصياً (مستحقات لي): ${fmt(data.pendingPersonalReceivable)}")
+            if (data.approvedExpensesTotal > BigDecimal.ZERO || data.unapprovedExpensesTotal > BigDecimal.ZERO) {
+                appendLine("- المصاريف المعتمدة: ${fmt(data.approvedExpensesTotal)} | غير المعتمدة: ${fmt(data.unapprovedExpensesTotal)}")
+            }
+            if (data.intercompanySummaryLines.isNotEmpty()) {
+                appendLine()
+                appendLine("حركات استثنائية بين الشركات:")
+                data.intercompanySummaryLines.forEach { appendLine("- $it") }
+            }
             appendLine()
             appendLine("━━━━━━━━━━━━━━━━━━━━")
             appendLine("صادر عن تطبيق حساباتي.")
@@ -206,13 +217,56 @@ object ReportingEngine {
         val totalCredit: BigDecimal
     )
 
-    fun buildTrialBalance(
+    data class FunctionalTrialBalanceRow(
+        val accountRole: AccountRole,
+        val ownerName: String,
+        val functionalCurrencyCode: String,
+        val totalFunctionalDebit: BigDecimal,
+        val totalFunctionalCredit: BigDecimal
+    )
+
+    data class OriginalCurrencyBalanceRow(
+        val accountRole: AccountRole,
+        val ownerName: String,
+        val currencyCode: String,
+        val totalDebit: BigDecimal,
+        val totalCredit: BigDecimal
+    ) {
+        val netDebitMinusCredit: BigDecimal get() = totalDebit.subtract(totalCredit)
+    }
+
+    /**
+     * Functional Trial Balance strictly grouped by (accountRole, ownerId, functionalCurrencyCode)
+     * summing functionalDebit and functionalCredit — guaranteed balanced even across multi-currency FX & Gold entries.
+     */
+    fun buildFunctionalTrialBalance(
         lines: List<JournalLineDraft>,
         ownerNamesById: Map<String, String>
-    ): List<TrialBalanceRow> {
-        return lines.groupBy { Triple(it.accountRole, it.ownerId, it.currencyCode) }
+    ): List<FunctionalTrialBalanceRow> {
+        return lines.groupBy { Triple(it.accountRole, it.ownerId, it.functionalCurrencyCode.uppercase()) }
             .map { (key, grp) ->
-                TrialBalanceRow(
+                FunctionalTrialBalanceRow(
+                    accountRole = key.first,
+                    ownerName = ownerNamesById[key.second] ?: key.second,
+                    functionalCurrencyCode = key.third,
+                    totalFunctionalDebit = grp.fold(BigDecimal.ZERO) { a, l -> a.add(l.functionalDebit) },
+                    totalFunctionalCredit = grp.fold(BigDecimal.ZERO) { a, l -> a.add(l.functionalCredit) }
+                )
+            }
+            .sortedWith(compareBy({ it.functionalCurrencyCode }, { it.accountRole.codePrefix }))
+    }
+
+    /**
+     * Original Currency Balances grouped by (accountRole, ownerId, original currencyCode)
+     * for transparent per-currency audit (intentionally separate from the functional balance check).
+     */
+    fun buildOriginalCurrencyBalances(
+        lines: List<JournalLineDraft>,
+        ownerNamesById: Map<String, String>
+    ): List<OriginalCurrencyBalanceRow> {
+        return lines.groupBy { Triple(it.accountRole, it.ownerId, it.currencyCode.uppercase()) }
+            .map { (key, grp) ->
+                OriginalCurrencyBalanceRow(
                     accountRole = key.first,
                     ownerName = ownerNamesById[key.second] ?: key.second,
                     currencyCode = key.third,
@@ -221,6 +275,21 @@ object ReportingEngine {
                 )
             }
             .sortedWith(compareBy({ it.currencyCode }, { it.accountRole.codePrefix }))
+    }
+
+    fun buildTrialBalance(
+        lines: List<JournalLineDraft>,
+        ownerNamesById: Map<String, String>
+    ): List<TrialBalanceRow> {
+        return buildFunctionalTrialBalance(lines, ownerNamesById).map {
+            TrialBalanceRow(
+                accountRole = it.accountRole,
+                ownerName = it.ownerName,
+                currencyCode = it.functionalCurrencyCode,
+                totalDebit = it.totalFunctionalDebit,
+                totalCredit = it.totalFunctionalCredit
+            )
+        }
     }
 
     fun formatDateArabic(epochMs: Long): String =

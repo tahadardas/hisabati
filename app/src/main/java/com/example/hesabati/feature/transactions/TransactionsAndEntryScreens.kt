@@ -42,6 +42,7 @@ import com.example.hesabati.core.smart.SmartInputLearningEngine
 import com.example.hesabati.core.smart.TransactionEntryDraft
 import com.example.hesabati.data.EditableTransactionPayload
 import com.example.hesabati.data.HesabatiRepository
+import com.example.hesabati.data.LedgerPostingService
 import com.example.hesabati.feature.dashboard.TransactionRowCard
 import com.example.hesabati.viewmodel.HesabatiUiState
 import com.example.hesabati.viewmodel.HesabatiViewModel
@@ -317,7 +318,10 @@ fun TransactionDetailSheet(
                 }
             }
 
-            if (transaction.status == TransactionStatus.POSTED && transaction.transactionType != TransactionType.REVERSAL) {
+            if (transaction.status == TransactionStatus.POSTED &&
+                transaction.transactionType != TransactionType.REVERSAL &&
+                transaction.transactionType != TransactionType.YEAR_CLOSING
+            ) {
                 if (canEditBeforeClosing) {
                     Button(
                         onClick = { onEditTransaction(transaction) },
@@ -427,7 +431,6 @@ fun QuickTransactionEntrySheet(
     val normalizedInitialType = when (editingTransaction?.transactionType ?: initialDraft?.toTransactionType() ?: initialType) {
         TransactionType.PERSONAL_FUNDED_EXPENSE -> TransactionType.COMPANY_EXPENSE
         TransactionType.ADVANCE_RETURN -> TransactionType.CASH_HANDOVER
-        TransactionType.FX_SELL -> TransactionType.FX_BUY
         else -> editingTransaction?.transactionType ?: initialDraft?.toTransactionType() ?: initialType
     }
 
@@ -528,6 +531,31 @@ fun QuickTransactionEntrySheet(
                 ?: initialDraft?.splitFromPersonal.orEmpty()
         )
     }
+    var advSplitWalletId by remember(editingTransaction?.id, resumeDraft) {
+        mutableStateOf(existingExpenseSplits.firstOrNull { it.sourceType == FundingSourceType.COMPANY_ADVANCE }?.walletId ?: selectedWalletId)
+    }
+    var colSplitWalletId by remember(editingTransaction?.id, resumeDraft) {
+        mutableStateOf(existingExpenseSplits.firstOrNull { it.sourceType == FundingSourceType.CUSTOMER_COLLECTION }?.walletId ?: selectedWalletId)
+    }
+    var personalSplitWalletId by remember(editingTransaction?.id, resumeDraft) {
+        mutableStateOf(existingExpenseSplits.firstOrNull { it.sourceType == FundingSourceType.PERSONAL_CASH }?.walletId ?: selectedWalletId)
+    }
+    var splitFromOtherCompany by remember(editingTransaction?.id, resumeDraft) {
+        mutableStateOf(
+            existingExpenseSplits.firstOrNull { it.sourceType == FundingSourceType.OTHER_COMPANY_EXCEPTION }?.amount?.stripTrailingZeros()?.toPlainString().orEmpty()
+        )
+    }
+    var otherCompanyLenderId by remember(editingTransaction?.id, resumeDraft) {
+        mutableStateOf(
+            uiState.companies.firstOrNull { it.id != selectedCompanyId }?.id.orEmpty()
+        )
+    }
+    var otherCompanyLenderSource by remember(editingTransaction?.id, resumeDraft) {
+        mutableStateOf(FundingSourceType.COMPANY_ADVANCE)
+    }
+    var otherCompanySplitWalletId by remember(editingTransaction?.id, resumeDraft) {
+        mutableStateOf(selectedWalletId)
+    }
     var useMultiSource by remember(editingTransaction?.id, resumeDraft) {
         mutableStateOf(if (editingTransaction != null) existingExpenseSplits.size > 1 else initialDraft?.useMultiSource ?: false)
     }
@@ -582,6 +610,8 @@ fun QuickTransactionEntrySheet(
     var wasExplicitlyDiscarded by remember { mutableStateOf(false) }
     var wasSubmittedSuccessfully by remember { mutableStateOf(false) }
     var autoDraftSavedVisible by remember { mutableStateOf(initialDraft != null) }
+    var savingsProtectionMessage by remember { mutableStateOf<String?>(null) }
+    var savingsProtectionAddAnother by remember { mutableStateOf(false) }
 
     fun buildCurrentDraft(): TransactionEntryDraft = TransactionEntryDraft(
         transactionTypeName = selectedType.name,
@@ -614,7 +644,6 @@ fun QuickTransactionEntrySheet(
         selectedType = when (val t = draft.toTransactionType()) {
             TransactionType.PERSONAL_FUNDED_EXPENSE -> TransactionType.COMPANY_EXPENSE
             TransactionType.ADVANCE_RETURN -> TransactionType.CASH_HANDOVER
-            TransactionType.FX_SELL -> TransactionType.FX_BUY
             else -> t
         }
         amountText = draft.amountText
@@ -679,8 +708,58 @@ fun QuickTransactionEntrySheet(
         TransactionType.PERSONAL_INCOME,
         TransactionType.REIMBURSEMENT,
         TransactionType.FX_BUY,
+        TransactionType.FX_SELL,
         TransactionType.OPENING_BALANCE
     )
+
+    val isFxType = selectedType == TransactionType.FX_BUY || selectedType == TransactionType.FX_SELL
+
+    fun buildCompanyExpenseSplits(comp: com.example.hesabati.core.database.CompanyEntity, totalAmt: BigDecimal): List<FundingSplit> {
+        return if (useMultiSource) {
+            buildList {
+                (splitFromAdvance.toBigDecimalOrNull() ?: BigDecimal.ZERO).takeIf { it > BigDecimal.ZERO }?.let {
+                    add(FundingSplit(FundingSourceType.COMPANY_ADVANCE, advSplitWalletId.ifBlank { selectedWalletId }, comp.ownerId, it))
+                }
+                (splitFromCollection.toBigDecimalOrNull() ?: BigDecimal.ZERO).takeIf { it > BigDecimal.ZERO }?.let {
+                    add(FundingSplit(FundingSourceType.CUSTOMER_COLLECTION, colSplitWalletId.ifBlank { selectedWalletId }, comp.ownerId, it))
+                }
+                (splitFromPersonal.toBigDecimalOrNull() ?: BigDecimal.ZERO).takeIf { it > BigDecimal.ZERO }?.let {
+                    add(FundingSplit(FundingSourceType.PERSONAL_CASH, personalSplitWalletId.ifBlank { selectedWalletId }, PERSONAL_OWNER_ID, it))
+                }
+                (splitFromOtherCompany.toBigDecimalOrNull() ?: BigDecimal.ZERO).takeIf { it > BigDecimal.ZERO }?.let {
+                    val lenderComp = uiState.companies.firstOrNull { c -> c.id == otherCompanyLenderId }
+                        ?: throw IllegalArgumentException("يرجى اختيار الشركة المموّلة للتمويل الاستثنائي")
+                    add(
+                        FundingSplit(
+                            sourceType = FundingSourceType.OTHER_COMPANY_EXCEPTION,
+                            walletId = otherCompanySplitWalletId.ifBlank { selectedWalletId },
+                            ownerId = lenderComp.ownerId,
+                            amount = it,
+                            lenderSourceType = otherCompanyLenderSource
+                        )
+                    )
+                }
+            }
+        } else {
+            val owner = when (singleFundingSource) {
+                FundingSourceType.PERSONAL_CASH -> PERSONAL_OWNER_ID
+                FundingSourceType.OTHER_COMPANY_EXCEPTION -> {
+                    uiState.companies.firstOrNull { c -> c.id == otherCompanyLenderId }?.ownerId
+                        ?: throw IllegalArgumentException("يرجى اختيار الشركة المموّلة")
+                }
+                else -> comp.ownerId
+            }
+            listOf(
+                FundingSplit(
+                    sourceType = singleFundingSource,
+                    walletId = selectedWalletId,
+                    ownerId = owner,
+                    amount = totalAmt,
+                    lenderSourceType = if (singleFundingSource == FundingSourceType.OTHER_COMPANY_EXCEPTION) otherCompanyLenderSource else null
+                )
+            )
+        }
+    }
 
     fun resetForNext() {
         amountText = ""
@@ -692,6 +771,7 @@ fun QuickTransactionEntrySheet(
         splitFromAdvance = ""
         splitFromCollection = ""
         splitFromPersonal = ""
+        splitFromOtherCompany = ""
         fxBoughtAmount = ""
         fxCommission = ""
         attachmentUri = null
@@ -699,7 +779,7 @@ fun QuickTransactionEntrySheet(
         isSaving = false
     }
 
-    fun submit(addAnother: Boolean) {
+    fun submit(addAnother: Boolean, allowAutoReleaseSavings: Boolean = false) {
         if (isSaving) return
         val amt = amountText.toBigDecimalOrNull()
         if (isFullEditSupported && (amt == null || amt <= BigDecimal.ZERO)) {
@@ -715,8 +795,8 @@ fun QuickTransactionEntrySheet(
             viewModel.showMessage("الحساب «${chosenSourceWallet.name}» مخصّص لعملة ${chosenSourceWallet.defaultCurrencyCode} فقط ولا يقبل قيوداً بعملة $currencyCode")
             return
         }
-        if (isFullEditSupported && (selectedType == TransactionType.WALLET_TRANSFER || selectedType == TransactionType.FX_BUY)) {
-            val expectedDestCur = if (selectedType == TransactionType.FX_BUY) fxBoughtCurrency else currencyCode
+        if (isFullEditSupported && (selectedType == TransactionType.WALLET_TRANSFER || isFxType)) {
+            val expectedDestCur = if (isFxType) fxBoughtCurrency else currencyCode
             val chosenDestWallet = uiState.wallets.firstOrNull { it.wallet.id == destWalletId }?.wallet
             if (chosenDestWallet == null) {
                 viewModel.showMessage("يرجى اختيار أو إنشاء المحفظة المستلمة بعملة $expectedDestCur أولاً")
@@ -731,244 +811,58 @@ fun QuickTransactionEntrySheet(
         val currentKey = idempotencyKey
 
         if (editingTransaction != null) {
-            viewModel.runSafely("تم تعديل الحركة قبل إغلاق اليوم بنجاح") {
-                try {
-                    val comp = uiState.companies.firstOrNull { it.id == selectedCompanyId }
-                    val splits = if (selectedType == TransactionType.COMPANY_EXPENSE && comp != null) {
-                        if (useMultiSource) {
-                            buildList {
-                                (splitFromAdvance.toBigDecimalOrNull() ?: BigDecimal.ZERO).takeIf { it > BigDecimal.ZERO }?.let {
-                                    add(FundingSplit(FundingSourceType.COMPANY_ADVANCE, selectedWalletId, comp.ownerId, it))
-                                }
-                                (splitFromCollection.toBigDecimalOrNull() ?: BigDecimal.ZERO).takeIf { it > BigDecimal.ZERO }?.let {
-                                    add(FundingSplit(FundingSourceType.CUSTOMER_COLLECTION, selectedWalletId, comp.ownerId, it))
-                                }
-                                (splitFromPersonal.toBigDecimalOrNull() ?: BigDecimal.ZERO).takeIf { it > BigDecimal.ZERO }?.let {
-                                    add(FundingSplit(FundingSourceType.PERSONAL_CASH, selectedWalletId, PERSONAL_OWNER_ID, it))
-                                }
-                            }
-                        } else {
-                            val owner = if (singleFundingSource == FundingSourceType.PERSONAL_CASH) PERSONAL_OWNER_ID else comp.ownerId
-                            listOf(FundingSplit(singleFundingSource, selectedWalletId, owner, amt ?: editingTransaction.amount))
-                        }
-                    } else emptyList()
-
-                    viewModel.repository.editTransactionBeforeDailyClosing(
-                        originalTransactionId = editingTransaction.id,
-                        payload = EditableTransactionPayload(
-                            amount = amt ?: editingTransaction.amount,
-                            currencyCode = currencyCode,
-                            walletId = selectedWalletId.ifBlank { editingTransaction.walletId },
-                            destinationWalletId = destWalletId.ifBlank { editingTransaction.destinationWalletId },
-                            companyId = selectedCompanyId.ifBlank { editingTransaction.companyId },
-                            customerId = selectedCustomerId,
-                            customerNameFallback = customerManualName.ifBlank { existingCollection?.customerNameSnapshot.orEmpty() },
-                            customerPhoneFallback = customerManualPhone.ifBlank { existingCollection?.customerPhoneSnapshot.orEmpty() },
-                            categoryId = selectedCategoryId.ifBlank { null },
-                            description = description,
-                            attachmentUri = attachmentUri,
-                            fundingSplits = splits,
-                            singleFundingSource = singleFundingSource,
-                            handoverSource = handoverSource,
-                            handoverRecipient = handoverRecipient,
-                            salaryFromCompanyCustody = salaryFromCompanyCustody,
-                            fxBoughtAmount = fxBoughtAmount.toBigDecimalOrNull(),
-                            fxBoughtCurrency = fxBoughtCurrency,
-                            fxCommission = fxCommission.toBigDecimalOrNull() ?: BigDecimal.ZERO,
-                            evalCurrency = uiState.evalCurrency
-                        )
-                    )
-                    withContext(Dispatchers.Main) {
+            viewModel.runSafely(
+                successMsg = "تم تعديل الحركة قبل إغلاق اليوم بنجاح",
+                onResult = { res ->
+                    isSaving = false
+                    if (res.isSuccess) {
                         onDismiss()
                     }
-                } finally {
-                    withContext(Dispatchers.Main) {
-                        isSaving = false
-                    }
                 }
+            ) {
+                val comp = uiState.companies.firstOrNull { it.id == selectedCompanyId }
+                val splits = if (selectedType == TransactionType.COMPANY_EXPENSE && comp != null) {
+                    buildCompanyExpenseSplits(comp, amt ?: editingTransaction.amount)
+                } else emptyList()
+
+                viewModel.repository.editTransactionBeforeDailyClosing(
+                    originalTransactionId = editingTransaction.id,
+                    payload = EditableTransactionPayload(
+                        amount = amt ?: editingTransaction.amount,
+                        currencyCode = currencyCode,
+                        walletId = selectedWalletId.ifBlank { editingTransaction.walletId },
+                        destinationWalletId = destWalletId.ifBlank { editingTransaction.destinationWalletId },
+                        companyId = selectedCompanyId.ifBlank { editingTransaction.companyId },
+                        customerId = selectedCustomerId,
+                        customerNameFallback = customerManualName.ifBlank { existingCollection?.customerNameSnapshot.orEmpty() },
+                        customerPhoneFallback = customerManualPhone.ifBlank { existingCollection?.customerPhoneSnapshot.orEmpty() },
+                        categoryId = selectedCategoryId.ifBlank { null },
+                        description = description,
+                        attachmentUri = attachmentUri,
+                        fundingSplits = splits,
+                        singleFundingSource = singleFundingSource,
+                        handoverSource = handoverSource,
+                        handoverRecipient = handoverRecipient,
+                        salaryFromCompanyCustody = salaryFromCompanyCustody,
+                        fxBoughtAmount = fxBoughtAmount.toBigDecimalOrNull(),
+                        fxBoughtCurrency = fxBoughtCurrency,
+                        fxCommission = fxCommission.toBigDecimalOrNull() ?: BigDecimal.ZERO,
+                        evalCurrency = uiState.evalCurrency
+                    )
+                )
             }
             return
         }
 
-        val validAmt = amt ?: return
-        viewModel.runSafely("تم حفظ وترحيل القيد المحاسبي بنجاح") {
-            try {
-                when (selectedType) {
-                    TransactionType.COMPANY_ADVANCE -> {
-                        require(selectedCompanyId.isNotBlank()) { "يرجى اختيار الشركة" }
-                        viewModel.repository.postCompanyAdvance(
-                            companyId = selectedCompanyId,
-                            walletId = selectedWalletId,
-                            amount = validAmt,
-                            currencyCode = currencyCode,
-                            description = description,
-                            attachmentUri = attachmentUri,
-                            idempotencyKey = currentKey
-                        )
-                    }
-                    TransactionType.CUSTOMER_COLLECTION -> {
-                        require(selectedCompanyId.isNotBlank()) { "يرجى اختيار الشركة" }
-                        viewModel.repository.postCustomerCollection(
-                            companyId = selectedCompanyId,
-                            customerId = selectedCustomerId,
-                            customerNameFallback = customerManualName.ifBlank { "زبون نقدي" },
-                            customerPhoneFallback = customerManualPhone,
-                            customerAccountNumberFallback = "",
-                            walletId = selectedWalletId,
-                            amount = validAmt,
-                            currencyCode = currencyCode,
-                            description = description,
-                            attachmentUri = attachmentUri,
-                            idempotencyKey = currentKey
-                        )
-                    }
-                    TransactionType.COMPANY_EXPENSE -> {
-                        require(selectedCompanyId.isNotBlank()) { "يرجى اختيار الشركة" }
-                        val comp = uiState.companies.firstOrNull { it.id == selectedCompanyId }
-                            ?: throw IllegalArgumentException("يرجى اختيار الشركة")
-                        val splits = if (useMultiSource) {
-                            buildList {
-                                (splitFromAdvance.toBigDecimalOrNull() ?: BigDecimal.ZERO).takeIf { it > BigDecimal.ZERO }?.let {
-                                    add(FundingSplit(FundingSourceType.COMPANY_ADVANCE, selectedWalletId, comp.ownerId, it))
-                                }
-                                (splitFromCollection.toBigDecimalOrNull() ?: BigDecimal.ZERO).takeIf { it > BigDecimal.ZERO }?.let {
-                                    add(FundingSplit(FundingSourceType.CUSTOMER_COLLECTION, selectedWalletId, comp.ownerId, it))
-                                }
-                                (splitFromPersonal.toBigDecimalOrNull() ?: BigDecimal.ZERO).takeIf { it > BigDecimal.ZERO }?.let {
-                                    add(FundingSplit(FundingSourceType.PERSONAL_CASH, selectedWalletId, PERSONAL_OWNER_ID, it))
-                                }
-                            }
-                        } else {
-                            val owner = if (singleFundingSource == FundingSourceType.PERSONAL_CASH) PERSONAL_OWNER_ID else comp.ownerId
-                            listOf(FundingSplit(singleFundingSource, selectedWalletId, owner, validAmt))
-                        }
-                        viewModel.repository.postCompanyExpense(
-                            companyId = selectedCompanyId,
-                            expenseCategory = description.ifBlank { "مصروف شركة" },
-                            totalAmount = validAmt,
-                            currencyCode = currencyCode,
-                            splits = splits,
-                            description = description.ifBlank { "مصروف شركة" },
-                            attachmentUri = attachmentUri,
-                            idempotencyKey = currentKey
-                        )
-                    }
-                    TransactionType.CASH_HANDOVER -> {
-                        require(selectedCompanyId.isNotBlank()) { "يرجى اختيار الشركة" }
-                        viewModel.repository.postCashHandover(
-                            companyId = selectedCompanyId,
-                            walletId = selectedWalletId,
-                            sourceType = handoverSource,
-                            amount = validAmt,
-                            currencyCode = currencyCode,
-                            accountantName = handoverRecipient,
-                            notes = description,
-                            idempotencyKey = currentKey
-                        )
-                    }
-                    TransactionType.REIMBURSEMENT -> {
-                        require(selectedCompanyId.isNotBlank()) { "يرجى اختيار الشركة" }
-                        viewModel.repository.postReimbursement(
-                            companyId = selectedCompanyId,
-                            personalWalletId = selectedWalletId,
-                            amount = validAmt,
-                            currencyCode = currencyCode,
-                            description = description,
-                            idempotencyKey = currentKey
-                        )
-                    }
-                    TransactionType.SALARY, TransactionType.BONUS -> {
-                        viewModel.repository.postSalaryOrBonus(
-                            personalWalletId = selectedWalletId,
-                            amount = validAmt,
-                            currencyCode = currencyCode,
-                            isBonus = selectedType == TransactionType.BONUS,
-                            description = description,
-                            fromCompanyId = if (salaryFromCompanyCustody) selectedCompanyId.takeIf { it.isNotBlank() } else null,
-                            fromCompanyWalletId = if (salaryFromCompanyCustody) selectedWalletId else null,
-                            fromCompanySourceType = if (salaryFromCompanyCustody) handoverSource else null,
-                            idempotencyKey = currentKey
-                        )
-                    }
-                    TransactionType.PERSONAL_INCOME -> {
-                        viewModel.repository.postPersonalIncome(
-                            walletId = selectedWalletId,
-                            amount = validAmt,
-                            currencyCode = currencyCode,
-                            categoryId = selectedCategoryId.takeIf { it.isNotBlank() },
-                            description = description,
-                            idempotencyKey = currentKey
-                        )
-                    }
-                    TransactionType.PERSONAL_EXPENSE -> {
-                        viewModel.repository.postPersonalExpense(
-                            walletId = selectedWalletId,
-                            amount = validAmt,
-                            currencyCode = currencyCode,
-                            categoryId = selectedCategoryId.takeIf { it.isNotBlank() },
-                            description = description,
-                            attachmentUri = attachmentUri,
-                            idempotencyKey = currentKey
-                        )
-                    }
-                    TransactionType.WALLET_TRANSFER -> {
-                        val transferOwner = if (selectedCompanyId.isNotBlank() && singleFundingSource != FundingSourceType.PERSONAL_CASH) {
-                            uiState.companies.firstOrNull { it.id == selectedCompanyId }?.ownerId ?: PERSONAL_OWNER_ID
-                        } else PERSONAL_OWNER_ID
-                        viewModel.repository.postWalletTransfer(
-                            ownerId = transferOwner,
-                            companyId = if (transferOwner == PERSONAL_OWNER_ID) null else selectedCompanyId,
-                            fundingSourceType = if (transferOwner == PERSONAL_OWNER_ID) FundingSourceType.PERSONAL_CASH else singleFundingSource,
-                            fromWalletId = selectedWalletId,
-                            toWalletId = destWalletId,
-                            amount = validAmt,
-                            currencyCode = currencyCode,
-                            description = description,
-                            idempotencyKey = currentKey
-                        )
-                    }
-                    TransactionType.FX_BUY, TransactionType.FX_SELL -> {
-                        val bought = fxBoughtAmount.toBigDecimalOrNull() ?: throw IllegalArgumentException("أدخل المبلغ المقابل للعملة المشتراة")
-                        viewModel.repository.postFxExchange(
-                            ownerId = PERSONAL_OWNER_ID,
-                            fromWalletId = selectedWalletId,
-                            toWalletId = destWalletId,
-                            soldAmount = validAmt,
-                            soldCurrency = currencyCode,
-                            boughtAmount = bought,
-                            boughtCurrency = fxBoughtCurrency,
-                            commissionInSold = fxCommission.toBigDecimalOrNull() ?: BigDecimal.ZERO,
-                            functionalCurrency = uiState.evalCurrency,
-                            functionalValue = if (currencyCode == uiState.evalCurrency) validAmt else bought,
-                            description = description,
-                            idempotencyKey = currentKey
-                        )
-                    }
-                    TransactionType.OPENING_BALANCE -> {
-                        val owner = if (selectedCompanyId.isNotBlank() && singleFundingSource != FundingSourceType.PERSONAL_CASH) {
-                            uiState.companies.firstOrNull { it.id == selectedCompanyId }?.ownerId ?: PERSONAL_OWNER_ID
-                        } else PERSONAL_OWNER_ID
-                        viewModel.repository.postOpeningBalance(
-                            ownerId = owner,
-                            companyId = if (owner == PERSONAL_OWNER_ID) null else selectedCompanyId,
-                            walletId = selectedWalletId,
-                            fundingSourceType = if (owner == PERSONAL_OWNER_ID) FundingSourceType.PERSONAL_CASH else singleFundingSource,
-                            amount = validAmt,
-                            currencyCode = currencyCode,
-                            description = description,
-                            idempotencyKey = currentKey
-                        )
-                    }
-                    else -> Unit
-                }
-                viewModel.securityManager.rememberLastEntryDefaults(
-                    companyId = selectedCompanyId.takeIf { it.isNotBlank() },
-                    walletId = selectedWalletId,
-                    currencyCode = currencyCode,
-                    categoryId = selectedCategoryId.takeIf { it.isNotBlank() }
-                )
-                viewModel.clearTransactionDraftImmediate()
-                withContext(Dispatchers.Main) {
+        val validAmt = amt ?: run {
+            isSaving = false
+            return
+        }
+        viewModel.runSafely(
+            successMsg = "تم حفظ وترحيل القيد المحاسبي بنجاح",
+            onResult = { res ->
+                isSaving = false
+                if (res.isSuccess) {
                     wasSubmittedSuccessfully = true
                     restoredFromDraft = false
                     autoDraftSavedVisible = false
@@ -978,12 +872,179 @@ fun QuickTransactionEntrySheet(
                     } else {
                         onDismiss()
                     }
-                }
-            } finally {
-                withContext(Dispatchers.Main) {
-                    isSaving = false
+                } else {
+                    val errMsg = res.exceptionOrNull()?.message.orEmpty()
+                    if (errMsg.startsWith(LedgerPostingService.SAVINGS_PROTECTION_PREFIX)) {
+                        savingsProtectionAddAnother = addAnother
+                        savingsProtectionMessage = errMsg.removePrefix(LedgerPostingService.SAVINGS_PROTECTION_PREFIX).trim()
+                    }
                 }
             }
+        ) {
+            when (selectedType) {
+                TransactionType.COMPANY_ADVANCE -> {
+                    require(selectedCompanyId.isNotBlank()) { "يرجى اختيار الشركة" }
+                    viewModel.repository.postCompanyAdvance(
+                        companyId = selectedCompanyId,
+                        walletId = selectedWalletId,
+                        amount = validAmt,
+                        currencyCode = currencyCode,
+                        description = description,
+                        attachmentUri = attachmentUri,
+                        idempotencyKey = currentKey
+                    )
+                }
+                TransactionType.CUSTOMER_COLLECTION -> {
+                    require(selectedCompanyId.isNotBlank()) { "يرجى اختيار الشركة" }
+                    viewModel.repository.postCustomerCollection(
+                        companyId = selectedCompanyId,
+                        customerId = selectedCustomerId,
+                        customerNameFallback = customerManualName.ifBlank { "زبون نقدي" },
+                        customerPhoneFallback = customerManualPhone,
+                        customerAccountNumberFallback = "",
+                        walletId = selectedWalletId,
+                        amount = validAmt,
+                        currencyCode = currencyCode,
+                        description = description,
+                        attachmentUri = attachmentUri,
+                        idempotencyKey = currentKey
+                    )
+                }
+                TransactionType.COMPANY_EXPENSE -> {
+                    require(selectedCompanyId.isNotBlank()) { "يرجى اختيار الشركة" }
+                    val comp = uiState.companies.firstOrNull { it.id == selectedCompanyId }
+                        ?: throw IllegalArgumentException("يرجى اختيار الشركة")
+                    val splits = buildCompanyExpenseSplits(comp, validAmt)
+                    viewModel.repository.postCompanyExpense(
+                        companyId = selectedCompanyId,
+                        expenseCategory = description.ifBlank { "مصروف شركة" },
+                        totalAmount = validAmt,
+                        currencyCode = currencyCode,
+                        splits = splits,
+                        description = description.ifBlank { "مصروف شركة" },
+                        attachmentUri = attachmentUri,
+                        idempotencyKey = currentKey,
+                        allowAutoReleaseSavings = allowAutoReleaseSavings
+                    )
+                }
+                TransactionType.CASH_HANDOVER -> {
+                    require(selectedCompanyId.isNotBlank()) { "يرجى اختيار الشركة" }
+                    viewModel.repository.postCashHandover(
+                        companyId = selectedCompanyId,
+                        walletId = selectedWalletId,
+                        sourceType = handoverSource,
+                        amount = validAmt,
+                        currencyCode = currencyCode,
+                        accountantName = handoverRecipient,
+                        notes = description,
+                        idempotencyKey = currentKey
+                    )
+                }
+                TransactionType.REIMBURSEMENT -> {
+                    require(selectedCompanyId.isNotBlank()) { "يرجى اختيار الشركة" }
+                    viewModel.repository.postReimbursement(
+                        companyId = selectedCompanyId,
+                        personalWalletId = selectedWalletId,
+                        amount = validAmt,
+                        currencyCode = currencyCode,
+                        description = description,
+                        idempotencyKey = currentKey
+                    )
+                }
+                TransactionType.SALARY, TransactionType.BONUS -> {
+                    viewModel.repository.postSalaryOrBonus(
+                        personalWalletId = selectedWalletId,
+                        amount = validAmt,
+                        currencyCode = currencyCode,
+                        isBonus = selectedType == TransactionType.BONUS,
+                        description = description,
+                        fromCompanyId = if (salaryFromCompanyCustody) selectedCompanyId.takeIf { it.isNotBlank() } else null,
+                        fromCompanyWalletId = if (salaryFromCompanyCustody) selectedWalletId else null,
+                        fromCompanySourceType = if (salaryFromCompanyCustody) handoverSource else null,
+                        idempotencyKey = currentKey
+                    )
+                }
+                TransactionType.PERSONAL_INCOME -> {
+                    viewModel.repository.postPersonalIncome(
+                        walletId = selectedWalletId,
+                        amount = validAmt,
+                        currencyCode = currencyCode,
+                        categoryId = selectedCategoryId.takeIf { it.isNotBlank() },
+                        description = description,
+                        idempotencyKey = currentKey
+                    )
+                }
+                TransactionType.PERSONAL_EXPENSE -> {
+                    viewModel.repository.postPersonalExpense(
+                        walletId = selectedWalletId,
+                        amount = validAmt,
+                        currencyCode = currencyCode,
+                        categoryId = selectedCategoryId.takeIf { it.isNotBlank() },
+                        description = description,
+                        attachmentUri = attachmentUri,
+                        idempotencyKey = currentKey,
+                        allowAutoReleaseSavings = allowAutoReleaseSavings
+                    )
+                }
+                TransactionType.WALLET_TRANSFER -> {
+                    val transferOwner = if (selectedCompanyId.isNotBlank() && singleFundingSource != FundingSourceType.PERSONAL_CASH) {
+                        uiState.companies.firstOrNull { it.id == selectedCompanyId }?.ownerId ?: PERSONAL_OWNER_ID
+                    } else PERSONAL_OWNER_ID
+                    viewModel.repository.postWalletTransfer(
+                        ownerId = transferOwner,
+                        companyId = if (transferOwner == PERSONAL_OWNER_ID) null else selectedCompanyId,
+                        fundingSourceType = if (transferOwner == PERSONAL_OWNER_ID) FundingSourceType.PERSONAL_CASH else singleFundingSource,
+                        fromWalletId = selectedWalletId,
+                        toWalletId = destWalletId,
+                        amount = validAmt,
+                        currencyCode = currencyCode,
+                        description = description,
+                        idempotencyKey = currentKey
+                    )
+                }
+                TransactionType.FX_BUY, TransactionType.FX_SELL -> {
+                    val bought = fxBoughtAmount.toBigDecimalOrNull() ?: throw IllegalArgumentException("أدخل المبلغ المقابل للعملة المستلمة")
+                    viewModel.repository.postFxExchange(
+                        ownerId = PERSONAL_OWNER_ID,
+                        fromWalletId = selectedWalletId,
+                        toWalletId = destWalletId,
+                        soldAmount = validAmt,
+                        soldCurrency = currencyCode,
+                        boughtAmount = bought,
+                        boughtCurrency = fxBoughtCurrency,
+                        commissionInSold = fxCommission.toBigDecimalOrNull() ?: BigDecimal.ZERO,
+                        functionalCurrency = uiState.evalCurrency,
+                        functionalValue = null,
+                        isBuy = selectedType == TransactionType.FX_BUY,
+                        description = description,
+                        idempotencyKey = currentKey,
+                        allowAutoReleaseSavings = allowAutoReleaseSavings
+                    )
+                }
+                TransactionType.OPENING_BALANCE -> {
+                    val owner = if (selectedCompanyId.isNotBlank() && singleFundingSource != FundingSourceType.PERSONAL_CASH) {
+                        uiState.companies.firstOrNull { it.id == selectedCompanyId }?.ownerId ?: PERSONAL_OWNER_ID
+                    } else PERSONAL_OWNER_ID
+                    viewModel.repository.postOpeningBalance(
+                        ownerId = owner,
+                        companyId = if (owner == PERSONAL_OWNER_ID) null else selectedCompanyId,
+                        walletId = selectedWalletId,
+                        fundingSourceType = if (owner == PERSONAL_OWNER_ID) FundingSourceType.PERSONAL_CASH else singleFundingSource,
+                        amount = validAmt,
+                        currencyCode = currencyCode,
+                        description = description,
+                        idempotencyKey = currentKey
+                    )
+                }
+                else -> Unit
+            }
+            viewModel.securityManager.rememberLastEntryDefaults(
+                companyId = selectedCompanyId.takeIf { it.isNotBlank() },
+                walletId = selectedWalletId,
+                currencyCode = currencyCode,
+                categoryId = selectedCategoryId.takeIf { it.isNotBlank() }
+            )
+            viewModel.clearTransactionDraftImmediate()
         }
     }
 
@@ -1216,7 +1277,7 @@ fun QuickTransactionEntrySheet(
             AmountFieldWithCalculator(
                 value = amountText,
                 onValueChange = { amountText = it },
-                label = if (selectedType == TransactionType.FX_BUY) "المبلغ المباع" else "المبلغ",
+                label = if (isFxType) "المبلغ المدفوع / المباع" else "المبلغ",
                 currencyCode = currencyCode,
                 testTag = "entry_amount_input"
             )
@@ -1225,10 +1286,10 @@ fun QuickTransactionEntrySheet(
             val walletsForCurrency = uiState.wallets.filter {
                 it.wallet.defaultCurrencyCode.equals(currencyCode, ignoreCase = true)
             }
-            val destTargetCurrency = if (selectedType == TransactionType.FX_BUY) fxBoughtCurrency else currencyCode
+            val destTargetCurrency = if (isFxType) fxBoughtCurrency else currencyCode
             val destWalletsForCurrency = uiState.wallets.filter {
                 it.wallet.defaultCurrencyCode.equals(destTargetCurrency, ignoreCase = true) &&
-                    (selectedType == TransactionType.FX_BUY || it.wallet.id != selectedWalletId)
+                    (isFxType || it.wallet.id != selectedWalletId)
             }
 
             // Keep source wallet synced if wallets list changes (e.g. after 1-tap wallet creation)
@@ -1241,9 +1302,14 @@ fun QuickTransactionEntrySheet(
                         it.wallet.defaultCurrencyCode.equals(currencyCode, true)
                     }?.wallet?.id.orEmpty()
                 }
+                val firstCurWallet = uiState.wallets.firstOrNull { it.wallet.defaultCurrencyCode.equals(currencyCode, true) }?.wallet?.id.orEmpty()
+                if (walletsForCurrency.none { it.wallet.id == advSplitWalletId }) advSplitWalletId = firstCurWallet
+                if (walletsForCurrency.none { it.wallet.id == colSplitWalletId }) colSplitWalletId = firstCurWallet
+                if (walletsForCurrency.none { it.wallet.id == personalSplitWalletId }) personalSplitWalletId = firstCurWallet
+                if (walletsForCurrency.none { it.wallet.id == otherCompanySplitWalletId }) otherCompanySplitWalletId = firstCurWallet
             }
             LaunchedEffect(uiState.wallets, destTargetCurrency, selectedWalletId, selectedType) {
-                if (selectedType == TransactionType.WALLET_TRANSFER || selectedType == TransactionType.FX_BUY) {
+                if (selectedType == TransactionType.WALLET_TRANSFER || isFxType) {
                     val validDest = destWalletsForCurrency.any { it.wallet.id == destWalletId }
                     if (!validDest) {
                         destWalletId = destWalletsForCurrency.firstOrNull()?.wallet?.id.orEmpty()
@@ -1260,7 +1326,7 @@ fun QuickTransactionEntrySheet(
                     selectedWalletId = uiState.wallets.firstOrNull {
                         it.wallet.defaultCurrencyCode.equals(newCur, true)
                     }?.wallet?.id.orEmpty()
-                    if (selectedType == TransactionType.FX_BUY && fxBoughtCurrency.equals(newCur, true)) {
+                    if (isFxType && fxBoughtCurrency.equals(newCur, true)) {
                         fxBoughtCurrency = uiState.currencies.firstOrNull { !it.code.equals(newCur, true) }?.code ?: "USD"
                     }
                 }
@@ -1352,8 +1418,8 @@ fun QuickTransactionEntrySheet(
                 }
             }
 
-            if (selectedType == TransactionType.FX_BUY) {
-                Text("العملة المشتراة", style = MaterialTheme.typography.labelLarge)
+            if (isFxType) {
+                Text(if (selectedType == TransactionType.FX_BUY) "العملة المشتراة" else "العملة المستلمة مقابل البيع", style = MaterialTheme.typography.labelLarge)
                 ChipSelectorRow(
                     items = uiState.currencies.filter { !it.code.equals(currencyCode, true) }.map { it.code to "${it.code} (${it.symbol})" },
                     selectedKey = fxBoughtCurrency,
@@ -1363,9 +1429,9 @@ fun QuickTransactionEntrySheet(
                 AmountFieldWithCalculator(fxCommission, { fxCommission = it }, "عمولة الصرافة (اختياري)", currencyCode, testTag = "fx_comm_input")
             }
 
-            if (selectedType == TransactionType.WALLET_TRANSFER || selectedType == TransactionType.FX_BUY) {
+            if (selectedType == TransactionType.WALLET_TRANSFER || isFxType) {
                 Text(
-                    text = if (selectedType == TransactionType.FX_BUY) "المحفظة المستلمة (بعملة $fxBoughtCurrency فقط)"
+                    text = if (isFxType) "المحفظة المستلمة (بعملة $fxBoughtCurrency فقط)"
                     else "المحفظة المستلمة (بعملة $currencyCode فقط)",
                     style = MaterialTheme.typography.labelLarge
                 )
@@ -1377,7 +1443,7 @@ fun QuickTransactionEntrySheet(
                     ) {
                         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
-                                text = if (selectedType == TransactionType.FX_BUY) {
+                                text = if (isFxType) {
                                     "لا توجد محفظة مخصّصة لعملة $fxBoughtCurrency لاستلام المبلغ المحوّل."
                                 } else {
                                     "تحتاج لمحفظة ثانية بنفس العملة ($currencyCode) لإتمام التحويل."
@@ -1388,7 +1454,7 @@ fun QuickTransactionEntrySheet(
                                 onClick = {
                                     viewModel.runSafely("تم إنشاء محفظة بعملة $destTargetCurrency") {
                                         val created = viewModel.repository.createWallet(
-                                            name = if (selectedType == TransactionType.FX_BUY) "صندوق $destTargetCurrency" else "صندوق $destTargetCurrency (2)",
+                                            name = if (isFxType) "صندوق $destTargetCurrency" else "صندوق $destTargetCurrency (2)",
                                             type = WalletType.POCKET_CASH,
                                             accessMode = WalletAccessMode.SHARED,
                                             defaultCurrency = destTargetCurrency,
@@ -1472,6 +1538,9 @@ fun QuickTransactionEntrySheet(
             }
 
             if (selectedType == TransactionType.COMPANY_EXPENSE) {
+                val activeComp = uiState.companies.firstOrNull { it.id == selectedCompanyId }
+                val otherCompanies = uiState.companies.filter { it.id != selectedCompanyId }
+                val fmtAvail = { v: BigDecimal -> MoneyFormatter.format(v, currencyCode, uiState.prefs.useArabicDigits) }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -1485,24 +1554,94 @@ fun QuickTransactionEntrySheet(
                     }
                 }
                 if (!useMultiSource) {
+                    val singleOptions = buildList {
+                        add(FundingSourceType.COMPANY_ADVANCE.name to "من السلفة")
+                        add(FundingSourceType.CUSTOMER_COLLECTION.name to "من المقبوضات")
+                        add(FundingSourceType.PERSONAL_CASH.name to "من المال الشخصي")
+                        if (otherCompanies.isNotEmpty()) {
+                            add(FundingSourceType.OTHER_COMPANY_EXCEPTION.name to "تمويل من شركة أخرى")
+                        }
+                    }
                     ChipSelectorRow(
-                        items = listOf(
-                            FundingSourceType.COMPANY_ADVANCE.name to "من السلفة",
-                            FundingSourceType.CUSTOMER_COLLECTION.name to "من المقبوضات",
-                            FundingSourceType.PERSONAL_CASH.name to "من المال الشخصي"
-                        ),
+                        items = singleOptions,
                         selectedKey = singleFundingSource.name,
                         onSelect = { singleFundingSource = FundingSourceType.valueOf(it) }
                     )
+                    if (singleFundingSource == FundingSourceType.OTHER_COMPANY_EXCEPTION && otherCompanies.isNotEmpty()) {
+                        if (otherCompanies.none { it.id == otherCompanyLenderId }) {
+                            otherCompanyLenderId = otherCompanies.first().id
+                        }
+                        Text("الشركة المموّلة:", style = MaterialTheme.typography.labelMedium)
+                        ChipSelectorRow(
+                            items = otherCompanies.map { it.id to it.name },
+                            selectedKey = otherCompanyLenderId,
+                            onSelect = { otherCompanyLenderId = it }
+                        )
+                        ChipSelectorRow(
+                            items = listOf(
+                                FundingSourceType.COMPANY_ADVANCE.name to "من سلفة الشركة الممولة",
+                                FundingSourceType.CUSTOMER_COLLECTION.name to "من مقبوضات الشركة الممولة"
+                            ),
+                            selectedKey = otherCompanyLenderSource.name,
+                            onSelect = { otherCompanyLenderSource = FundingSourceType.valueOf(it) }
+                        )
+                    }
+                    if (activeComp != null && selectedWalletId.isNotBlank()) {
+                        val effOwner = when (singleFundingSource) {
+                            FundingSourceType.PERSONAL_CASH -> PERSONAL_OWNER_ID
+                            FundingSourceType.OTHER_COMPANY_EXCEPTION -> otherCompanies.firstOrNull { it.id == otherCompanyLenderId }?.ownerId ?: activeComp.ownerId
+                            else -> activeComp.ownerId
+                        }
+                        val effSource = if (singleFundingSource == FundingSourceType.OTHER_COMPANY_EXCEPTION) otherCompanyLenderSource else singleFundingSource
+                        val availBal = uiState.getSourceBalance(selectedWalletId, effOwner, effSource, currencyCode)
+                        Text(
+                            text = "المتاح حالياً في هذا المصدر والمحفظة: ${fmtAvail(availBal)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (availBal > BigDecimal.ZERO) LocalHesabatiColors.current.income else LocalHesabatiColors.current.warning
+                        )
+                    }
                 } else {
                     HesabatiCard {
-                        Text("وزّع إجمالي المصروف على المصادر المتاحة:", style = MaterialTheme.typography.labelMedium)
+                        Text("وزّع إجمالي المصروف على المصادر والمحافظ المستقلة:", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                         Spacer(Modifier.height(6.dp))
-                        AmountFieldWithCalculator(splitFromAdvance, { splitFromAdvance = it }, "من السلفة", currencyCode, testTag = "split_advance_input")
+                        val advAvail = activeComp?.let { uiState.getSourceBalance(advSplitWalletId.ifBlank { selectedWalletId }, it.ownerId, FundingSourceType.COMPANY_ADVANCE, currencyCode) } ?: BigDecimal.ZERO
+                        AmountFieldWithCalculator(splitFromAdvance, { splitFromAdvance = it }, "من السلفة (المتاح: ${fmtAvail(advAvail)})", currencyCode, testTag = "split_advance_input")
+                        if (walletsForCurrency.size > 1) {
+                            ChipSelectorRow(walletsForCurrency.map { it.wallet.id to "محفظة السلفة: ${it.wallet.name}" }, advSplitWalletId.ifBlank { selectedWalletId }, { advSplitWalletId = it })
+                        }
                         Spacer(Modifier.height(6.dp))
-                        AmountFieldWithCalculator(splitFromCollection, { splitFromCollection = it }, "من مقبوضات الزبائن", currencyCode, testTag = "split_collection_input")
+                        val colAvail = activeComp?.let { uiState.getSourceBalance(colSplitWalletId.ifBlank { selectedWalletId }, it.ownerId, FundingSourceType.CUSTOMER_COLLECTION, currencyCode) } ?: BigDecimal.ZERO
+                        AmountFieldWithCalculator(splitFromCollection, { splitFromCollection = it }, "من مقبوضات الزبائن (المتاح: ${fmtAvail(colAvail)})", currencyCode, testTag = "split_collection_input")
+                        if (walletsForCurrency.size > 1) {
+                            ChipSelectorRow(walletsForCurrency.map { it.wallet.id to "محفظة المقبوضات: ${it.wallet.name}" }, colSplitWalletId.ifBlank { selectedWalletId }, { colSplitWalletId = it })
+                        }
                         Spacer(Modifier.height(6.dp))
-                        AmountFieldWithCalculator(splitFromPersonal, { splitFromPersonal = it }, "من المال الشخصي", currencyCode, testTag = "split_personal_input")
+                        val persAvail = uiState.getSourceBalance(personalSplitWalletId.ifBlank { selectedWalletId }, PERSONAL_OWNER_ID, FundingSourceType.PERSONAL_CASH, currencyCode)
+                        AmountFieldWithCalculator(splitFromPersonal, { splitFromPersonal = it }, "من المال الشخصي (المتاح: ${fmtAvail(persAvail)})", currencyCode, testTag = "split_personal_input")
+                        if (walletsForCurrency.size > 1) {
+                            ChipSelectorRow(walletsForCurrency.map { it.wallet.id to "محفظة الشخصي: ${it.wallet.name}" }, personalSplitWalletId.ifBlank { selectedWalletId }, { personalSplitWalletId = it })
+                        }
+                        if (otherCompanies.isNotEmpty()) {
+                            if (otherCompanies.none { it.id == otherCompanyLenderId }) {
+                                otherCompanyLenderId = otherCompanies.first().id
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            HorizontalDivider()
+                            Spacer(Modifier.height(6.dp))
+                            Text("تمويل استثنائي من شركة أخرى (اختياري):", style = MaterialTheme.typography.labelSmall, color = LocalHesabatiColors.current.warning)
+                            ChipSelectorRow(otherCompanies.map { it.id to it.name }, otherCompanyLenderId, { otherCompanyLenderId = it })
+                            ChipSelectorRow(
+                                listOf(FundingSourceType.COMPANY_ADVANCE.name to "من سلفة المموّلة", FundingSourceType.CUSTOMER_COLLECTION.name to "من مقبوضات المموّلة"),
+                                otherCompanyLenderSource.name,
+                                { otherCompanyLenderSource = FundingSourceType.valueOf(it) }
+                            )
+                            val lenderOwnerId = otherCompanies.firstOrNull { it.id == otherCompanyLenderId }?.ownerId.orEmpty()
+                            val icAvail = uiState.getSourceBalance(otherCompanySplitWalletId.ifBlank { selectedWalletId }, lenderOwnerId, otherCompanyLenderSource, currencyCode)
+                            AmountFieldWithCalculator(splitFromOtherCompany, { splitFromOtherCompany = it }, "من شركة أخرى (المتاح: ${fmtAvail(icAvail)})", currencyCode, testTag = "split_intercompany_input")
+                            if (walletsForCurrency.size > 1) {
+                                ChipSelectorRow(walletsForCurrency.map { it.wallet.id to "محفظة المموّلة: ${it.wallet.name}" }, otherCompanySplitWalletId.ifBlank { selectedWalletId }, { otherCompanySplitWalletId = it })
+                            }
+                        }
                     }
                 }
             }
@@ -1689,13 +1828,54 @@ fun QuickTransactionEntrySheet(
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.weight(1.25f).height(52.dp).testTag("entry_save_button")
                 ) {
-                    Icon(Icons.Filled.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(if (isEditMode) "حفظ التعديل" else "حفظ وترحيل", fontWeight = FontWeight.Bold)
+                    if (isSaving) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("جاري الحفظ...", fontWeight = FontWeight.Bold)
+                    } else {
+                        Icon(Icons.Filled.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (isEditMode) "حفظ التعديل" else "حفظ وترحيل", fontWeight = FontWeight.Bold)
+                    }
                 }
             }
             Spacer(Modifier.height(24.dp))
         }
+    }
+
+    savingsProtectionMessage?.let { msg ->
+        AlertDialog(
+            onDismissRequest = { savingsProtectionMessage = null },
+            icon = { Icon(Icons.Filled.Savings, contentDescription = null, tint = LocalHesabatiColors.current.warning) },
+            title = { Text("حماية أموال المدخرات المخصصة") },
+            text = {
+                Text(
+                    "$msg\n\nهل تريد تحرير الجزء الناقص تلقائياً من أهداف الادخار وإتمام العملية ضمن نفس المعاملة الذرّية؟",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val addMore = savingsProtectionAddAnother
+                        savingsProtectionMessage = null
+                        submit(addAnother = addMore, allowAutoReleaseSavings = true)
+                    },
+                    modifier = Modifier.testTag("confirm_savings_release_button")
+                ) {
+                    Text("تحرير من المدخرات وإتمام العملية")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { savingsProtectionMessage = null }) {
+                    Text("إلغاء وتعديل المبلغ")
+                }
+            }
+        )
     }
 
     if (showExitGuardDialog) {

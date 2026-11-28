@@ -40,17 +40,24 @@ import com.example.hesabati.viewmodel.HesabatiViewModel
 class MainActivity : FragmentActivity() {
 
     private var backgroundedAtMs: Long = 0L
-
-    private val viewModel: HesabatiViewModel by viewModels {
-        val app = application as HesabatiApplication
-        HesabatiViewModel.Factory(app.repository, app.securityManager, app.backupEngine)
-    }
+    private var activeViewModel: HesabatiViewModel? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
+        val app = application as HesabatiApplication
+
         setContent {
+            val dbGeneration by app.databaseGeneration.collectAsStateWithLifecycle()
+            val viewModel = remember(dbGeneration) {
+                androidx.lifecycle.ViewModelProvider(
+                    this@MainActivity,
+                    HesabatiViewModel.Factory(app.repository, app.securityManager, app.backupEngine)
+                )["hesabati_vm_gen_$dbGeneration", HesabatiViewModel::class.java].also {
+                    activeViewModel = it
+                }
+            }
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
 
             // Dynamically apply FLAG_SECURE based on user's security preference
@@ -142,12 +149,13 @@ class MainActivity : FragmentActivity() {
 
     override fun onResume() {
         super.onResume()
-        val state = viewModel.uiState.value
+        val vm = activeViewModel ?: return
+        val state = vm.uiState.value
         if (state.prefs.pinEnabled && backgroundedAtMs > 0L) {
             val elapsedMs = System.currentTimeMillis() - backgroundedAtMs
             val thresholdMs = state.prefs.autoLockMinutes * 60_000L
             if (elapsedMs >= thresholdMs) {
-                viewModel.lockSession()
+                vm.lockSession()
             }
         }
     }

@@ -20,7 +20,11 @@ import java.util.UUID
 
 @Entity(
     tableName = "advances",
-    indices = [Index("companyId"), Index("transactionId", unique = true)]
+    indices = [
+        Index("companyId"),
+        Index("transactionId", unique = true),
+        Index(value = ["companyId", "currencyCode", "receivedAtEpochMs"])
+    ]
 )
 data class AdvanceEntity(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
@@ -47,7 +51,13 @@ data class AdvanceEntity(
 
 @Entity(
     tableName = "collections",
-    indices = [Index("companyId"), Index("customerId"), Index("transactionId", unique = true), Index("collectedAtEpochMs")]
+    indices = [
+        Index("companyId"),
+        Index("customerId"),
+        Index("transactionId", unique = true),
+        Index("collectedAtEpochMs"),
+        Index(value = ["companyId", "currencyCode", "collectedAtEpochMs"])
+    ]
 )
 data class CollectionEntity(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
@@ -103,7 +113,12 @@ data class CompanyExpenseEntity(
     foreignKeys = [
         ForeignKey(entity = CompanyExpenseEntity::class, parentColumns = ["id"], childColumns = ["companyExpenseId"], onDelete = ForeignKey.CASCADE)
     ],
-    indices = [Index("companyExpenseId"), Index("advanceId"), Index("collectionId")]
+    indices = [
+        Index("companyExpenseId"),
+        Index("advanceId"),
+        Index("collectionId"),
+        Index(value = ["sourceType", "companyExpenseId"])
+    ]
 )
 data class ExpenseFundingSplitEntity(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
@@ -116,11 +131,89 @@ data class ExpenseFundingSplitEntity(
     val otherCompanyId: String? = null,
     val amount: BigDecimal,
     val approvedAmount: BigDecimal = BigDecimal.ZERO,
-    val reimbursedAmount: BigDecimal = BigDecimal.ZERO
+    val reimbursedAmount: BigDecimal = BigDecimal.ZERO,
+    val rejectedAmount: BigDecimal = BigDecimal.ZERO
 ) {
+    /** Pending accountant approval (independent of cash reimbursement for personal-funded splits). */
+    val pendingApprovalAmount: BigDecimal
+        get() = amount.subtract(approvedAmount).subtract(rejectedAmount).max(BigDecimal.ZERO)
+
+    /** Remaining cash to reimburse for personally funded expenses (independent of accounting approval). */
+    val remainingToReimburse: BigDecimal
+        get() = if (sourceType == FundingSourceType.PERSONAL_CASH) {
+            amount.subtract(reimbursedAmount).subtract(rejectedAmount).max(BigDecimal.ZERO)
+        } else BigDecimal.ZERO
+
+    /** Pending settlement approval amount (never double-subtracts approved + reimbursed). */
     val pendingSettlementAmount: BigDecimal
-        get() = amount.subtract(approvedAmount).subtract(reimbursedAmount).max(BigDecimal.ZERO)
+        get() = pendingApprovalAmount
 }
+
+/**
+ * Full operational tracking for documented intercompany exception financing (OTHER_COMPANY_EXCEPTION).
+ */
+@Entity(
+    tableName = "intercompany_financings",
+    indices = [
+        Index("transactionId"),
+        Index("lenderCompanyId"),
+        Index("borrowerCompanyId"),
+        Index("expenseId"),
+        Index("expenseSplitId")
+    ]
+)
+data class IntercompanyFinancingEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val transactionId: String,
+    val expenseId: String? = null,
+    val expenseSplitId: String? = null,
+    val lenderCompanyId: String,
+    val borrowerCompanyId: String,
+    val lenderOwnerId: String,
+    val borrowerOwnerId: String,
+    val walletId: String,
+    val sourceType: FundingSourceType,
+    val advanceId: String? = null,
+    val collectionId: String? = null,
+    val amount: BigDecimal,
+    val currencyCode: String,
+    val approvedAmount: BigDecimal = BigDecimal.ZERO,
+    val settledAmount: BigDecimal = BigDecimal.ZERO,
+    val isReversed: Boolean = false,
+    val notes: String = "",
+    val createdAtEpochMs: Long = System.currentTimeMillis()
+) {
+    val remainingToSettle: BigDecimal
+        get() = if (isReversed) BigDecimal.ZERO else amount.subtract(settledAmount).max(BigDecimal.ZERO)
+
+    val remainingToApprove: BigDecimal
+        get() = if (isReversed) BigDecimal.ZERO else amount.subtract(approvedAmount).max(BigDecimal.ZERO)
+}
+
+@Entity(
+    tableName = "intercompany_settlements",
+    foreignKeys = [
+        ForeignKey(entity = IntercompanyFinancingEntity::class, parentColumns = ["id"], childColumns = ["financingId"], onDelete = ForeignKey.RESTRICT)
+    ],
+    indices = [
+        Index("financingId"),
+        Index("settlementTransactionId", unique = true)
+    ]
+)
+data class IntercompanySettlementEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val financingId: String,
+    val settlementTransactionId: String,
+    val debtorWalletId: String,
+    val creditorWalletId: String,
+    val debtorSourceType: FundingSourceType,
+    val creditorSourceType: FundingSourceType,
+    val amount: BigDecimal,
+    val currencyCode: String,
+    val isReversed: Boolean = false,
+    val notes: String = "",
+    val settledAtEpochMs: Long = System.currentTimeMillis()
+)
 
 @Entity(
     tableName = "handovers",
@@ -160,7 +253,7 @@ data class HandoverAllocationEntity(
 
 @Entity(
     tableName = "settlements",
-    indices = [Index("companyId"), Index("approvalDateEpochMs")]
+    indices = [Index("companyId"), Index("approvalDateEpochMs"), Index("transactionId")]
 )
 data class SettlementEntity(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
@@ -175,6 +268,7 @@ data class SettlementEntity(
     val notes: String = "",
     val rejectionReason: String = "",
     val approvalDateEpochMs: Long,
+    val isReversed: Boolean = false,
     val recordedAtEpochMs: Long = System.currentTimeMillis()
 )
 
@@ -298,7 +392,7 @@ data class ProjectEntity(
 
 @Entity(
     tableName = "gold_lots",
-    indices = [Index("acquiredAtEpochMs")]
+    indices = [Index("acquiredAtEpochMs"), Index("transactionId", unique = true)]
 )
 data class GoldLotEntity(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
@@ -309,17 +403,22 @@ data class GoldLotEntity(
     val originalGrossWeightGrams: BigDecimal,
     val remainingGrossWeightGrams: BigDecimal,
     val nonGoldWeightGrams: BigDecimal = BigDecimal.ZERO,
+    val remainingNonGoldWeightGrams: BigDecimal = nonGoldWeightGrams,
     val purchasePrice: BigDecimal,
     val craftingFee: BigDecimal = BigDecimal.ZERO,
     val commission: BigDecimal = BigDecimal.ZERO,
+    val remainingBookCost: BigDecimal = purchasePrice.add(craftingFee).add(commission),
     val currencyCode: String,
     val storageLocation: String = "",
     val isDivisible: Boolean = true,
+    val isReversed: Boolean = false,
     val notes: String = "",
     val attachmentUri: String? = null,
     val acquiredAtEpochMs: Long
 ) {
     val totalAcquisitionCost: BigDecimal get() = purchasePrice.add(craftingFee).add(commission)
+    val originalNetGoldWeightGrams: BigDecimal get() = originalGrossWeightGrams.subtract(nonGoldWeightGrams).max(BigDecimal.ZERO)
+    val remainingNetGoldWeightGrams: BigDecimal get() = remainingGrossWeightGrams.subtract(remainingNonGoldWeightGrams).max(BigDecimal.ZERO)
 }
 
 @Entity(
@@ -331,11 +430,17 @@ data class GoldDisposalEntity(
     val transactionId: String,
     val goldLotId: String,
     val method: GoldDisposalMethod,
+    val karat: BigDecimal = BigDecimal(24),
     val soldGrossWeightGrams: BigDecimal,
+    val soldNonGoldWeightGrams: BigDecimal = BigDecimal.ZERO,
+    val soldNetGoldWeightGrams: BigDecimal = soldGrossWeightGrams,
     val allocatedCostBasis: BigDecimal,
     val saleProceeds: BigDecimal,
     val realizedProfitLoss: BigDecimal,
     val currencyCode: String,
+    val acquisitionCurrencyCode: String = currencyCode,
+    val fxRateUsed: BigDecimal? = null,
+    val isReversed: Boolean = false,
     val soldAtEpochMs: Long
 )
 
@@ -353,7 +458,7 @@ data class GoldPriceEntity(
 
 @Entity(
     tableName = "debts",
-    indices = [Index("direction"), Index("status"), Index("dueDateEpochMs")]
+    indices = [Index("direction"), Index("status"), Index("dueDateEpochMs"), Index("transactionId")]
 )
 data class DebtEntity(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
@@ -368,6 +473,7 @@ data class DebtEntity(
     val installmentCount: Int = 1,
     val dueDateEpochMs: Long? = null,
     val status: DebtStatus = DebtStatus.ACTIVE,
+    val isReversed: Boolean = false,
     val notes: String = "",
     val createdAtEpochMs: Long = System.currentTimeMillis(),
     val documentNumber: String = "",
@@ -379,7 +485,7 @@ data class DebtEntity(
     val proofConfirmedAtEpochMs: Long? = null,
     val proofConfirmationNote: String = ""
 ) {
-    val remainingAmount: BigDecimal get() = originalAmount.subtract(paidAmount).max(BigDecimal.ZERO)
+    val remainingAmount: BigDecimal get() = if (isReversed) BigDecimal.ZERO else originalAmount.subtract(paidAmount).max(BigDecimal.ZERO)
 }
 
 @Entity(
@@ -387,7 +493,7 @@ data class DebtEntity(
     foreignKeys = [
         ForeignKey(entity = DebtEntity::class, parentColumns = ["id"], childColumns = ["debtId"], onDelete = ForeignKey.CASCADE)
     ],
-    indices = [Index("debtId")]
+    indices = [Index("debtId"), Index(value = ["transactionId"], unique = true)]
 )
 data class DebtPaymentEntity(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
@@ -396,6 +502,7 @@ data class DebtPaymentEntity(
     val principalPaid: BigDecimal,
     val interestOrFeePaid: BigDecimal = BigDecimal.ZERO,
     val currencyCode: String,
+    val isReversed: Boolean = false,
     val paidAtEpochMs: Long,
     val note: String = ""
 )

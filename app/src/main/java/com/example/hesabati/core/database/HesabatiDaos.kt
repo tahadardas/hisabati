@@ -16,6 +16,9 @@ interface CoreAdminDao {
     @Query("SELECT * FROM owners WHERE isActive = 1")
     fun observeOwners(): Flow<List<OwnerEntity>>
 
+    @Query("SELECT * FROM owners")
+    suspend fun getAllOwners(): List<OwnerEntity>
+
     @Query("SELECT * FROM owners WHERE id = :id")
     suspend fun getOwner(id: String): OwnerEntity?
 
@@ -42,6 +45,9 @@ interface CoreAdminDao {
 
     @Query("SELECT * FROM fiscal_years ORDER BY startDateEpochMs DESC")
     fun observeFiscalYears(): Flow<List<FiscalYearEntity>>
+
+    @Query("SELECT * FROM fiscal_years ORDER BY startDateEpochMs DESC")
+    suspend fun getAllFiscalYears(): List<FiscalYearEntity>
 
     @Query("SELECT * FROM fiscal_years WHERE status = 'OPEN' ORDER BY startDateEpochMs DESC LIMIT 1")
     suspend fun getOpenFiscalYear(): FiscalYearEntity?
@@ -96,6 +102,9 @@ interface CoreAdminDao {
 
     @Query("SELECT * FROM wallet_allowed_owners")
     fun observeWalletAllowedOwners(): Flow<List<WalletAllowedOwnerEntity>>
+
+    @Query("SELECT * FROM wallet_allowed_owners")
+    suspend fun getAllWalletAllowedOwners(): List<WalletAllowedOwnerEntity>
 
     @Query("SELECT ownerId FROM wallet_allowed_owners WHERE walletId = :walletId")
     suspend fun getAllowedOwnerIds(walletId: String): List<String>
@@ -179,6 +188,134 @@ interface LedgerDao {
 
     @Query("SELECT * FROM reversal_links WHERE originalTransactionId = :txId LIMIT 1")
     suspend fun getReversalForTransaction(txId: String): ReversalLinkEntity?
+
+    @Query("SELECT * FROM reversal_links")
+    suspend fun getAllReversalLinksOnce(): List<ReversalLinkEntity>
+
+    // Operation-level idempotency ledger
+    @Query("SELECT * FROM operation_executions WHERE operationKey = :operationKey LIMIT 1")
+    suspend fun findOperationByKey(operationKey: String): OperationExecutionEntity?
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertOperationExecution(execution: OperationExecutionEntity)
+
+    @Query("SELECT * FROM operation_executions")
+    suspend fun getAllOperationExecutions(): List<OperationExecutionEntity>
+
+    // Exact source allocations for reversals
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertTransactionAllocations(allocations: List<TransactionAllocationEntity>)
+
+    @Query("SELECT * FROM transaction_allocations WHERE transactionId = :txId")
+    suspend fun getTransactionAllocations(txId: String): List<TransactionAllocationEntity>
+
+    @Query("DELETE FROM transaction_allocations WHERE transactionId = :txId")
+    suspend fun deleteTransactionAllocations(txId: String)
+
+    // Targeted indexed balance queries (replaces full-ledger scans on daily writes)
+    @Query("""
+        SELECT jl.* FROM journal_lines jl
+        INNER JOIN journal_entries je ON jl.journalEntryId = je.id
+        INNER JOIN financial_transactions ft ON je.transactionId = ft.id
+        WHERE ft.status != 'DRAFT'
+          AND jl.accountRole = 'CASH'
+          AND jl.ownerId = :ownerId
+          AND jl.fundingSourceType = :sourceType
+          AND UPPER(jl.currencyCode) = UPPER(:currencyCode)
+          AND jl.walletId = :walletId
+    """)
+    suspend fun getCashLinesForWalletOwnerSource(
+        ownerId: String,
+        sourceType: com.example.hesabati.core.model.FundingSourceType,
+        currencyCode: String,
+        walletId: String
+    ): List<JournalLineEntity>
+
+    @Query("""
+        SELECT jl.* FROM journal_lines jl
+        INNER JOIN journal_entries je ON jl.journalEntryId = je.id
+        INNER JOIN financial_transactions ft ON je.transactionId = ft.id
+        WHERE ft.status != 'DRAFT'
+          AND jl.accountRole = 'CASH'
+          AND jl.ownerId = :ownerId
+          AND jl.fundingSourceType = :sourceType
+          AND UPPER(jl.currencyCode) = UPPER(:currencyCode)
+    """)
+    suspend fun getCashLinesForOwnerSource(
+        ownerId: String,
+        sourceType: com.example.hesabati.core.model.FundingSourceType,
+        currencyCode: String
+    ): List<JournalLineEntity>
+
+    @Query("""
+        SELECT jl.* FROM journal_lines jl
+        INNER JOIN journal_entries je ON jl.journalEntryId = je.id
+        INNER JOIN financial_transactions ft ON je.transactionId = ft.id
+        WHERE ft.status != 'DRAFT'
+          AND jl.accountRole = 'CASH'
+          AND jl.ownerId = :ownerId
+          AND jl.fundingSourceType = :sourceType
+          AND UPPER(jl.currencyCode) = UPPER(:currencyCode)
+          AND je.entryDateEpochMs < :beforeEpochMs
+    """)
+    suspend fun getCashLinesForOwnerSourceBefore(
+        ownerId: String,
+        sourceType: com.example.hesabati.core.model.FundingSourceType,
+        currencyCode: String,
+        beforeEpochMs: Long
+    ): List<JournalLineEntity>
+
+    @Query("""
+        SELECT jl.* FROM journal_lines jl
+        INNER JOIN journal_entries je ON jl.journalEntryId = je.id
+        INNER JOIN financial_transactions ft ON je.transactionId = ft.id
+        WHERE ft.status != 'DRAFT'
+          AND jl.walletId = :walletId
+    """)
+    suspend fun getPostedLinesForWallet(walletId: String): List<JournalLineEntity>
+
+    @Query("""
+        SELECT COUNT(*) FROM journal_lines jl
+        INNER JOIN journal_entries je ON jl.journalEntryId = je.id
+        INNER JOIN financial_transactions ft ON je.transactionId = ft.id
+        WHERE ft.status != 'DRAFT'
+          AND jl.walletId = :walletId
+    """)
+    suspend fun countPostedLinesForWallet(walletId: String): Int
+
+    @Query("""
+        SELECT jl.* FROM journal_lines jl
+        INNER JOIN journal_entries je ON jl.journalEntryId = je.id
+        INNER JOIN financial_transactions ft ON je.transactionId = ft.id
+        WHERE ft.status != 'DRAFT'
+          AND jl.accountRole = :role
+          AND jl.ownerId = :ownerId
+          AND UPPER(jl.currencyCode) = UPPER(:currencyCode)
+    """)
+    suspend fun getPostedLinesForAccountOwnerCurrency(
+        role: com.example.hesabati.core.accounting.AccountRole,
+        ownerId: String,
+        currencyCode: String
+    ): List<JournalLineEntity>
+
+    @Query("""
+        SELECT * FROM financial_transactions
+        WHERE projectId = :projectId AND status = 'POSTED'
+    """)
+    suspend fun getPostedTransactionsForProject(projectId: String): List<FinancialTransactionEntity>
+
+    @Query("""
+        SELECT * FROM financial_transactions
+        WHERE status != 'DRAFT'
+        ORDER BY transactionDateEpochMs DESC, createdAtEpochMs DESC
+    """)
+    suspend fun getAllTransactionsOnce(): List<FinancialTransactionEntity>
+
+    @Query("SELECT * FROM journal_entries")
+    suspend fun getAllJournalEntriesOnce(): List<JournalEntryEntity>
+
+    @Query("SELECT * FROM journal_lines")
+    suspend fun getAllJournalLinesRawOnce(): List<JournalLineEntity>
 }
 
 @Dao
@@ -361,6 +498,78 @@ interface ProfessionalDao {
     @Query("SELECT * FROM settlements WHERE companyId = :companyId ORDER BY recordedAtEpochMs DESC")
     fun observeCompanySettlements(companyId: String): Flow<List<SettlementEntity>>
 
+    @Query("""
+        SELECT a.* FROM advances a
+        LEFT JOIN financial_transactions ft ON a.transactionId = ft.id
+        WHERE a.companyId = :companyId AND a.walletId = :walletId AND UPPER(a.currencyCode) = UPPER(:currency)
+          AND (ft.status IS NULL OR ft.status != 'REVERSED')
+        ORDER BY a.receivedAtEpochMs ASC
+    """)
+    suspend fun getCompanyAdvancesForWalletAndCurrency(companyId: String, walletId: String, currency: String): List<AdvanceEntity>
+
+    @Query("""
+        SELECT c.* FROM collections c
+        LEFT JOIN financial_transactions ft ON c.transactionId = ft.id
+        WHERE c.companyId = :companyId AND c.walletId = :walletId AND UPPER(c.currencyCode) = UPPER(:currency)
+          AND (ft.status IS NULL OR ft.status != 'REVERSED')
+        ORDER BY c.collectedAtEpochMs ASC
+    """)
+    suspend fun getCompanyCollectionsForWalletAndCurrency(companyId: String, walletId: String, currency: String): List<CollectionEntity>
+
+    @Query("SELECT * FROM advances")
+    suspend fun getAllAdvancesOnce(): List<AdvanceEntity>
+
+    @Query("SELECT * FROM collections")
+    suspend fun getAllCollectionsOnce(): List<CollectionEntity>
+
+    @Query("SELECT * FROM company_expenses")
+    suspend fun getAllCompanyExpensesOnce(): List<CompanyExpenseEntity>
+
+    @Query("SELECT * FROM expense_funding_splits")
+    suspend fun getAllExpenseSplitsOnce(): List<ExpenseFundingSplitEntity>
+
+    @Query("SELECT * FROM settlements WHERE id = :id")
+    suspend fun getSettlementById(id: String): SettlementEntity?
+
+    @Query("SELECT * FROM settlements")
+    suspend fun getAllSettlementsOnce(): List<SettlementEntity>
+
+    @Query("SELECT * FROM settlement_items")
+    suspend fun getAllSettlementItemsOnce(): List<SettlementItemEntity>
+
+    @Upsert
+    suspend fun upsertIntercompanyFinancing(entity: IntercompanyFinancingEntity)
+
+    @Query("SELECT * FROM intercompany_financings ORDER BY createdAtEpochMs DESC")
+    fun observeAllIntercompanyFinancings(): Flow<List<IntercompanyFinancingEntity>>
+
+    @Query("SELECT * FROM intercompany_financings")
+    suspend fun getAllIntercompanyFinancingsOnce(): List<IntercompanyFinancingEntity>
+
+    @Query("SELECT * FROM intercompany_financings WHERE id = :id")
+    suspend fun getIntercompanyFinancingById(id: String): IntercompanyFinancingEntity?
+
+    @Query("SELECT * FROM intercompany_financings WHERE transactionId = :txId")
+    suspend fun getIntercompanyFinancingsByTransactionId(txId: String): List<IntercompanyFinancingEntity>
+
+    @Query("SELECT * FROM intercompany_financings WHERE expenseSplitId = :splitId LIMIT 1")
+    suspend fun getIntercompanyFinancingBySplitId(splitId: String): IntercompanyFinancingEntity?
+
+    @Upsert
+    suspend fun upsertIntercompanySettlement(entity: IntercompanySettlementEntity)
+
+    @Query("SELECT * FROM intercompany_settlements ORDER BY settledAtEpochMs DESC")
+    fun observeAllIntercompanySettlements(): Flow<List<IntercompanySettlementEntity>>
+
+    @Query("SELECT * FROM intercompany_settlements")
+    suspend fun getAllIntercompanySettlementsOnce(): List<IntercompanySettlementEntity>
+
+    @Query("SELECT * FROM intercompany_settlements WHERE financingId = :financingId")
+    suspend fun getSettlementsForFinancing(financingId: String): List<IntercompanySettlementEntity>
+
+    @Query("SELECT * FROM intercompany_settlements WHERE settlementTransactionId = :txId LIMIT 1")
+    suspend fun getIntercompanySettlementByTransactionId(txId: String): IntercompanySettlementEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAccountantConfirmation(confirmation: AccountantConfirmationEntity)
 
@@ -423,21 +632,45 @@ interface PersonalWealthDao {
     @Query("SELECT * FROM projects ORDER BY createdAtEpochMs DESC")
     fun observeProjects(): Flow<List<ProjectEntity>>
 
+    @Query("SELECT * FROM projects ORDER BY createdAtEpochMs DESC")
+    suspend fun getAllProjectsOnce(): List<ProjectEntity>
+
     // Gold
     @Upsert
     suspend fun upsertGoldLot(lot: GoldLotEntity)
 
-    @Query("SELECT * FROM gold_lots ORDER BY acquiredAtEpochMs ASC")
+    @Query("SELECT * FROM gold_lots WHERE isReversed = 0 ORDER BY acquiredAtEpochMs ASC")
     fun observeGoldLots(): Flow<List<GoldLotEntity>>
 
-    @Query("SELECT * FROM gold_lots ORDER BY acquiredAtEpochMs ASC")
+    @Query("SELECT * FROM gold_lots WHERE isReversed = 0 ORDER BY acquiredAtEpochMs ASC")
     suspend fun getAllGoldLots(): List<GoldLotEntity>
+
+    @Query("SELECT * FROM gold_lots ORDER BY acquiredAtEpochMs ASC")
+    suspend fun getAllGoldLotsIncludingReversed(): List<GoldLotEntity>
+
+    @Query("SELECT * FROM gold_lots WHERE id = :id")
+    suspend fun getGoldLotById(id: String): GoldLotEntity?
+
+    @Query("SELECT * FROM gold_lots WHERE transactionId = :txId LIMIT 1")
+    suspend fun getGoldLotByTransactionId(txId: String): GoldLotEntity?
 
     @Upsert
     suspend fun insertGoldDisposals(disposals: List<GoldDisposalEntity>)
 
-    @Query("SELECT * FROM gold_disposals ORDER BY soldAtEpochMs DESC")
+    @Update
+    suspend fun updateGoldDisposal(disposal: GoldDisposalEntity)
+
+    @Query("SELECT * FROM gold_disposals WHERE isReversed = 0 ORDER BY soldAtEpochMs DESC")
     fun observeGoldDisposals(): Flow<List<GoldDisposalEntity>>
+
+    @Query("SELECT * FROM gold_disposals WHERE transactionId = :txId")
+    suspend fun getGoldDisposalsByTransactionId(txId: String): List<GoldDisposalEntity>
+
+    @Query("SELECT * FROM gold_disposals WHERE goldLotId = :lotId AND isReversed = 0")
+    suspend fun getActiveGoldDisposalsForLot(lotId: String): List<GoldDisposalEntity>
+
+    @Query("SELECT * FROM gold_disposals")
+    suspend fun getAllGoldDisposalsOnce(): List<GoldDisposalEntity>
 
     @Upsert
     suspend fun insertGoldPrice(price: GoldPriceEntity)
@@ -452,17 +685,35 @@ interface PersonalWealthDao {
     @Upsert
     suspend fun insertDebtPayment(payment: DebtPaymentEntity)
 
-    @Query("SELECT * FROM debts ORDER BY dueDateEpochMs ASC, createdAtEpochMs DESC")
+    @Update
+    suspend fun updateDebtPayment(payment: DebtPaymentEntity)
+
+    @Query("SELECT * FROM debts WHERE isReversed = 0 ORDER BY dueDateEpochMs ASC, createdAtEpochMs DESC")
     fun observeDebts(): Flow<List<DebtEntity>>
+
+    @Query("SELECT * FROM debts")
+    suspend fun getAllDebtsOnce(): List<DebtEntity>
 
     @Query("SELECT * FROM debts WHERE id = :id")
     suspend fun getDebtById(id: String): DebtEntity?
 
-    @Query("SELECT * FROM debt_payments WHERE debtId = :debtId ORDER BY paidAtEpochMs DESC")
+    @Query("SELECT * FROM debts WHERE transactionId = :txId LIMIT 1")
+    suspend fun getDebtByTransactionId(txId: String): DebtEntity?
+
+    @Query("SELECT * FROM debt_payments WHERE debtId = :debtId AND isReversed = 0 ORDER BY paidAtEpochMs DESC")
     fun observeDebtPayments(debtId: String): Flow<List<DebtPaymentEntity>>
 
-    @Query("SELECT * FROM debt_payments ORDER BY paidAtEpochMs DESC")
+    @Query("SELECT * FROM debt_payments WHERE debtId = :debtId AND isReversed = 0 ORDER BY paidAtEpochMs DESC")
+    suspend fun getActiveDebtPaymentsForDebt(debtId: String): List<DebtPaymentEntity>
+
+    @Query("SELECT * FROM debt_payments WHERE transactionId = :txId LIMIT 1")
+    suspend fun getDebtPaymentByTransactionId(txId: String): DebtPaymentEntity?
+
+    @Query("SELECT * FROM debt_payments WHERE isReversed = 0 ORDER BY paidAtEpochMs DESC")
     fun observeAllDebtPayments(): Flow<List<DebtPaymentEntity>>
+
+    @Query("SELECT * FROM debt_payments")
+    suspend fun getAllDebtPaymentsOnce(): List<DebtPaymentEntity>
 }
 
 @Dao

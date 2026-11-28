@@ -177,23 +177,38 @@ fun DashboardScreen(
                         )
                     }
 
-                    if (uiState.missingRateCurrencies.isNotEmpty()) {
+                    if (!uiState.isValuationComplete || uiState.missingRateCurrencies.isNotEmpty()) {
                         Surface(
-                            color = HesabatiPalette.Warning.copy(alpha = 0.24f),
+                            color = HesabatiPalette.Warning.copy(alpha = 0.28f),
                             shape = RoundedCornerShape(12.dp),
                             onClick = { onNavigateSubRoute("exchange_rates") }
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            Column(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                Icon(Icons.Filled.Warning, contentDescription = null, tint = HesabatiPalette.AccentGold, modifier = Modifier.size(16.dp))
-                                Text(
-                                    text = "أضف سعر الصرف اليدوي لـ: ${uiState.missingRateCurrencies.joinToString("، ")}",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = Color.White
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(Icons.Filled.Warning, contentDescription = null, tint = HesabatiPalette.AccentGold, modifier = Modifier.size(16.dp))
+                                    Text(
+                                        text = "تقييم غير مكتمل — أضف سعر الصرف اليدوي لـ: ${uiState.missingRateCurrencies.joinToString("، ")}",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                                if (uiState.unconvertedBalances.isNotEmpty()) {
+                                    val unconvText = uiState.unconvertedBalances.entries.joinToString(" • ") { (c, amt) ->
+                                        fmt(amt, c)
+                                    }
+                                    Text(
+                                        text = "أرصدة غير محوّلة: $unconvText",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color.White.copy(alpha = 0.9f)
+                                    )
+                                }
                             }
                         }
                     }

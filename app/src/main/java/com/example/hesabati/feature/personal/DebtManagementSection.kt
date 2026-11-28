@@ -291,8 +291,10 @@ fun DebtsAndProjectsTab(
             }
         } else {
             items(uiState.projects, key = { it.id }) { proj ->
-                val pct = if (proj.targetAmount > BigDecimal.ZERO) {
-                    proj.allocatedFunding.divide(proj.targetAmount, 4, RoundingMode.HALF_UP).toFloat().coerceIn(0f, 1f)
+                val spendByCur = uiState.projectSpendByCurrency[proj.id].orEmpty()
+                val spentInProjCur = spendByCur[proj.currencyCode.uppercase()] ?: BigDecimal.ZERO
+                val pct = if (proj.budgetAmount > BigDecimal.ZERO) {
+                    spentInProjCur.divide(proj.budgetAmount, 4, RoundingMode.HALF_UP).toFloat().coerceIn(0f, 1f)
                 } else 0f
                 HesabatiCard {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -306,8 +308,13 @@ fun DebtsAndProjectsTab(
                         color = semantic.transfer
                     )
                     Spacer(Modifier.height(4.dp))
+                    val spendSummary = if (spendByCur.isEmpty()) {
+                        fmt(BigDecimal.ZERO, proj.currencyCode)
+                    } else {
+                        spendByCur.entries.joinToString(" + ") { (c, amt) -> fmt(amt, c) }
+                    }
                     Text(
-                        "الهدف: ${fmt(proj.targetAmount, proj.currencyCode)} • الموازنة: ${fmt(proj.budgetAmount, proj.currencyCode)}",
+                        "المصروف الفعلي (من الدفتر): $spendSummary • الموازنة: ${fmt(proj.budgetAmount, proj.currencyCode)}",
                         style = MaterialTheme.typography.bodySmall,
                         color = semantic.textSecondary
                     )

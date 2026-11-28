@@ -228,7 +228,10 @@ data class AccountEntity(
         Index("transactionType"),
         Index("companyId"),
         Index("status"),
-        Index("fiscalYearId")
+        Index("fiscalYearId"),
+        Index(value = ["companyId", "transactionDateEpochMs"]),
+        Index(value = ["fiscalYearId", "status", "transactionDateEpochMs"]),
+        Index(value = ["projectId", "status"])
     ]
 )
 data class FinancialTransactionEntity(
@@ -285,7 +288,10 @@ data class JournalEntryEntity(
         Index("ownerId"),
         Index("walletId"),
         Index("currencyCode"),
-        Index("fundingSourceType")
+        Index("fundingSourceType"),
+        Index(value = ["ownerId", "currencyCode", "accountRole"]),
+        Index(value = ["walletId", "ownerId", "fundingSourceType", "currencyCode"]),
+        Index(value = ["accountRole", "ownerId", "walletId", "currencyCode"])
     ]
 )
 data class JournalLineEntity(
@@ -317,3 +323,49 @@ data class ReversalLinkEntity(
     val reason: String,
     val createdAtEpochMs: Long = System.currentTimeMillis()
 )
+
+/**
+ * Operation-level idempotency ledger storing request fingerprints so duplicate retries return
+ * the original result deterministically while mismatched payloads on the same key fail loudly.
+ */
+@Entity(
+    tableName = "operation_executions",
+    indices = [Index("operationType"), Index("transactionId")]
+)
+data class OperationExecutionEntity(
+    @PrimaryKey val operationKey: String,
+    val operationType: String,
+    val requestFingerprint: String,
+    val transactionId: String? = null,
+    val resultEntityId: String? = null,
+    val resultPayload: String = "",
+    val completedAtEpochMs: Long = System.currentTimeMillis()
+)
+
+/**
+ * Exact allocation audit trail for transactions that draw from advances/collections
+ * (custody-funded salary/bonus, customer refunds, intercompany financing, custody reimbursements)
+ * so reversals roll back the exact source rows instead of guessing FIFO.
+ */
+@Entity(
+    tableName = "transaction_allocations",
+    indices = [
+        Index("transactionId"),
+        Index("allocationKind"),
+        Index("advanceId"),
+        Index("collectionId")
+    ]
+)
+data class TransactionAllocationEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val transactionId: String,
+    val allocationKind: String,
+    val companyId: String? = null,
+    val walletId: String? = null,
+    val sourceType: FundingSourceType? = null,
+    val advanceId: String? = null,
+    val collectionId: String? = null,
+    val amount: BigDecimal,
+    val createdAtEpochMs: Long = System.currentTimeMillis()
+)
+

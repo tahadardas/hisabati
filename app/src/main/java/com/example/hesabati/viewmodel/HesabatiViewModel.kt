@@ -1,14 +1,19 @@
 package com.example.hesabati.viewmodel
 
+import android.database.sqlite.SQLiteException
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.hesabati.core.accounting.AccountRole
-import com.example.hesabati.core.accounting.AllocationEngine
-import com.example.hesabati.core.accounting.FundingSplit
+import com.example.hesabati.core.accounting.AccountingException
+import com.example.hesabati.core.accounting.ExchangeRateResolver
+import com.example.hesabati.core.accounting.FinancialIntegrityChecker
+import com.example.hesabati.core.accounting.JournalValidator
 import com.example.hesabati.core.accounting.LedgerBalanceCalculator
 import com.example.hesabati.core.accounting.PERSONAL_OWNER_ID
 import com.example.hesabati.core.backup.BackupEngine
+import com.example.hesabati.core.backup.BackupException
 import com.example.hesabati.core.database.*
 import com.example.hesabati.core.model.*
 import com.example.hesabati.core.reporting.ReportingEngine
@@ -19,18 +24,29 @@ import com.example.hesabati.core.smart.GoldValuationEngine
 import com.example.hesabati.core.smart.TransactionEntryDraft
 import com.example.hesabati.data.HesabatiRepository
 import com.example.hesabati.data.toDraft
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.math.BigDecimal
 import java.math.RoundingMode
-import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+
+sealed class OperationState {
+    data object Idle : OperationState()
+    data class Loading(val label: String = "جاري الحفظ...") : OperationState()
+    data class Success(val message: String) : OperationState()
+    data class ValidationError(val message: String) : OperationState()
+    data class AccountingError(val message: String) : OperationState()
+    data class DatabaseError(val message: String) : OperationState()
+    data class BackupError(val message: String) : OperationState()
+}
 
 data class WalletOwnerSliceUi(
     val ownerId: String,
@@ -47,6 +63,13 @@ data class WalletSummaryUi(
     val ownerSlices: List<WalletOwnerSliceUi>
 )
 
+data class WalletSourceBalanceKey(
+    val walletId: String,
+    val ownerId: String,
+    val sourceType: FundingSourceType,
+    val currencyCode: String
+)
+
 data class CompanyDashboardUi(
     val company: CompanyEntity,
     val currencyCode: String,
@@ -61,7 +84,9 @@ data class CompanyDashboardUi(
     val receivablesForMe: BigDecimal,
     val payablesOnMe: BigDecimal,
     val lastDailyReportDate: String?,
-    val lastSettlementDate: String?
+    val lastSettlementDate: String?,
+    val intercompanyReceivable: BigDecimal = BigDecimal.ZERO,
+    val intercompanyPayable: BigDecimal = BigDecimal.ZERO
 )
 
 data class BudgetProgressUi(
@@ -75,13 +100,14 @@ data class BudgetProgressUi(
 data class HesabatiUiState(
     val isLoaded: Boolean = false,
     val prefs: AppPreferencesState = AppPreferencesState(),
-    val isLocked: Boolean = false,
+    val isLocked: Boolean = true, // Fail-closed until prefs are loaded and verified
     val activeFiscalYear: FiscalYearEntity? = null,
     val fiscalYears: List<FiscalYearEntity> = emptyList(),
     val owners: List<OwnerEntity> = emptyList(),
     val companies: List<CompanyEntity> = emptyList(),
     val companyDashboards: List<CompanyDashboardUi> = emptyList(),
     val wallets: List<WalletSummaryUi> = emptyList(),
+    val walletSourceBalances: Map<WalletSourceBalanceKey, BigDecimal> = emptyMap(),
     val currencies: List<CurrencyEntity> = emptyList(),
     val exchangeRates: List<ExchangeRateEntity> = emptyList(),
     val transactions: List<FinancialTransactionEntity> = emptyList(),
@@ -93,11 +119,14 @@ data class HesabatiUiState(
     val expenseSplits: List<ExpenseFundingSplitEntity> = emptyList(),
     val handovers: List<HandoverEntity> = emptyList(),
     val settlements: List<SettlementEntity> = emptyList(),
+    val intercompanyFinancings: List<IntercompanyFinancingEntity> = emptyList(),
+    val intercompanySettlements: List<IntercompanySettlementEntity> = emptyList(),
     val categories: List<PersonalCategoryEntity> = emptyList(),
     val obligations: List<RecurringObligationEntity> = emptyList(),
     val budgets: List<BudgetProgressUi> = emptyList(),
     val savingGoals: List<SavingGoalEntity> = emptyList(),
     val projects: List<ProjectEntity> = emptyList(),
+    val projectSpendByCurrency: Map<String, Map<String, BigDecimal>> = emptyMap(),
     val goldLots: List<GoldLotEntity> = emptyList(),
     val goldDisposals: List<GoldDisposalEntity> = emptyList(),
     val goldPrices: List<GoldPriceEntity> = emptyList(),
@@ -112,6 +141,8 @@ data class HesabatiUiState(
     val backupHistory: List<BackupHistoryEntity> = emptyList(),
     val favoriteTemplates: List<FavoriteTemplateEntity> = emptyList(),
     val trialBalanceRows: List<ReportingEngine.TrialBalanceRow> = emptyList(),
+    val functionalTrialBalanceRows: List<ReportingEngine.FunctionalTrialBalanceRow> = emptyList(),
+    val originalCurrencyBalanceRows: List<ReportingEngine.OriginalCurrencyBalanceRow> = emptyList(),
     val isTrialBalanceBalanced: Boolean = true,
     // Derived Dashboard Metrics (in evaluation currency)
     val evalCurrency: String = "USD",
@@ -128,13 +159,24 @@ data class HesabatiUiState(
     val todayIncome: BigDecimal = BigDecimal.ZERO,
     val todayExpense: BigDecimal = BigDecimal.ZERO,
     val todayCollectionsCount: Int = 0,
+    val isValuationComplete: Boolean = true,
+    val unconvertedBalances: Map<String, BigDecimal> = emptyMap(),
     val missingRateCurrencies: List<String> = emptyList(),
     val personalCashByCurrency: Map<String, BigDecimal> = emptyMap(),
+    val savingsAllocatedByCurrency: Map<String, BigDecimal> = emptyMap(),
+    val personalReceivablesFromCompaniesByCurrency: Map<String, BigDecimal> = emptyMap(),
     val expensesByCategoryThisMonth: Map<String, BigDecimal> = emptyMap(),
     val insights: List<FinancialInsightsEngine.FinancialInsight> = emptyList(),
     val savedDraft: TransactionEntryDraft? = null,
+    val operationState: OperationState = OperationState.Idle,
+    val integrityReport: FinancialIntegrityChecker.IntegrityReport? = null,
+    val isRunningIntegrityCheck: Boolean = false,
     val snackbarMessage: String? = null
-)
+) {
+    fun getSourceBalance(walletId: String, ownerId: String, sourceType: FundingSourceType, currencyCode: String): BigDecimal {
+        return walletSourceBalances[WalletSourceBalanceKey(walletId, ownerId, sourceType, currencyCode.uppercase())] ?: BigDecimal.ZERO
+    }
+}
 
 class HesabatiViewModel(
     val repository: HesabatiRepository,
@@ -144,6 +186,9 @@ class HesabatiViewModel(
 
     private val _snackbar = MutableStateFlow<String?>(null)
     private val _isUnlockedSession = MutableStateFlow(false)
+    private val _operationState = MutableStateFlow<OperationState>(OperationState.Idle)
+    private val _integrityReport = MutableStateFlow<FinancialIntegrityChecker.IntegrityReport?>(null)
+    private val _isRunningIntegrityCheck = MutableStateFlow(false)
     private val draftMutex = Mutex()
     private var draftOperationJob: Job? = null
 
@@ -212,9 +257,13 @@ class HesabatiViewModel(
         repository.auditLogs,
         repository.backupHistory,
         repository.favoriteTemplates,
-        repository.debtPayments
-    ) { ycs, logs, backups, favs, debtPayments ->
-        ExtraBundle(ycs, logs, backups, favs, debtPayments)
+        combine(
+            repository.debtPayments,
+            repository.intercompanyFinancings,
+            repository.intercompanySettlements
+        ) { dp, icf, ics -> Triple(dp, icf, ics) }
+    ) { ycs, logs, backups, favs, extraTriple ->
+        ExtraBundle(ycs, logs, backups, favs, extraTriple.first, extraTriple.second, extraTriple.third)
     }
 
     private val computedStateFlow: Flow<HesabatiUiState> = combine(
@@ -228,15 +277,27 @@ class HesabatiViewModel(
     }
         .flowOn(Dispatchers.Default)
 
-    // Fast outer combine: snackbar & unlock toggles NEVER trigger expensive ledger/trial-balance recomputation
+    private val transientStateFlow = combine(
+        _snackbar,
+        _isUnlockedSession,
+        _operationState,
+        _integrityReport,
+        _isRunningIntegrityCheck
+    ) { snackbar, unlocked, opState, integrity, runningIntegrity ->
+        TransientUiState(snackbar, unlocked, opState, integrity, runningIntegrity)
+    }
+
+    // Fast outer combine: snackbar, unlock, operation state, and integrity checks NEVER trigger full ledger recomputation
     val uiState: StateFlow<HesabatiUiState> = combine(
         computedStateFlow,
-        _snackbar,
-        _isUnlockedSession
-    ) { base, snackbar, unlocked ->
+        transientStateFlow
+    ) { base, transient ->
         base.copy(
-            isLocked = base.prefs.pinEnabled && !unlocked,
-            snackbarMessage = snackbar
+            isLocked = base.prefs.pinEnabled && !transient.unlocked,
+            operationState = transient.operationState,
+            integrityReport = transient.integrityReport,
+            isRunningIntegrityCheck = transient.isRunningIntegrityCheck,
+            snackbarMessage = transient.snackbar
         )
     }
         .distinctUntilChanged()
@@ -251,30 +312,34 @@ class HesabatiViewModel(
         sys: SystemBundle,
         extra: ExtraBundle
     ): HesabatiUiState {
-        val evalCur = core.prefs.evaluationCurrency
+        val evalCur = core.prefs.evaluationCurrency.uppercase()
         val draftLines = ledger.lines.map { it.toDraft() }
         val ownerMap = core.owners.associate { it.id to it.name }
         val walletBalancesByOwner = LedgerBalanceCalculator.computeWalletBalancesByOwner(draftLines)
         val allowedByWallet = core.walletOwners.groupBy { it.walletId }.mapValues { e -> e.value.map { it.ownerId }.toSet() }
 
-        // Latest manual FX rate lookup (no fabricated rates!)
-        val missingRates = linkedSetOf<String>()
-        fun toEval(amount: BigDecimal, currency: String): BigDecimal {
-            if (amount.compareTo(BigDecimal.ZERO) == 0) return BigDecimal.ZERO
-            if (currency.equals(evalCur, ignoreCase = true)) return amount
-            val direct = ledger.rates.firstOrNull {
-                it.fromCurrency.equals(currency, true) && it.toCurrency.equals(evalCur, true)
+        // Precompute exact wallet+owner+source+currency balances for fast UI display
+        val walletSourceBalances = mutableMapOf<WalletSourceBalanceKey, BigDecimal>()
+        for (l in draftLines) {
+            if (l.accountRole == AccountRole.CASH && l.walletId != null && l.fundingSourceType != null) {
+                val k = WalletSourceBalanceKey(l.walletId, l.ownerId, l.fundingSourceType, l.currencyCode.uppercase())
+                walletSourceBalances[k] = (walletSourceBalances[k] ?: BigDecimal.ZERO).add(l.debit).subtract(l.credit)
             }
-            if (direct != null) return amount.multiply(direct.rate).setScale(2, RoundingMode.HALF_UP)
-            val inverse = ledger.rates.firstOrNull {
-                it.fromCurrency.equals(evalCur, true) && it.toCurrency.equals(currency, true) && it.rate > BigDecimal.ZERO
-            }
-            if (inverse != null) return amount.divide(inverse.rate, 2, RoundingMode.HALF_UP)
-            missingRates += currency
-            return BigDecimal.ZERO
         }
 
-        // Hybrid Wallets: strictly derived from owner slices (never stored mutable totals!)
+        // Track valuation completeness across ALL conversions via ExchangeRateResolver
+        val valuationResults = mutableListOf<ExchangeRateResolver.ValuationResult>()
+        fun evalMap(byCurrency: Map<String, BigDecimal>): BigDecimal {
+            val res = ExchangeRateResolver.evaluateBalances(byCurrency, evalCur, ledger.rates)
+            valuationResults += res
+            return res.convertedTotal
+        }
+        fun evalSingle(amount: BigDecimal, currency: String): BigDecimal {
+            if (amount.compareTo(BigDecimal.ZERO) == 0) return BigDecimal.ZERO
+            return evalMap(mapOf(currency.uppercase() to amount))
+        }
+
+        // Hybrid Wallets: strictly derived from owner slices
         val walletUis = core.wallets.map { w ->
             val slices = walletBalancesByOwner.entries
                 .filter { it.key.walletId == w.id && it.value.compareTo(BigDecimal.ZERO) != 0 }
@@ -298,25 +363,21 @@ class HesabatiViewModel(
         }
 
         // Personal cash per currency & in eval currency
-        val personalCashByCur = mutableMapOf<String, BigDecimal>()
+        val personalCashByCur = linkedMapOf<String, BigDecimal>()
+        val companyCashByCur = linkedMapOf<String, BigDecimal>()
         walletBalancesByOwner.forEach { (key, bal) ->
-            if (key.ownerId == PERSONAL_OWNER_ID && bal.compareTo(BigDecimal.ZERO) != 0) {
-                personalCashByCur[key.currencyCode] = (personalCashByCur[key.currencyCode] ?: BigDecimal.ZERO).add(bal)
+            if (bal.compareTo(BigDecimal.ZERO) == 0) return@forEach
+            val cur = key.currencyCode.uppercase()
+            if (key.ownerId == PERSONAL_OWNER_ID) {
+                personalCashByCur[cur] = (personalCashByCur[cur] ?: BigDecimal.ZERO).add(bal)
+            } else {
+                companyCashByCur[cur] = (companyCashByCur[cur] ?: BigDecimal.ZERO).add(bal)
             }
         }
-        val personalCashEval = personalCashByCur.entries.fold(BigDecimal.ZERO) { acc, (cur, amt) ->
-            acc.add(toEval(amt, cur))
-        }
+        val personalCashEval = evalMap(personalCashByCur)
+        val totalCompanyCashEval = evalMap(companyCashByCur)
 
-        // Company Funds in Custody
-        var totalCompanyCashEval = BigDecimal.ZERO
-        walletBalancesByOwner.forEach { (key, bal) ->
-            if (key.ownerId != PERSONAL_OWNER_ID && bal.compareTo(BigDecimal.ZERO) != 0) {
-                totalCompanyCashEval = totalCompanyCashEval.add(toEval(bal, key.currencyCode))
-            }
-        }
-
-        // Exclude any operational mirror rows whose underlying transaction was reversed
+        // Exclude reversed operational mirror rows
         val reversedTxIds = ledger.txs.filter { it.status == TransactionStatus.REVERSED }.map { it.id }.toSet()
         val activeAdvances = prof.advances.filter { it.transactionId !in reversedTxIds }
         val activeCollections = prof.collections.filter { it.transactionId !in reversedTxIds }
@@ -324,11 +385,13 @@ class HesabatiViewModel(
         val activeCompanyExpenseIds = activeCompanyExpenses.map { it.id }.toSet()
         val activeExpenseSplits = prof2.splits.filter { it.companyExpenseId in activeCompanyExpenseIds }
         val activeHandovers = prof2.handovers.filter { it.transactionId !in reversedTxIds }
-        val activeSettlements = prof2.settlements.filter { it.transactionId == null || it.transactionId !in reversedTxIds }
+        val activeSettlements = prof2.settlements.filter { !it.isReversed && (it.transactionId == null || it.transactionId !in reversedTxIds) }
+        val activeIntercompanyFinancings = extra.intercompanyFinancings.filter { !it.isReversed }
+        val activeIntercompanySettlements = extra.intercompanySettlements.filter { !it.isReversed }
 
-        // Per-Company 12-Metric Dashboards
+        // Per-Company Dashboards
         val companyDashboards = core.companies.map { comp ->
-            val cur = comp.baseCurrencyCode
+            val cur = comp.baseCurrencyCode.uppercase()
             val compAdvs = activeAdvances.filter { it.companyId == comp.id }
             val compCols = activeCollections.filter { it.companyId == comp.id }
             val compExps = activeCompanyExpenses.filter { it.companyId == comp.id }
@@ -343,6 +406,8 @@ class HesabatiViewModel(
             val undeliveredCols = LedgerBalanceCalculator.computeSourceCashBalance(comp.ownerId, FundingSourceType.CUSTOMER_COLLECTION, cur, draftLines)
             val unapprovedExps = compExps.filter { it.currencyCode.equals(cur, true) }.fold(BigDecimal.ZERO) { a, x -> a.add(x.unapprovedAmount) }
             val personalReceivable = LedgerBalanceCalculator.computeAccountBalance(AccountRole.PERSONAL_RECEIVABLE_FROM_COMPANY, comp.ownerId, cur, draftLines)
+            val icReceivable = LedgerBalanceCalculator.computeAccountBalance(AccountRole.INTERCOMPANY_RECEIVABLE, comp.ownerId, cur, draftLines)
+            val icPayable = LedgerBalanceCalculator.computeAccountBalance(AccountRole.INTERCOMPANY_PAYABLE, comp.ownerId, cur, draftLines)
             val payableOnMe = advBalAccountant.add(
                 LedgerBalanceCalculator.computeAccountBalance(AccountRole.CUSTOMER_COLLECTIONS_LIABILITY, comp.ownerId, cur, draftLines)
             )
@@ -361,31 +426,57 @@ class HesabatiViewModel(
                 receivablesForMe = personalReceivable,
                 payablesOnMe = payableOnMe,
                 lastDailyReportDate = compReports.firstOrNull()?.let { ReportingEngine.formatDateArabic(it.createdAtEpochMs) },
-                lastSettlementDate = compSets.firstOrNull()?.let { ReportingEngine.formatDateArabic(it.approvalDateEpochMs) }
+                lastSettlementDate = compSets.firstOrNull()?.let { ReportingEngine.formatDateArabic(it.approvalDateEpochMs) },
+                intercompanyReceivable = icReceivable,
+                intercompanyPayable = icPayable
             )
         }
 
-        val totalPendingSettlementsEval = activeCompanyExpenses.fold(BigDecimal.ZERO) { acc, e ->
-            acc.add(toEval(e.unapprovedAmount, e.currencyCode))
+        val pendingSettlementsByCur = linkedMapOf<String, BigDecimal>()
+        activeCompanyExpenses.forEach { e ->
+            if (e.unapprovedAmount > BigDecimal.ZERO) {
+                val cur = e.currencyCode.uppercase()
+                pendingSettlementsByCur[cur] = (pendingSettlementsByCur[cur] ?: BigDecimal.ZERO).add(e.unapprovedAmount)
+            }
         }
+        val totalPendingSettlementsEval = evalMap(pendingSettlementsByCur)
 
-        // Savings Allocated (never double-counted in Net Worth; subtracted from Personal Cash for Available To Spend)
-        val totalSavingsEval = wealth.goals.fold(BigDecimal.ZERO) { acc, g ->
-            acc.add(toEval(g.allocatedAmount, g.currencyCode))
+        // Savings Allocated per currency & in eval currency
+        val savingsByCur = linkedMapOf<String, BigDecimal>()
+        wealth.goals.forEach { g ->
+            if (g.allocatedAmount > BigDecimal.ZERO) {
+                val cur = g.currencyCode.uppercase()
+                savingsByCur[cur] = (savingsByCur[cur] ?: BigDecimal.ZERO).add(g.allocatedAmount)
+            }
         }
+        val totalSavingsEval = evalMap(savingsByCur)
         val availableToSpendEval = personalCashEval.subtract(totalSavingsEval).max(BigDecimal.ZERO)
 
-        // Gold Portfolio Summary (in eval currency where manual price exists)
+        // Gold Portfolio Summary (uses remainingBookCost & remainingNonGoldWeightGrams!)
         val latestGoldPrice = sys.goldPrices.firstOrNull { it.currencyCode.equals(evalCur, true) }?.pricePer24kGram
-        val realizedGoldEval = wealth.disposals.fold(BigDecimal.ZERO) { acc, d -> acc.add(toEval(d.realizedProfitLoss, d.currencyCode)) }
+        val realizedGoldByCur = linkedMapOf<String, BigDecimal>()
+        wealth.disposals.forEach { d ->
+            val cur = d.currencyCode.uppercase()
+            realizedGoldByCur[cur] = (realizedGoldByCur[cur] ?: BigDecimal.ZERO).add(d.realizedProfitLoss)
+        }
+        val realizedGoldEval = evalMap(realizedGoldByCur)
+
         val goldSummary = GoldValuationEngine.summarizePortfolio(
             lots = wealth.lots.map {
+                val evalBookCost = evalSingle(it.remainingBookCost, it.currencyCode)
+                val evalTotalAcq = evalSingle(it.totalAcquisitionCost, it.currencyCode)
                 GoldValuationEngine.GoldLotInput(
-                    id = it.id, acquiredAtEpochMs = it.acquiredAtEpochMs, karat = it.karat,
-                    remainingGrossWeightGrams = it.remainingGrossWeightGrams, nonGoldWeightGrams = it.nonGoldWeightGrams,
-                    totalAcquisitionCost = toEval(it.totalAcquisitionCost, it.currencyCode),
+                    id = it.id,
+                    acquiredAtEpochMs = it.acquiredAtEpochMs,
+                    karat = it.karat,
+                    remainingGrossWeightGrams = it.remainingGrossWeightGrams,
+                    nonGoldWeightGrams = it.nonGoldWeightGrams,
+                    remainingNonGoldWeightGrams = it.remainingNonGoldWeightGrams,
+                    totalAcquisitionCost = evalTotalAcq,
+                    remainingBookCost = evalBookCost,
                     originalGrossWeightGrams = it.originalGrossWeightGrams,
-                    currencyCode = evalCur, isDivisible = it.isDivisible
+                    currencyCode = evalCur,
+                    isDivisible = it.isDivisible
                 )
             },
             manualPricePer24kGram = latestGoldPrice,
@@ -393,20 +484,45 @@ class HesabatiViewModel(
         )
         val goldAssetValueEval = goldSummary.estimatedMarketValue ?: goldSummary.totalCostBasis
 
-        // Receivables (Loans given + Personal receivables from companies) & Liabilities (Borrowed debts)
-        var receivablesEval = sys.debts
-            .filter { (it.direction == DebtDirection.LENT || it.direction == DebtDirection.COMPANY_RECEIVABLE) && it.status != DebtStatus.PAID }
-            .fold(BigDecimal.ZERO) { acc, d -> acc.add(toEval(d.remainingAmount, d.currencyCode)) }
-        companyDashboards.forEach { cd ->
-            receivablesEval = receivablesEval.add(toEval(cd.receivablesForMe, cd.currencyCode))
+        // Multi-currency PERSONAL_RECEIVABLE_FROM_COMPANY across ALL companies & ALL currencies (Phase 03 #15!)
+        val compReceivablesByCur = linkedMapOf<String, BigDecimal>()
+        draftLines.filter { it.accountRole == AccountRole.PERSONAL_RECEIVABLE_FROM_COMPANY }.forEach { l ->
+            val cur = l.currencyCode.uppercase()
+            compReceivablesByCur[cur] = (compReceivablesByCur[cur] ?: BigDecimal.ZERO).add(l.debit).subtract(l.credit)
         }
-        val liabilitiesEval = sys.debts
-            .filter { (it.direction == DebtDirection.BORROWED || it.direction == DebtDirection.COMPANY_PAYABLE) && it.status != DebtStatus.PAID }
-            .fold(BigDecimal.ZERO) { acc, d -> acc.add(toEval(d.remainingAmount, d.currencyCode)) }
+        val positiveCompReceivablesByCur = compReceivablesByCur.filterValues { it > BigDecimal.ZERO }
 
-        // True Personal Net Worth = Personal Cash + Gold Asset + Personal Receivables - Personal Liabilities
-        // (Company funds in custody are EXCLUDED; Savings & Project allocations are NOT double-counted!)
+        val personalDebtReceivablesByCur = linkedMapOf<String, BigDecimal>()
+        sys.debts.filter { !it.isReversed && it.direction == DebtDirection.LENT && it.status != DebtStatus.PAID }.forEach { d ->
+            val cur = d.currencyCode.uppercase()
+            personalDebtReceivablesByCur[cur] = (personalDebtReceivablesByCur[cur] ?: BigDecimal.ZERO).add(d.remainingAmount)
+        }
+        val totalReceivablesByCur = linkedMapOf<String, BigDecimal>()
+        personalDebtReceivablesByCur.forEach { (cur, amt) ->
+            totalReceivablesByCur[cur] = (totalReceivablesByCur[cur] ?: BigDecimal.ZERO).add(amt)
+        }
+        positiveCompReceivablesByCur.forEach { (cur, amt) ->
+            totalReceivablesByCur[cur] = (totalReceivablesByCur[cur] ?: BigDecimal.ZERO).add(amt)
+        }
+        val receivablesEval = evalMap(totalReceivablesByCur)
+
+        val liabilitiesByCur = linkedMapOf<String, BigDecimal>()
+        sys.debts.filter { !it.isReversed && it.direction == DebtDirection.BORROWED && it.status != DebtStatus.PAID }.forEach { d ->
+            val cur = d.currencyCode.uppercase()
+            liabilitiesByCur[cur] = (liabilitiesByCur[cur] ?: BigDecimal.ZERO).add(d.remainingAmount)
+        }
+        val liabilitiesEval = evalMap(liabilitiesByCur)
+
         val netWorthEval = personalCashEval.add(goldAssetValueEval).add(receivablesEval).subtract(liabilitiesEval)
+
+        // Ledger-derived Project Spending per Currency (Phase 06 #25 — excludes reversed transactions!)
+        val projectSpendMap = mutableMapOf<String, MutableMap<String, BigDecimal>>()
+        ledger.txs.filter { it.status == TransactionStatus.POSTED && !it.projectId.isNullOrBlank() }.forEach { tx ->
+            val pid = tx.projectId!!
+            val cur = tx.currencyCode.uppercase()
+            val perCur = projectSpendMap.getOrPut(pid) { linkedMapOf() }
+            perCur[cur] = (perCur[cur] ?: BigDecimal.ZERO).add(tx.amount)
+        }
 
         // Monthly & Today Personal Income / Expense + Budgets
         val nowDate = LocalDate.now()
@@ -415,10 +531,10 @@ class HesabatiViewModel(
         val startOfMonthMs = nowDate.withDayOfMonth(1).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
         val startOfTodayMs = nowDate.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
 
-        var monthInc = BigDecimal.ZERO
-        var monthExp = BigDecimal.ZERO
-        var todayInc = BigDecimal.ZERO
-        var todayExp = BigDecimal.ZERO
+        val monthIncByCur = linkedMapOf<String, BigDecimal>()
+        val monthExpByCur = linkedMapOf<String, BigDecimal>()
+        val todayIncByCur = linkedMapOf<String, BigDecimal>()
+        val todayExpByCur = linkedMapOf<String, BigDecimal>()
         var todayCols = 0
         val expByCatName = linkedMapOf<String, BigDecimal>()
         val expByCatIdAndCur = mutableMapOf<Pair<String, String>, BigDecimal>()
@@ -426,19 +542,23 @@ class HesabatiViewModel(
 
         ledger.txs.filter { it.status == TransactionStatus.POSTED }.forEach { tx ->
             if (tx.transactionDateEpochMs >= startOfMonthMs) {
+                val cur = tx.currencyCode.uppercase()
                 when (tx.transactionType) {
                     TransactionType.SALARY, TransactionType.BONUS, TransactionType.PERSONAL_INCOME -> {
-                        val v = toEval(tx.amount, tx.currencyCode)
-                        monthInc = monthInc.add(v)
-                        if (tx.transactionDateEpochMs >= startOfTodayMs) todayInc = todayInc.add(v)
+                        monthIncByCur[cur] = (monthIncByCur[cur] ?: BigDecimal.ZERO).add(tx.amount)
+                        if (tx.transactionDateEpochMs >= startOfTodayMs) {
+                            todayIncByCur[cur] = (todayIncByCur[cur] ?: BigDecimal.ZERO).add(tx.amount)
+                        }
                     }
                     TransactionType.PERSONAL_EXPENSE -> {
-                        val v = toEval(tx.amount, tx.currencyCode)
-                        monthExp = monthExp.add(v)
-                        if (tx.transactionDateEpochMs >= startOfTodayMs) todayExp = todayExp.add(v)
+                        monthExpByCur[cur] = (monthExpByCur[cur] ?: BigDecimal.ZERO).add(tx.amount)
+                        if (tx.transactionDateEpochMs >= startOfTodayMs) {
+                            todayExpByCur[cur] = (todayExpByCur[cur] ?: BigDecimal.ZERO).add(tx.amount)
+                        }
+                        val v = evalSingle(tx.amount, cur)
                         val cName = catNames[tx.categoryId] ?: "مصاريف أخرى"
                         expByCatName[cName] = (expByCatName[cName] ?: BigDecimal.ZERO).add(v)
-                        val catKey = (tx.categoryId ?: "cat_other") to tx.currencyCode
+                        val catKey = (tx.categoryId ?: "cat_other") to cur
                         expByCatIdAndCur[catKey] = (expByCatIdAndCur[catKey] ?: BigDecimal.ZERO).add(tx.amount)
                     }
                     TransactionType.CUSTOMER_COLLECTION -> {
@@ -448,15 +568,22 @@ class HesabatiViewModel(
                 }
             }
         }
+        val monthInc = evalMap(monthIncByCur)
+        val monthExp = evalMap(monthExpByCur)
+        val todayInc = evalMap(todayIncByCur)
+        val todayExp = evalMap(todayExpByCur)
 
         val budgetUis = wealth.budgets.map { b ->
-            val spent = if (b.monthKey == monthKey) expByCatIdAndCur[b.categoryId to b.currencyCode] ?: BigDecimal.ZERO else BigDecimal.ZERO
+            val spent = if (b.monthKey == monthKey) expByCatIdAndCur[b.categoryId to b.currencyCode.uppercase()] ?: BigDecimal.ZERO else BigDecimal.ZERO
             val rem = b.allocatedAmount.subtract(spent)
             val ratio = if (b.allocatedAmount > BigDecimal.ZERO) {
                 spent.divide(b.allocatedAmount, 4, RoundingMode.HALF_UP).toFloat().coerceAtLeast(0f)
             } else 0f
             BudgetProgressUi(b, spent, rem, ratio, spent > b.allocatedAmount)
         }
+
+        // Aggregate valuation completeness
+        val combinedCompleteness = ExchangeRateResolver.combineCompleteness(evalCur, valuationResults)
 
         // Local Explainable Insights
         val fiveDaysAgo = System.currentTimeMillis() - 5L * 24 * 60 * 60 * 1000L
@@ -471,16 +598,17 @@ class HesabatiViewModel(
                 unapprovedCompanyExpensesCount = activeCompanyExpenses.count { it.unapprovedAmount > BigDecimal.ZERO },
                 personalReceivablesCompaniesCount = companyDashboards.count { it.receivablesForMe > BigDecimal.ZERO },
                 exceededBudgetNames = budgetUis.filter { it.isExceeded }.map { it.budget.categoryNameAr },
-                upcomingDebtsWithin7Days = sys.debts.count { it.status != DebtStatus.PAID && it.dueDateEpochMs != null && it.dueDateEpochMs <= sevenDaysAhead },
-                hasClosedToday = sys.dailyClosings.any { it.closingDateKey == todayKey },
+                upcomingDebtsWithin7Days = sys.debts.count { !it.isReversed && it.status != DebtStatus.PAID && it.dueDateEpochMs != null && it.dueDateEpochMs <= sevenDaysAhead },
+                hasClosedToday = sys.dailyClosings.any { it.closingDateKey == todayKey && it.isFinalized },
                 daysSinceLastBackup = daysSinceBackup,
-                missingExchangeRateCurrencies = missingRates.toList(),
+                missingExchangeRateCurrencies = combinedCompleteness.missingCurrencies,
                 openReconciliationVariances = sys.reconciliations.count { !it.isSettled && it.variance.compareTo(BigDecimal.ZERO) != 0 }
             )
         )
 
-        val trialBalance = ReportingEngine.buildTrialBalance(draftLines, ownerMap)
-        val balanced = com.example.hesabati.core.accounting.JournalValidator.isTrialBalanceBalanced(draftLines)
+        val functionalTrialBalance = ReportingEngine.buildFunctionalTrialBalance(draftLines, ownerMap)
+        val originalCurrencyBalances = ReportingEngine.buildOriginalCurrencyBalances(draftLines, ownerMap)
+        val balanced = JournalValidator.isTrialBalanceBalanced(draftLines)
 
         return HesabatiUiState(
             isLoaded = true,
@@ -492,6 +620,7 @@ class HesabatiViewModel(
             companies = core.companies,
             companyDashboards = companyDashboards,
             wallets = walletUis,
+            walletSourceBalances = walletSourceBalances,
             currencies = ledger.currencies.sortedWith(
                 compareBy<CurrencyEntity> {
                     when (it.code.uppercase()) {
@@ -524,11 +653,14 @@ class HesabatiViewModel(
             expenseSplits = activeExpenseSplits,
             handovers = activeHandovers,
             settlements = activeSettlements,
+            intercompanyFinancings = activeIntercompanyFinancings,
+            intercompanySettlements = activeIntercompanySettlements,
             categories = prof2.categories,
             obligations = prof2.obligations,
             budgets = budgetUis,
             savingGoals = wealth.goals,
             projects = wealth.projects,
+            projectSpendByCurrency = projectSpendMap,
             goldLots = wealth.lots,
             goldDisposals = wealth.disposals,
             goldPrices = sys.goldPrices,
@@ -542,7 +674,17 @@ class HesabatiViewModel(
             auditLogs = extra.auditLogs,
             backupHistory = extra.backups,
             favoriteTemplates = extra.favorites,
-            trialBalanceRows = trialBalance,
+            trialBalanceRows = functionalTrialBalance.map {
+                ReportingEngine.TrialBalanceRow(
+                    accountRole = it.accountRole,
+                    ownerName = it.ownerName,
+                    currencyCode = it.functionalCurrencyCode,
+                    totalDebit = it.totalFunctionalDebit,
+                    totalCredit = it.totalFunctionalCredit
+                )
+            },
+            functionalTrialBalanceRows = functionalTrialBalance,
+            originalCurrencyBalanceRows = originalCurrencyBalances,
             isTrialBalanceBalanced = balanced,
             evalCurrency = evalCur,
             netWorth = netWorthEval,
@@ -558,8 +700,12 @@ class HesabatiViewModel(
             todayIncome = todayInc,
             todayExpense = todayExp,
             todayCollectionsCount = todayCols,
-            missingRateCurrencies = missingRates.toList(),
+            isValuationComplete = combinedCompleteness.isComplete,
+            unconvertedBalances = combinedCompleteness.unconvertedBalances,
+            missingRateCurrencies = combinedCompleteness.missingCurrencies,
             personalCashByCurrency = personalCashByCur,
+            savingsAllocatedByCurrency = savingsByCur,
+            personalReceivablesFromCompaniesByCurrency = positiveCompReceivablesByCur,
             expensesByCategoryThisMonth = expByCatName,
             insights = insights,
             savedDraft = TransactionEntryDraft.decode(core.prefs.savedTransactionDraftRaw),
@@ -570,17 +716,71 @@ class HesabatiViewModel(
     // ======================== USER ACTIONS ========================
 
     fun clearSnackbar() { _snackbar.value = null }
+    fun clearOperationState() { _operationState.value = OperationState.Idle }
     fun showMessage(msg: String) { _snackbar.value = msg }
     fun unlockSession() { _isUnlockedSession.value = true }
     fun lockSession() { _isUnlockedSession.value = false }
 
-    fun runSafely(successMsg: String? = null, block: suspend () -> Unit) {
+    /**
+     * Typed, cancellation-safe async executor with explicit OperationState classification
+     * and Main-thread callback so UI sheets can stay open and preserve form state on error.
+     */
+    fun runSafely(
+        successMsg: String? = null,
+        loadingLabel: String = "جاري الحفظ...",
+        onResult: ((Result<Unit>) -> Unit)? = null,
+        block: suspend () -> Unit
+    ) {
         viewModelScope.launch(Dispatchers.IO) {
+            _operationState.value = OperationState.Loading(loadingLabel)
             try {
                 block()
-                if (successMsg != null) _snackbar.value = successMsg
+                if (successMsg != null) {
+                    _operationState.value = OperationState.Success(successMsg)
+                    _snackbar.value = successMsg
+                } else {
+                    _operationState.value = OperationState.Idle
+                }
+                if (onResult != null) {
+                    withContext(Dispatchers.Main) { onResult(Result.success(Unit)) }
+                }
+            } catch (ce: CancellationException) {
+                _operationState.value = OperationState.Idle
+                throw ce
             } catch (e: Exception) {
-                _snackbar.value = e.message ?: "حدث خطأ غير متوقع"
+                val msg = e.message?.takeIf { it.isNotBlank() } ?: "حدث خطأ غير متوقع"
+                _operationState.value = when (e) {
+                    is IllegalArgumentException -> OperationState.ValidationError(msg)
+                    is AccountingException -> OperationState.AccountingError(msg)
+                    is BackupException -> OperationState.BackupError(msg)
+                    is SQLiteException -> OperationState.DatabaseError("خطأ في قاعدة البيانات المحلية: $msg")
+                    else -> OperationState.DatabaseError(msg)
+                }
+                _snackbar.value = msg
+                if (onResult != null) {
+                    withContext(Dispatchers.Main) { onResult(Result.failure(e)) }
+                }
+            }
+        }
+    }
+
+    fun runFinancialIntegrityCheck() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _isRunningIntegrityCheck.value = true
+            try {
+                val report = repository.runIntegrityAudit()
+                _integrityReport.value = report
+                _snackbar.value = if (report.isHealthy) {
+                    "فحص السلامة: جميع القواعد المحاسبية سليمة (${report.passedChecks}/${report.totalChecks})"
+                } else {
+                    "فحص السلامة: تم اكتشاف ${report.criticalCount} مشكلة حرجة و ${report.warningCount} تنبيه"
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                _snackbar.value = e.message ?: "تعذر إتمام فحص سلامة البيانات"
+            } finally {
+                _isRunningIntegrityCheck.value = false
             }
         }
     }
@@ -592,11 +792,75 @@ class HesabatiViewModel(
     fun setBlockScreenshots(enabled: Boolean) = runSafely { securityManager.setBlockScreenshots(enabled) }
     fun setBiometricEnabled(enabled: Boolean) = runSafely { securityManager.setBiometricEnabled(enabled) }
     fun setAutoLockMinutes(min: Int) = runSafely { securityManager.setAutoLockMinutes(min) }
-    fun setPin(pin: String) = runSafely("تم تفعيل رمز الحماية بنجاح") {
-        securityManager.setPin(pin)
+    fun setDailyBackupEnabled(enabled: Boolean) = runSafely { securityManager.setDailyBackupEnabled(enabled) }
+
+    fun setPin(pin: String, currentPinIfEnabled: String? = null, onResult: ((Result<Unit>) -> Unit)? = null) = runSafely(
+        successMsg = "تم حفظ رمز الحماية بنجاح",
+        onResult = onResult
+    ) {
+        securityManager.setPin(pin, currentPinIfEnabled)
         _isUnlockedSession.value = true
     }
-    fun disablePin() = runSafely("تم إلغاء رمز الحماية") { securityManager.disablePin() }
+
+    fun disablePin(currentPin: String, onResult: ((SecurityManager.PinVerifyResult) -> Unit)? = null) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = securityManager.disablePin(currentPin)
+            when (res) {
+                is SecurityManager.PinVerifyResult.Success -> _snackbar.value = "تم إلغاء رمز الحماية بنجاح"
+                is SecurityManager.PinVerifyResult.Failed -> _snackbar.value = "رمز الحماية الحالي غير صحيح (المتبقي ${res.remainingAttempts} محاولات)"
+                is SecurityManager.PinVerifyResult.LockedOut -> _snackbar.value = "الحساب مقفل مؤقتاً لمدة ${res.secondsRemaining} ثانية"
+                is SecurityManager.PinVerifyResult.CorruptedConfig -> _snackbar.value = res.message
+            }
+            if (onResult != null) {
+                withContext(Dispatchers.Main) { onResult(res) }
+            }
+        }
+    }
+
+    fun changePin(currentPin: String, newPin: String, onResult: ((SecurityManager.PinVerifyResult) -> Unit)? = null) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val res = securityManager.changePin(currentPin, newPin)
+                when (res) {
+                    is SecurityManager.PinVerifyResult.Success -> _snackbar.value = "تم تغيير رمز الحماية بنجاح"
+                    is SecurityManager.PinVerifyResult.Failed -> _snackbar.value = "رمز الحماية الحالي غير صحيح (المتبقي ${res.remainingAttempts} محاولات)"
+                    is SecurityManager.PinVerifyResult.LockedOut -> _snackbar.value = "الحساب مقفل مؤقتاً لمدة ${res.secondsRemaining} ثانية"
+                    is SecurityManager.PinVerifyResult.CorruptedConfig -> _snackbar.value = res.message
+                }
+                if (onResult != null) {
+                    withContext(Dispatchers.Main) { onResult(res) }
+                }
+            } catch (e: Exception) {
+                _snackbar.value = e.message ?: "تعذر تغيير رمز الحماية"
+            }
+        }
+    }
+
+    fun setAutoBackupPassphrase(passphrase: String, onResult: ((Result<Unit>) -> Unit)? = null) = runSafely(
+        successMsg = "تم حفظ عبارة النسخ الاحتياطي التلقائي بأمان",
+        onResult = onResult
+    ) {
+        securityManager.setAutoBackupPassphrase(passphrase)
+    }
+
+    fun clearAutoBackupPassphrase() = runSafely("تم مسح عبارة النسخ الاحتياطي التلقائي") {
+        securityManager.clearAutoBackupPassphrase()
+    }
+
+    fun setBackupSafUri(uri: String?) = runSafely(
+        if (uri != null) "تم ربط مجلد/ملف التصدير الخارجي للنسخ الاحتياطي" else "تم إلغاء ربط المسار الخارجي"
+    ) {
+        securityManager.setBackupSafUri(uri)
+    }
+
+    fun restoreBackupFromUri(uri: Uri, passphrase: String, onRestored: () -> Unit) = runSafely(
+        successMsg = "تم استعادة النسخة الاحتياطية والتحقق من سلامتها بنجاح",
+        loadingLabel = "جاري فحص واستعادة النسخة الاحتياطية...",
+        onResult = { res -> if (res.isSuccess) onRestored() }
+    ) {
+        backupEngine.restoreFromUri(uri, passphrase)
+    }
+
     fun setUserLegalIdentity(fullName: String, nationalId: String = "") = runSafely("تم حفظ بياناتك القانونية للتوثيق") {
         securityManager.setUserLegalIdentity(fullName, nationalId)
     }
@@ -612,6 +876,8 @@ class HesabatiViewModel(
                     } else {
                         securityManager.clearTransactionDraft()
                     }
+                } catch (ce: CancellationException) {
+                    throw ce
                 } catch (e: Exception) {
                     if (showToast) _snackbar.value = e.message ?: "تعذر حفظ المسودة"
                 }
@@ -626,6 +892,8 @@ class HesabatiViewModel(
                 try {
                     securityManager.clearTransactionDraft()
                     if (showToast) _snackbar.value = "تم مسح المسودة"
+                } catch (ce: CancellationException) {
+                    throw ce
                 } catch (e: Exception) {
                     if (showToast) _snackbar.value = e.message ?: "تعذر مسح المسودة"
                 }
@@ -700,6 +968,13 @@ class HesabatiViewModel(
         securityManager.completeOnboarding()
     }
 
+    private data class TransientUiState(
+        val snackbar: String?,
+        val unlocked: Boolean,
+        val operationState: OperationState,
+        val integrityReport: FinancialIntegrityChecker.IntegrityReport?,
+        val isRunningIntegrityCheck: Boolean
+    )
     private data class CoreBundle(
         val prefs: AppPreferencesState,
         val owners: List<OwnerEntity>,
@@ -747,7 +1022,9 @@ class HesabatiViewModel(
         val auditLogs: List<AuditLogEntity>,
         val backups: List<BackupHistoryEntity>,
         val favorites: List<FavoriteTemplateEntity>,
-        val debtPayments: List<DebtPaymentEntity>
+        val debtPayments: List<DebtPaymentEntity>,
+        val intercompanyFinancings: List<IntercompanyFinancingEntity>,
+        val intercompanySettlements: List<IntercompanySettlementEntity>
     )
     private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
