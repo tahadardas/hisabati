@@ -71,6 +71,45 @@ data class FinancialPreferencesSnapshot(
     val onboardingCompleted: Boolean = true
 )
 
+data class FinancialPreferencesState(
+    val onboardingCompleted: Boolean = false,
+    val evaluationCurrency: String = "USD",
+    val userFullName: String = "",
+    val userNationalId: String = ""
+)
+
+data class AppearancePreferencesState(
+    val darkMode: Boolean = false,
+    val useArabicDigits: Boolean = false,
+    val hideBalances: Boolean = false
+)
+
+data class SecurityPreferencesState(
+    val blockScreenshots: Boolean = false,
+    val pinEnabled: Boolean = false,
+    val biometricEnabled: Boolean = false,
+    val autoLockMinutes: Int = 5,
+    val failedPinAttempts: Int = 0,
+    val pinLockoutUntilEpochMs: Long = 0L,
+    val lockScreenHideNotificationDetails: Boolean = true
+)
+
+data class DraftPreferencesState(
+    val savedTransactionDraftRaw: String = "",
+    val lastCompanyId: String = "",
+    val lastWalletId: String = "",
+    val lastCurrencyCode: String = "USD",
+    val lastCategoryId: String = ""
+)
+
+data class BackupPreferencesState(
+    val dailyReminderHour: Int = 20,
+    val dailyBackupEnabled: Boolean = true,
+    val hasAutoBackupPassphrase: Boolean = false,
+    val backupSafUri: String = "",
+    val backupSafLastError: String = ""
+)
+
 /**
  * Security & Key Management Engine:
  * - Generates a 256-bit cryptographically random SQLCipher passphrase wrapped via Android Keystore AES-256-GCM.
@@ -79,6 +118,7 @@ data class FinancialPreferencesSnapshot(
  * - Hashes user PIN using PBKDF2WithHmacSHA256 (100,000 iterations) with random 16-byte salt.
  * - Fail-closed PIN verification protected by a Mutex against concurrent brute-force races.
  * - Requires current PIN verification before disabling or changing an active PIN.
+ * - Exposes isolated preference Flows (V3 FIX 37) so appearance/draft/security changes never trigger ledger recomputation.
  * - Never logs keys, PINs, or financial data.
  */
 class SecurityManager(private val context: Context) {
@@ -126,6 +166,55 @@ class SecurityManager(private val context: Context) {
         private val KEY_USER_FULL_NAME = stringPreferencesKey("user_full_name")
         private val KEY_USER_NATIONAL_ID = stringPreferencesKey("user_national_id")
         private val KEY_TRANSACTION_DRAFT = stringPreferencesKey("saved_transaction_draft_v1")
+    }
+
+    val financialPreferencesFlow: Flow<FinancialPreferencesState> = dataStore.data.map { p ->
+        FinancialPreferencesState(
+            onboardingCompleted = p[KEY_ONBOARDING_DONE] ?: false,
+            evaluationCurrency = p[KEY_EVAL_CURRENCY] ?: "USD",
+            userFullName = decryptFieldSafe(p[KEY_USER_FULL_NAME]),
+            userNationalId = decryptFieldSafe(p[KEY_USER_NATIONAL_ID])
+        )
+    }
+
+    val appearancePreferencesFlow: Flow<AppearancePreferencesState> = dataStore.data.map { p ->
+        AppearancePreferencesState(
+            darkMode = p[KEY_DARK_MODE] ?: false,
+            useArabicDigits = p[KEY_ARABIC_DIGITS] ?: false,
+            hideBalances = p[KEY_HIDE_BALANCES] ?: false
+        )
+    }
+
+    val securityPreferencesFlow: Flow<SecurityPreferencesState> = dataStore.data.map { p ->
+        SecurityPreferencesState(
+            blockScreenshots = p[KEY_BLOCK_SCREENSHOTS] ?: false,
+            pinEnabled = p[KEY_PIN_ENABLED] ?: false,
+            biometricEnabled = p[KEY_BIOMETRIC_ENABLED] ?: false,
+            autoLockMinutes = p[KEY_AUTO_LOCK_MIN] ?: 5,
+            failedPinAttempts = p[KEY_FAILED_PIN_ATTEMPTS] ?: 0,
+            pinLockoutUntilEpochMs = p[KEY_PIN_LOCKOUT_UNTIL] ?: 0L,
+            lockScreenHideNotificationDetails = p[KEY_LOCK_NOTIF_PRIVACY] ?: true
+        )
+    }
+
+    val draftStateFlow: Flow<DraftPreferencesState> = dataStore.data.map { p ->
+        DraftPreferencesState(
+            savedTransactionDraftRaw = decryptFieldSafe(p[KEY_TRANSACTION_DRAFT]),
+            lastCompanyId = p[KEY_LAST_COMPANY] ?: "",
+            lastWalletId = p[KEY_LAST_WALLET] ?: "",
+            lastCurrencyCode = p[KEY_LAST_CURRENCY] ?: "USD",
+            lastCategoryId = p[KEY_LAST_CATEGORY] ?: ""
+        )
+    }
+
+    val backupPreferencesFlow: Flow<BackupPreferencesState> = dataStore.data.map { p ->
+        BackupPreferencesState(
+            dailyReminderHour = p[KEY_REMINDER_HOUR] ?: 20,
+            dailyBackupEnabled = p[KEY_DAILY_BACKUP] ?: true,
+            hasAutoBackupPassphrase = !p[KEY_WRAPPED_AUTO_BACKUP_PASS].isNullOrBlank(),
+            backupSafUri = decryptFieldSafe(p[KEY_BACKUP_SAF_URI]),
+            backupSafLastError = p[KEY_BACKUP_SAF_LAST_ERROR] ?: ""
+        )
     }
 
     val preferencesFlow: Flow<AppPreferencesState> = dataStore.data.map { p ->
@@ -278,9 +367,14 @@ class SecurityManager(private val context: Context) {
     }
 
     /**
-     * Imports financial preferences from a verified backup archive without altering local device security (PIN/biometric/Keystore).
+     * Imports financial preferences from a verified backup archive without altering local device security
+     * (PIN/biometric/Keystore). When [fullRestore] is true (V3 FIX 07), blank identity values erase stale
+     * previous identity values rather than mixing two users' financial preferences.
      */
-    suspend fun importFinancialPreferences(snapshot: FinancialPreferencesSnapshot) {
+    suspend fun importFinancialPreferences(
+        snapshot: FinancialPreferencesSnapshot,
+        fullRestore: Boolean = true
+    ) {
         dataStore.edit { prefs ->
             prefs[KEY_EVAL_CURRENCY] = snapshot.evaluationCurrency.ifBlank { "USD" }
             prefs[KEY_ARABIC_DIGITS] = snapshot.useArabicDigits
@@ -288,14 +382,24 @@ class SecurityManager(private val context: Context) {
             prefs[KEY_DAILY_BACKUP] = snapshot.dailyBackupEnabled
             prefs[KEY_REMINDER_HOUR] = snapshot.dailyReminderHour.coerceIn(0, 23)
             prefs[KEY_LAST_CURRENCY] = snapshot.lastCurrencyCode.ifBlank { "USD" }
-            if (snapshot.onboardingCompleted) {
+            if (fullRestore) {
+                prefs[KEY_ONBOARDING_DONE] = snapshot.onboardingCompleted
+                prefs.remove(KEY_TRANSACTION_DRAFT)
+                prefs.remove(KEY_LAST_COMPANY)
+                prefs.remove(KEY_LAST_WALLET)
+                prefs.remove(KEY_LAST_CATEGORY)
+            } else if (snapshot.onboardingCompleted) {
                 prefs[KEY_ONBOARDING_DONE] = true
             }
             if (snapshot.userFullName.isNotBlank()) {
                 prefs[KEY_USER_FULL_NAME] = encryptField(snapshot.userFullName.trim())
+            } else if (fullRestore) {
+                prefs.remove(KEY_USER_FULL_NAME)
             }
             if (snapshot.userNationalId.isNotBlank()) {
                 prefs[KEY_USER_NATIONAL_ID] = encryptField(snapshot.userNationalId.trim())
+            } else if (fullRestore) {
+                prefs.remove(KEY_USER_NATIONAL_ID)
             }
         }
     }

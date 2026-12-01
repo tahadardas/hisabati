@@ -8,7 +8,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -40,7 +42,6 @@ import com.example.hesabati.core.database.ReportSnapshotEntity
 import com.example.hesabati.core.database.SettlementEntity
 import com.example.hesabati.core.designsystem.*
 import com.example.hesabati.core.model.*
-import com.example.hesabati.core.money.ArabicTextUtils
 import com.example.hesabati.core.money.MoneyFormatter
 import com.example.hesabati.core.reporting.ArabicPdfGenerator
 import com.example.hesabati.core.reporting.ReportingEngine
@@ -49,8 +50,10 @@ import com.example.hesabati.core.reporting.XlsxCsvEngine
 import com.example.hesabati.data.OperationRequestIdentity
 import com.example.hesabati.integration.ContactsImporter
 import com.example.hesabati.viewmodel.CompanyDashboardUi
-import com.example.hesabati.viewmodel.HesabatiUiState
+import com.example.hesabati.viewmodel.CompanyDetailUiState
+import com.example.hesabati.viewmodel.CompanyListUiState
 import com.example.hesabati.viewmodel.HesabatiViewModel
+import com.example.hesabati.viewmodel.OperationKey
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -61,22 +64,29 @@ import java.time.ZoneId
 
 @Composable
 fun CompaniesScreen(
-    uiState: HesabatiUiState,
+    companyListState: CompanyListUiState,
+    companyDetailState: CompanyDetailUiState,
     viewModel: HesabatiViewModel,
+    listState: LazyListState = rememberLazyListState(),
     onQuickAction: (TransactionType) -> Unit
 ) {
     var selectedCompanyId by remember { mutableStateOf<String?>(null) }
     var showAddCompanyDialog by remember { mutableStateOf(false) }
+    var isExportingCardReport by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    val selectedDashboard = uiState.companyDashboards.firstOrNull { it.company.id == selectedCompanyId }
+    LaunchedEffect(selectedCompanyId) {
+        viewModel.selectCompanyDetail(selectedCompanyId)
+    }
+
+    val selectedDashboard = companyListState.companyDashboards.firstOrNull { it.company.id == selectedCompanyId }
 
     if (selectedDashboard != null) {
         BackHandler { selectedCompanyId = null }
         CompanyDetailScreen(
             dashboard = selectedDashboard,
-            uiState = uiState,
+            detailState = companyDetailState,
             viewModel = viewModel,
             onBack = { selectedCompanyId = null },
             onQuickAction = onQuickAction
@@ -109,7 +119,7 @@ fun CompaniesScreen(
             }
             Spacer(Modifier.height(12.dp))
 
-            if (uiState.companyDashboards.isEmpty()) {
+            if (companyListState.companyDashboards.isEmpty()) {
                 EmptyStateCard(
                     icon = Icons.Filled.Business,
                     title = "لا توجد شركات مضافة بعد",
@@ -119,12 +129,13 @@ fun CompaniesScreen(
                 )
             } else {
                 LazyColumn(
+                    state = listState,
                     contentPadding = PaddingValues(bottom = 96.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    items(uiState.companyDashboards, key = { it.company.id }) { cd ->
+                    items(companyListState.companyDashboards, key = { it.company.id }) { cd ->
                         val cur = cd.currencyCode
-                        val fmt = { v: BigDecimal -> MoneyFormatter.format(v, cur, uiState.prefs.useArabicDigits, uiState.prefs.hideBalances) }
+                        val fmt = { v: BigDecimal -> MoneyFormatter.format(v, cur, companyListState.useArabicDigits, companyListState.hideBalances) }
                         HesabatiCard(
                             onClick = { selectedCompanyId = cd.company.id },
                             modifier = Modifier.testTag("company_card_${cd.company.shortCode}")
@@ -164,25 +175,36 @@ fun CompaniesScreen(
                             }
                             Spacer(Modifier.height(10.dp))
                             Button(
+                                enabled = !isExportingCardReport,
                                 onClick = {
+                                    if (isExportingCardReport) return@Button
+                                    isExportingCardReport = true
                                     scope.launch {
-                                        val (text, snapId) = generateAndSaveCompanyDailyReport(cd, uiState, viewModel)
-                                        if (cd.company.primaryAccountantWhatsapp.isBlank()) {
-                                            viewModel.showMessage("أضف رقم واتساب المحاسب داخل بطاقة الشركة للإرسال المباشر — سيتم فتح اختيار المحادثة")
-                                        }
-                                        val ch = ShareManager.shareDirectToWhatsAppPhone(
-                                            context = context,
-                                            phoneNumber = cd.company.primaryAccountantWhatsapp,
-                                            text = text,
-                                            preferBusiness = false
-                                        )
-                                        viewModel.runSafely {
-                                            viewModel.repository.recordShareAndConfirmation(
-                                                snapId,
-                                                cd.company.id,
-                                                ch,
-                                                cd.company.primaryAccountantWhatsapp
+                                        try {
+                                            val (text, snapId) = generateAndSaveCompanyDailyReport(
+                                                dashboard = cd,
+                                                useArabicDigits = companyListState.useArabicDigits,
+                                                viewModel = viewModel
                                             )
+                                            if (cd.company.primaryAccountantWhatsapp.isBlank()) {
+                                                viewModel.showMessage("أضف رقم واتساب المحاسب داخل بطاقة الشركة للإرسال المباشر — سيتم فتح اختيار المحادثة")
+                                            }
+                                            val ch = ShareManager.shareDirectToWhatsAppPhone(
+                                                context = context,
+                                                phoneNumber = cd.company.primaryAccountantWhatsapp,
+                                                text = text,
+                                                preferBusiness = false
+                                            )
+                                            viewModel.runSafely {
+                                                viewModel.repository.recordShareAndConfirmation(
+                                                    snapId,
+                                                    cd.company.id,
+                                                    ch,
+                                                    cd.company.primaryAccountantWhatsapp
+                                                )
+                                            }
+                                        } finally {
+                                            isExportingCardReport = false
                                         }
                                     }
                                 },
@@ -206,7 +228,7 @@ fun CompaniesScreen(
 
     if (showAddCompanyDialog) {
         AddCompanyDialog(
-            uiState = uiState,
+            companyListState = companyListState,
             viewModel = viewModel,
             onDismiss = { showAddCompanyDialog = false }
         )
@@ -216,7 +238,7 @@ fun CompaniesScreen(
 @Composable
 private fun CompanyDetailScreen(
     dashboard: CompanyDashboardUi,
-    uiState: HesabatiUiState,
+    detailState: CompanyDetailUiState,
     viewModel: HesabatiViewModel,
     onBack: () -> Unit,
     onQuickAction: (TransactionType) -> Unit
@@ -226,19 +248,20 @@ private fun CompanyDetailScreen(
     val semantic = LocalHesabatiColors.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    fun fmt(v: BigDecimal) = MoneyFormatter.format(v, cur, uiState.prefs.useArabicDigits, uiState.prefs.hideBalances)
+    fun fmt(v: BigDecimal) = MoneyFormatter.format(v, cur, detailState.useArabicDigits, detailState.hideBalances)
 
     var subTab by remember { mutableIntStateOf(0) }
     var showWhatsAppPreview by remember { mutableStateOf(false) }
     var showEditAccountantDialog by remember { mutableStateOf(false) }
     var previewReportText by remember { mutableStateOf("") }
     var previewSnapshotId by remember { mutableStateOf<String?>(null) }
+    var isPreparingReport by remember { mutableStateOf(false) }
+    var isExportingPdf by remember { mutableStateOf(false) }
     var settlingSplit by remember { mutableStateOf<ExpenseFundingSplitEntity?>(null) }
     var approvingIntercompany by remember { mutableStateOf<IntercompanyFinancingEntity?>(null) }
     var settlingIntercompany by remember { mutableStateOf<IntercompanyFinancingEntity?>(null) }
     var reversingApprovalSettlement by remember { mutableStateOf<SettlementEntity?>(null) }
     var showAddCustomerDialog by remember { mutableStateOf(false) }
-    var customerSearch by remember { mutableStateOf("") }
     var importedContactsPreview by remember { mutableStateOf<List<ContactsImporter.DeviceContactCandidate>?>(null) }
     var importedRowsPreview by remember { mutableStateOf<List<XlsxCsvEngine.ParsedCustomerRow>?>(null) }
 
@@ -271,41 +294,44 @@ private fun CompanyDetailScreen(
         }
     }
 
-    val compAdvances = uiState.advances.filter { it.companyId == company.id }
-    val compCollections = uiState.collections.filter { it.companyId == company.id }
-    val compExpenses = uiState.companyExpenses.filter { it.companyId == company.id }
-    val compExpenseIds = compExpenses.map { it.id }.toSet()
-    val compSplits = uiState.expenseSplits.filter { it.companyExpenseId in compExpenseIds }
-    val compHandovers = uiState.handovers.filter { it.companyId == company.id }
-    val compSettlements = uiState.settlements.filter { it.companyId == company.id }
-    val compIntercompany = uiState.intercompanyFinancings.filter { it.borrowerCompanyId == company.id || it.lenderCompanyId == company.id }
-    val compCustomerIds = uiState.companyCustomerLinks.filter { it.companyId == company.id }.map { it.customerId }.toSet()
-    val compCustomers = uiState.customers.filter { c ->
-        val inComp = compCustomerIds.isEmpty() || c.id in compCustomerIds
-        val q = ArabicTextUtils.normalizeArabicSearch(customerSearch)
-        inComp && (q.isBlank() || c.normalizedSearchName.contains(q) || c.normalizedPrimaryPhone.contains(q))
-    }
+    val compAdvances = detailState.advances
+    val compCollections = detailState.collections
+    val compExpenses = detailState.expenses
+    val compSplitsByExpense = detailState.expenseSplitsByExpenseId
+    val compSettlements = detailState.settlements
+    val compIntercompany = detailState.intercompanyFinancings
+    val compCustomers = detailState.customers
 
     fun prepareDailyReport(sendDirectImmediately: Boolean = false) {
+        if (isPreparingReport) return
+        isPreparingReport = true
         scope.launch {
-            val (text, snapId) = generateAndSaveCompanyDailyReport(dashboard, uiState, viewModel)
-            previewReportText = text
-            previewSnapshotId = snapId
-            if (sendDirectImmediately) {
-                if (company.primaryAccountantWhatsapp.isBlank()) {
-                    viewModel.showMessage("لم يتم تسجيل رقم واتساب للمحاسب — يمكنك إضافته من «تعديل رقم المحاسب» أو اختيار المحادثة الآن")
-                }
-                val ch = ShareManager.shareDirectToWhatsAppPhone(
-                    context = context,
-                    phoneNumber = company.primaryAccountantWhatsapp,
-                    text = text,
-                    preferBusiness = false
+            try {
+                val (text, snapId) = generateAndSaveCompanyDailyReport(
+                    dashboard = dashboard,
+                    useArabicDigits = detailState.useArabicDigits,
+                    viewModel = viewModel
                 )
-                viewModel.runSafely {
-                    viewModel.repository.recordShareAndConfirmation(snapId, company.id, ch, company.primaryAccountantWhatsapp)
+                previewReportText = text
+                previewSnapshotId = snapId
+                if (sendDirectImmediately) {
+                    if (company.primaryAccountantWhatsapp.isBlank()) {
+                        viewModel.showMessage("لم يتم تسجيل رقم واتساب للمحاسب — يمكنك إضافته من «تعديل رقم المحاسب» أو اختيار المحادثة الآن")
+                    }
+                    val ch = ShareManager.shareDirectToWhatsAppPhone(
+                        context = context,
+                        phoneNumber = company.primaryAccountantWhatsapp,
+                        text = text,
+                        preferBusiness = false
+                    )
+                    viewModel.runSafely {
+                        viewModel.repository.recordShareAndConfirmation(snapId, company.id, ch, company.primaryAccountantWhatsapp)
+                    }
+                } else {
+                    showWhatsAppPreview = true
                 }
-            } else {
-                showWhatsAppPreview = true
+            } finally {
+                isPreparingReport = false
             }
         }
     }
@@ -352,7 +378,7 @@ private fun CompanyDetailScreen(
             Tab(selected = subTab == 1, onClick = { subTab = 1 }, text = { Text("السلف (${compAdvances.size})") })
             Tab(selected = subTab == 2, onClick = { subTab = 2 }, text = { Text("المقبوضات (${compCollections.size})") })
             Tab(selected = subTab == 3, onClick = { subTab = 3 }, text = { Text("مركز التسويات") })
-            Tab(selected = subTab == 4, onClick = { subTab = 4 }, text = { Text("الزبائن (${compCustomers.size})") })
+            Tab(selected = subTab == 4, onClick = { subTab = 4 }, text = { Text("الزبائن (${detailState.customerCount})") })
         }
 
         when (subTab) {
@@ -485,6 +511,13 @@ private fun CompanyDetailScreen(
                                 }
                             }
                         }
+                        if (detailState.advancesHasMore) {
+                            item(key = "adv_load_more") {
+                                OutlinedButton(onClick = { viewModel.loadMoreCompanyAdvances() }, modifier = Modifier.fillMaxWidth()) {
+                                    Text("تحميل المزيد من السلف")
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -513,6 +546,13 @@ private fun CompanyDetailScreen(
                                 }
                             }
                         }
+                        if (detailState.collectionsHasMore) {
+                            item(key = "col_load_more") {
+                                OutlinedButton(onClick = { viewModel.loadMoreCompanyCollections() }, modifier = Modifier.fillMaxWidth()) {
+                                    Text("تحميل المزيد من المقبوضات")
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -520,14 +560,22 @@ private fun CompanyDetailScreen(
             3 -> {
                 // Settlement Center (strictly separates accounting approval vs cash reimbursement + Intercompany)
                 // FIX 25: OTHER_COMPANY_EXCEPTION splits are approved exclusively through activeIntercompany below.
-                val pendingSplits = compSplits.filter {
-                    it.sourceType != FundingSourceType.OTHER_COMPANY_EXCEPTION && (
-                        it.pendingApprovalAmount > BigDecimal.ZERO ||
-                            (it.sourceType == FundingSourceType.PERSONAL_CASH && it.remainingToReimburse > BigDecimal.ZERO)
-                        )
+                val pendingSplits = remember(compExpenses, compSplitsByExpense) {
+                    compExpenses.flatMap { exp ->
+                        compSplitsByExpense[exp.id].orEmpty()
+                            .filter {
+                                it.sourceType != FundingSourceType.OTHER_COMPANY_EXCEPTION && (
+                                    it.pendingApprovalAmount > BigDecimal.ZERO ||
+                                        (it.sourceType == FundingSourceType.PERSONAL_CASH && it.remainingToReimburse > BigDecimal.ZERO)
+                                    )
+                            }
+                            .map { sp -> exp to sp }
+                    }
                 }
-                val activeIntercompany = compIntercompany.filter {
-                    it.remainingToApprove > BigDecimal.ZERO || it.remainingToSettle > BigDecimal.ZERO
+                val activeIntercompany = remember(compIntercompany) {
+                    compIntercompany.filter {
+                        it.remainingToApprove > BigDecimal.ZERO || it.remainingToSettle > BigDecimal.ZERO
+                    }
                 }
                 LazyColumn(contentPadding = PaddingValues(16.dp, 12.dp, 16.dp, 96.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     item {
@@ -538,11 +586,10 @@ private fun CompanyDetailScreen(
                             EmptyStateCard(Icons.Filled.CheckCircle, "جميع المصاريف مسوّاة", "لا توجد مصاريف معلقة بانتظار اعتماد المحاسب أو الاسترداد حالياً.")
                         }
                     } else {
-                        items(pendingSplits, key = { it.id }) { split ->
-                            val exp = compExpenses.firstOrNull { it.id == split.companyExpenseId }
+                        items(pendingSplits, key = { it.second.id }) { (exp, split) ->
                             HesabatiCard {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text(exp?.description ?: "مصروف شركة", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                                    Text(exp.description, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                                     if (split.sourceType == FundingSourceType.PERSONAL_CASH) {
                                         Text(
                                             "المصدر: ${split.sourceType.labelAr} • متبقي للاعتماد المحاسبي: ${fmt(split.pendingApprovalAmount)} • متبقي للاسترداد النقدي: ${fmt(split.remainingToReimburse)}",
@@ -594,10 +641,10 @@ private fun CompanyDetailScreen(
                         }
                         items(activeIntercompany, key = { it.id }) { ic ->
                             val isBorrower = ic.borrowerCompanyId == company.id
-                            val otherCompName = uiState.companies.firstOrNull {
+                            val otherCompName = detailState.companies.firstOrNull {
                                 it.id == if (isBorrower) ic.lenderCompanyId else ic.borrowerCompanyId
                             }?.name ?: "شركة أخرى"
-                            val fmtIc = { v: BigDecimal -> MoneyFormatter.format(v, ic.currencyCode, uiState.prefs.useArabicDigits, uiState.prefs.hideBalances) }
+                            val fmtIc = { v: BigDecimal -> MoneyFormatter.format(v, ic.currencyCode, detailState.useArabicDigits, detailState.hideBalances) }
                             HesabatiCard {
                                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -671,18 +718,39 @@ private fun CompanyDetailScreen(
                             }
                         }
                     }
+                    if (detailState.settlementsHasMore) {
+                        item(key = "settle_load_more") {
+                            OutlinedButton(onClick = { viewModel.loadMoreCompanySettlements() }, modifier = Modifier.fillMaxWidth()) {
+                                Text("تحميل المزيد من التسويات")
+                            }
+                        }
+                    }
+                    if (detailState.expensesHasMore) {
+                        item(key = "exp_load_more") {
+                            OutlinedButton(onClick = { viewModel.loadMoreCompanyExpenses() }, modifier = Modifier.fillMaxWidth()) {
+                                Text("عرض المزيد من مصاريف الشركة")
+                            }
+                        }
+                    }
                 }
             }
 
             4 -> {
-                // Customers & Import (Contacts, Excel, CSV, Template)
+                // Customers & Import (Contacts, Excel, CSV, Template) — SQLite debounced search & pagination
                 Column(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
                     Spacer(Modifier.height(10.dp))
                     OutlinedTextField(
-                        value = customerSearch,
-                        onValueChange = { customerSearch = it },
+                        value = detailState.customerSearchQuery,
+                        onValueChange = { viewModel.setCompanyCustomerSearch(it) },
                         placeholder = { Text("بحث بالاسم العربي أو رقم الهاتف...") },
                         leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                        trailingIcon = {
+                            if (detailState.customerSearchQuery.isNotBlank()) {
+                                IconButton(onClick = { viewModel.setCompanyCustomerSearch("") }) {
+                                    Icon(Icons.Filled.Clear, contentDescription = "مسح")
+                                }
+                            }
+                        },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -715,14 +783,18 @@ private fun CompanyDetailScreen(
                             Text("Excel/CSV", style = MaterialTheme.typography.labelMedium)
                         }
                         IconButton(onClick = {
-                            val dir = File(context.cacheDir, "exports").apply { mkdirs() }
-                            val tpl = XlsxCsvEngine.writeXlsxWorkbook(
-                                File(dir, "hesabati_customers_template.xlsx"),
-                                "قالب الزبائن",
-                                listOf("الاسم", "الهاتف", "رقم الحساب", "العنوان", "ملاحظات"),
-                                listOf(listOf("شركة مثال التجارية", "+963900000000", "ACC-101", "دمشق", "زبون جملة"))
-                            )
-                            ShareManager.shareFileViaFileProvider(context, tpl, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "قالب استيراد الزبائن")
+                            scope.launch {
+                                val tpl = withContext(Dispatchers.IO) {
+                                    val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+                                    XlsxCsvEngine.writeXlsxWorkbook(
+                                        File(dir, "hesabati_customers_template.xlsx"),
+                                        "قالب الزبائن",
+                                        listOf("الاسم", "الهاتف", "رقم الحساب", "العنوان", "ملاحظات"),
+                                        listOf(listOf("شركة مثال التجارية", "+963900000000", "ACC-101", "دمشق", "زبون جملة"))
+                                    )
+                                }
+                                ShareManager.shareFileViaFileProvider(context, tpl, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "قالب استيراد الزبائن")
+                            }
                         }) {
                             Icon(Icons.Filled.Download, contentDescription = "قالب Excel")
                         }
@@ -730,14 +802,20 @@ private fun CompanyDetailScreen(
                     Spacer(Modifier.height(8.dp))
                     LazyColumn(contentPadding = PaddingValues(bottom = 96.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         items(compCustomers, key = { it.id }) { cust ->
-                            val link = uiState.companyCustomerLinks.firstOrNull { it.companyId == company.id && it.customerId == cust.id }
                             HesabatiCard {
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                                     Column(Modifier.weight(1f)) {
                                         Text(cust.fullName, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                                        Text("${cust.primaryPhone.ifBlank { "بدون هاتف" }} • حساب: ${link?.companyAccountNumber?.ifBlank { "-" } ?: "-"}", style = MaterialTheme.typography.bodySmall, color = semantic.textSecondary)
+                                        Text(cust.primaryPhone.ifBlank { "بدون هاتف" }, style = MaterialTheme.typography.bodySmall, color = semantic.textSecondary)
                                     }
                                     Icon(Icons.Filled.Person, contentDescription = null, tint = semantic.income)
+                                }
+                            }
+                        }
+                        if (detailState.customersHasMore) {
+                            item(key = "cust_load_more") {
+                                OutlinedButton(onClick = { viewModel.loadMoreCompanyCustomers() }, modifier = Modifier.fillMaxWidth()) {
+                                    Text("تحميل المزيد من الزبائن")
                                 }
                             }
                         }
@@ -777,13 +855,30 @@ private fun CompanyDetailScreen(
                             ShareManager.copyToClipboard(context, "تقرير حساباتي", previewReportText)
                             viewModel.showMessage("تم نسخ التقرير")
                         }, modifier = Modifier.weight(1f)) { Text("نسخ") }
-                        OutlinedButton(onClick = {
-                            val pdf = ArabicPdfGenerator.generateReportPdf(context, "التقرير المالي اليومي - ${company.name}", "صادر عن تطبيق حساباتي", previewReportText)
-                            ShareManager.shareFileViaFileProvider(context, pdf, "application/pdf", "التقرير اليومي PDF")
-                            previewSnapshotId?.let { id ->
-                                viewModel.runSafely { viewModel.repository.recordShareAndConfirmation(id, company.id, "PDF_SHARE", company.primaryAccountantWhatsapp) }
-                            }
-                        }, modifier = Modifier.weight(1f)) { Text("PDF عربي") }
+                        OutlinedButton(
+                            enabled = !isExportingPdf,
+                            onClick = {
+                                if (isExportingPdf) return@OutlinedButton
+                                isExportingPdf = true
+                                scope.launch {
+                                    try {
+                                        val pdf = ArabicPdfGenerator.generateReportPdfAsync(
+                                            context,
+                                            "التقرير المالي اليومي - ${company.name}",
+                                            "صادر عن تطبيق حساباتي",
+                                            previewReportText
+                                        )
+                                        ShareManager.shareFileViaFileProvider(context, pdf, "application/pdf", "التقرير اليومي PDF")
+                                        previewSnapshotId?.let { id ->
+                                            viewModel.runSafely { viewModel.repository.recordShareAndConfirmation(id, company.id, "PDF_SHARE", company.primaryAccountantWhatsapp) }
+                                        }
+                                    } finally {
+                                        isExportingPdf = false
+                                    }
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) { Text(if (isExportingPdf) "جاري التحضير..." else "PDF عربي") }
                     }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Button(
@@ -1062,7 +1157,7 @@ private fun CompanyDetailScreen(
 
     // Intercompany Cash Settlement Dialog (FIX 19 & FIX 48)
     settlingIntercompany?.let { ic ->
-        val icWallets = uiState.wallets.filter { it.wallet.defaultCurrencyCode.equals(ic.currencyCode, ignoreCase = true) }
+        val icWallets = detailState.wallets.filter { it.wallet.defaultCurrencyCode.equals(ic.currencyCode, ignoreCase = true) }
         var amtText by remember(ic.id) { mutableStateOf(ic.remainingToSettle.stripTrailingZeros().toPlainString()) }
         var debtorWalletId by remember(ic.id) { mutableStateOf(icWallets.firstOrNull()?.wallet?.id.orEmpty()) }
         var creditorWalletId by remember(ic.id) { mutableStateOf(icWallets.firstOrNull()?.wallet?.id.orEmpty()) }
@@ -1344,28 +1439,30 @@ private fun CompanyDetailScreen(
 
 /**
  * Computes exact ledger-based carried-forward opening cash and strictly currency-isolated
- * company daily report text, saving an immutable ReportSnapshotEntity.
+ * company daily report text using direct SQLite snapshots on Dispatchers.IO, saving an immutable ReportSnapshotEntity.
  */
 private suspend fun generateAndSaveCompanyDailyReport(
     dashboard: CompanyDashboardUi,
-    uiState: HesabatiUiState,
+    useArabicDigits: Boolean,
     viewModel: HesabatiViewModel
 ): Pair<String, String> = withContext(Dispatchers.IO) {
     val company = dashboard.company
     val cur = dashboard.currencyCode
     val todayStart = LocalDate.now().atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+    val profDao = viewModel.repository.db.professionalDao()
 
-    val compAdvances = uiState.advances.filter { it.companyId == company.id }
-    val compCollections = uiState.collections.filter { it.companyId == company.id }
-    val compExpensesForCur = uiState.companyExpenses.filter { it.companyId == company.id && it.currencyCode.equals(cur, true) }
-    val curExpenseIds = compExpensesForCur.map { it.id }.toSet()
-    val compSplitsForCur = uiState.expenseSplits.filter { it.companyExpenseId in curExpenseIds }
-    val compHandovers = uiState.handovers.filter { it.companyId == company.id }
+    val compAdvances = profDao.getCompanyAdvances(company.id).filter { !it.isReversed }
+    val compCollections = profDao.getCompanyCollections(company.id).filter { !it.isReversed }
+    val compExpensesForCur = profDao.getCompanyExpenses(company.id).filter { !it.isReversed && it.currencyCode.equals(cur, true) }
+    val compSplitsForCur = compExpensesForCur.flatMap { exp -> profDao.getSplitsForExpense(exp.id) }
+    val compHandovers = profDao.getCompanyHandovers(company.id).filter { !it.isReversed }
+    val compIntercompany = profDao.getAllIntercompanyFinancingsOnce().filter { !it.isReversed }
 
     val todayAdvs = compAdvances.filter { it.receivedAtEpochMs >= todayStart && it.currencyCode.equals(cur, true) }
     val todayCols = compCollections.filter { it.collectedAtEpochMs >= todayStart && it.currencyCode.equals(cur, true) }
+    val splitsByExp = compSplitsForCur.groupBy { it.companyExpenseId }
     val todayExps = compExpensesForCur.filter { it.expenseDateEpochMs >= todayStart }
-        .map { exp -> exp to compSplitsForCur.filter { it.companyExpenseId == exp.id } }
+        .map { exp -> exp to splitsByExp[exp.id].orEmpty() }
     val todayHands = compHandovers.filter { it.handedOverAtEpochMs >= todayStart && it.currencyCode.equals(cur, true) }
 
     val (carriedAdv, carriedCol) = viewModel.repository.computeCompanyOpeningCashForDate(
@@ -1382,10 +1479,10 @@ private suspend fun generateAndSaveCompanyDailyReport(
         .fold(BigDecimal.ZERO) { a, s -> a.add(s.pendingApprovalAmount) }
     val approvedExpsTotal = compExpensesForCur.fold(BigDecimal.ZERO) { a, e -> a.add(e.approvedAmount) }
     val unapprovedExpsTotal = compExpensesForCur.fold(BigDecimal.ZERO) { a, e -> a.add(e.unapprovedAmount) }
-    val icSummaryLines = uiState.intercompanyFinancings
+    val icSummaryLines = compIntercompany
         .filter { (it.borrowerCompanyId == company.id || it.lenderCompanyId == company.id) && it.currencyCode.equals(cur, true) && it.remainingToSettle > BigDecimal.ZERO }
         .map { ic ->
-            val fmtIc = MoneyFormatter.format(ic.remainingToSettle, cur, uiState.prefs.useArabicDigits, hideBalances = false)
+            val fmtIc = MoneyFormatter.format(ic.remainingToSettle, cur, useArabicDigits, hideBalances = false)
             if (ic.borrowerCompanyId == company.id) "تمويل استثنائي مستحق السداد (متبقي للتسوية): $fmtIc"
             else "تمويل استثنائي ممنوح لشركة أخرى (متبقي للاسترداد): $fmtIc"
         }
@@ -1411,7 +1508,7 @@ private suspend fun generateAndSaveCompanyDailyReport(
         unapprovedExpensesTotal = unapprovedExpsTotal,
         intercompanySummaryLines = icSummaryLines
     )
-    val text = ReportingEngine.buildCompanyDailyWhatsAppText(reportData, uiState.prefs.useArabicDigits)
+    val text = ReportingEngine.buildCompanyDailyWhatsAppText(reportData, useArabicDigits)
     val snap = ReportSnapshotEntity(
         reportNumber = repNum,
         reportType = ReportType.COMPANY_DAILY,
@@ -1426,7 +1523,7 @@ private suspend fun generateAndSaveCompanyDailyReport(
 
 @Composable
 private fun AddCompanyDialog(
-    uiState: HesabatiUiState,
+    companyListState: CompanyListUiState,
     viewModel: HesabatiViewModel,
     onDismiss: () -> Unit
 ) {
@@ -1459,7 +1556,7 @@ private fun AddCompanyDialog(
                     keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
                     singleLine = true
                 )
-                ChipSelectorRow(uiState.currencies.map { it.code to "${it.code} (${it.symbol})" }, baseCurrency, { baseCurrency = it })
+                ChipSelectorRow(companyListState.currencies.map { it.code to "${it.code} (${it.symbol})" }, baseCurrency, { baseCurrency = it })
                 OutlinedTextField(
                     value = accName,
                     onValueChange = { accName = it },
@@ -1489,7 +1586,7 @@ private fun AddCompanyDialog(
                         accountantName = accName,
                         accountantWhatsapp = accWhatsapp,
                         openingAdvanceBalance = openingAdv.toBigDecimalOrNull() ?: BigDecimal.ZERO,
-                        openingWalletId = uiState.wallets.firstOrNull {
+                        openingWalletId = companyListState.wallets.firstOrNull {
                             it.wallet.defaultCurrencyCode.equals(baseCurrency, ignoreCase = true)
                         }?.wallet?.id
                     )

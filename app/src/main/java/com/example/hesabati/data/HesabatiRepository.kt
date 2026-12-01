@@ -20,6 +20,7 @@ import com.example.hesabati.core.model.*
 import com.example.hesabati.core.money.ArabicTextUtils
 import com.example.hesabati.core.money.IsoCurrencies
 import com.example.hesabati.core.money.Money
+import com.example.hesabati.core.money.MoneyFactory
 import com.example.hesabati.core.smart.GoldValuationEngine
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.Serializable
@@ -75,7 +76,7 @@ class HesabatiRepository(
     private val closingDao = db.closingReportingDao()
 
     private val postingService = LedgerPostingService(adminDao, ledgerDao, profDao, personalDao, closingDao)
-    private val reversalService = ReversalRollbackService(adminDao, ledgerDao, profDao, personalDao, postingService)
+    private val reversalService = ReversalRollbackService(adminDao, ledgerDao, profDao, personalDao, closingDao, postingService)
     private val closingService = ClosingService(db, adminDao, ledgerDao, profDao, closingDao, postingService)
     private val payloadJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
@@ -110,9 +111,13 @@ class HesabatiRepository(
     val walletAllowedOwners: Flow<List<WalletAllowedOwnerEntity>> = adminDao.observeWalletAllowedOwners()
     val auditLogs: Flow<List<AuditLogEntity>> = adminDao.observeAuditLogs()
     val integrityConflicts: Flow<List<IntegrityConflictEntity>> = adminDao.observeUnresolvedIntegrityConflicts()
+    val allIntegrityConflicts: Flow<List<IntegrityConflictEntity>> = adminDao.observeAllIntegrityConflicts()
 
     val transactions: Flow<List<FinancialTransactionEntity>> = ledgerDao.observeAllTransactions()
+    val recentTransactions: Flow<List<FinancialTransactionEntity>> = ledgerDao.observeRecentTransactions(10)
+    val transactionCount: Flow<Int> = ledgerDao.observeTransactionCount()
     val postedJournalLines: Flow<List<JournalLineEntity>> = ledgerDao.observeAllPostedJournalLines()
+    val postedLineProjections: Flow<List<JournalLineBalanceProjection>> = ledgerDao.observeAllPostedLineProjections()
 
     val customers: Flow<List<CustomerEntity>> = profDao.observeActiveCustomers()
     val companyCustomerLinks: Flow<List<CompanyCustomerLinkEntity>> = profDao.observeCompanyCustomerLinks()
@@ -147,7 +152,109 @@ class HesabatiRepository(
 
     fun observeAccountants(companyId: String): Flow<List<AccountantEntity>> = adminDao.observeAccountants(companyId)
     fun observeCompanyConfirmations(companyId: String): Flow<List<AccountantConfirmationEntity>> = profDao.observeCompanyConfirmations(companyId)
-    fun searchCustomers(query: String): Flow<List<CustomerEntity>> = profDao.searchCustomers(ArabicTextUtils.normalizeArabicSearch(query))
+    fun searchCustomers(query: String): Flow<List<CustomerEntity>> =
+        profDao.searchCustomers(escapeLike(ArabicTextUtils.normalizeArabicSearch(query)))
+
+    // ======================== PAGINATED & TARGETED QUERIES (V3 FIX 41, 43, 49, 50, 52) ========================
+
+    fun observeDebtPaymentsForDebt(debtId: String): Flow<List<DebtPaymentEntity>> =
+        personalDao.observeDebtPayments(debtId)
+
+    suspend fun getActiveDebtPaymentsForDebt(debtId: String): List<DebtPaymentEntity> =
+        personalDao.getActiveDebtPaymentsForDebt(debtId)
+
+    suspend fun searchTransactionsPage(
+        query: String,
+        typeFilter: TransactionType? = null,
+        companyIdFilter: String? = null,
+        fromEpochMs: Long? = null,
+        toEpochMs: Long? = null,
+        scopeFilter: String? = null,
+        cursor: FinancialTransactionEntity? = null,
+        limit: Int = 50
+    ): List<FinancialTransactionEntity> {
+        val normQuery = ArabicTextUtils.normalizeArabicSearch(query)
+        val escaped = escapeLike(normQuery)
+        val typeStr = typeFilter?.name
+        val compStr = companyIdFilter?.takeIf { it.isNotBlank() }
+        val matchedTypes = if (normQuery.isNotBlank()) {
+            TransactionType.entries.filter {
+                ArabicTextUtils.normalizeArabicSearch(it.labelAr).contains(normQuery)
+            }.map { it.name }
+        } else {
+            emptyList()
+        }
+        val hasMatchedTypes = if (matchedTypes.isNotEmpty()) 1 else 0
+        val matchedParam = matchedTypes.ifEmpty { listOf("__NONE__") }
+        return if (cursor == null) {
+            ledgerDao.searchTransactionsPage(
+                escaped, typeStr, compStr, fromEpochMs, toEpochMs, scopeFilter, hasMatchedTypes, matchedParam, limit
+            )
+        } else {
+            ledgerDao.searchTransactionsPageAfter(
+                escaped, typeStr, compStr, fromEpochMs, toEpochMs, scopeFilter, hasMatchedTypes, matchedParam,
+                cursor.transactionDateEpochMs, cursor.createdAtEpochMs, cursor.id, limit
+            )
+        }
+    }
+
+    suspend fun getCompanyTransactionsPage(
+        companyId: String,
+        cursor: FinancialTransactionEntity? = null,
+        limit: Int = 50
+    ): List<FinancialTransactionEntity> = if (cursor == null) {
+        ledgerDao.getCompanyTransactionsPage(companyId, limit)
+    } else {
+        ledgerDao.getCompanyTransactionsPageAfter(
+            companyId, cursor.transactionDateEpochMs, cursor.createdAtEpochMs, cursor.id, limit
+        )
+    }
+
+    suspend fun getCompanyAdvancesPage(companyId: String, limit: Int = 50, offset: Int = 0): List<AdvanceEntity> =
+        profDao.getCompanyAdvancesPage(companyId, limit, offset)
+
+    suspend fun getCompanyCollectionsPage(companyId: String, limit: Int = 50, offset: Int = 0): List<CollectionEntity> =
+        profDao.getCompanyCollectionsPage(companyId, limit, offset)
+
+    suspend fun getCompanyExpensesPage(companyId: String, limit: Int = 50, offset: Int = 0): List<CompanyExpenseEntity> =
+        profDao.getCompanyExpensesPage(companyId, limit, offset)
+
+    suspend fun getCompanySettlementsPage(companyId: String, limit: Int = 50, offset: Int = 0): List<SettlementEntity> =
+        profDao.getCompanySettlementsPage(companyId, limit, offset)
+
+    suspend fun searchCustomersForCompany(
+        companyId: String,
+        query: String,
+        limit: Int = 50,
+        offset: Int = 0
+    ): List<CustomerEntity> {
+        val normalized = escapeLike(ArabicTextUtils.normalizeArabicSearch(query))
+        return profDao.searchCustomersForCompany(companyId, normalized, limit, offset)
+    }
+
+    suspend fun countCustomersForCompany(companyId: String): Int =
+        profDao.countCustomersForCompany(companyId)
+
+    suspend fun getTransactionsInRange(startInclusive: Long, endExclusive: Long): List<FinancialTransactionEntity> =
+        ledgerDao.getTransactionsInRange(startInclusive, endExclusive)
+
+    suspend fun getTransactionsForCompanyInRange(companyId: String, startInclusive: Long, endExclusive: Long): List<FinancialTransactionEntity> =
+        ledgerDao.getTransactionsForCompanyInRange(companyId, startInclusive, endExclusive)
+
+    suspend fun getAllTransactionsOnce(): List<FinancialTransactionEntity> =
+        ledgerDao.getAllTransactionsOnce()
+
+    suspend fun getAllPostedJournalLinesOnce(): List<JournalLineEntity> =
+        ledgerDao.getAllPostedJournalLines()
+
+    suspend fun getPostedJournalLinesForTransaction(txId: String): List<JournalLineEntity> =
+        ledgerDao.getPostedJournalLinesForTransaction(txId)
+
+    suspend fun getTransactionById(txId: String): FinancialTransactionEntity? =
+        ledgerDao.getTransactionById(txId)
+
+    private fun escapeLike(raw: String): String =
+        raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
     // ======================== BOOTSTRAP REFERENCE DATA ========================
 
@@ -171,19 +278,21 @@ class HesabatiRepository(
                 }
             )
             if (adminDao.getOpenFiscalYear() == null) {
-                val year = LocalDate.now().year
-                val startMs = LocalDate.of(year, 1, 1).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
-                val endMs = LocalDate.of(year, 12, 31).atTime(23, 59, 59).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
-                adminDao.upsertFiscalYear(
-                    FiscalYearEntity(
-                        id = "FY-$year",
-                        label = "السنة المالية $year",
-                        scopeOwnerId = "GLOBAL",
-                        startDateEpochMs = startMs,
-                        endDateEpochMs = endMs,
-                        status = FiscalYearStatus.OPEN
+                val year = LocalDate.now(LedgerPostingService.accountingZone()).year
+                val (startMs, endExclusiveMs) = LedgerPostingService.fiscalYearBounds(year)
+                val existingYear = adminDao.getFiscalYearById("FY-$year")
+                if (existingYear == null) {
+                    adminDao.upsertFiscalYear(
+                        FiscalYearEntity(
+                            id = "FY-$year",
+                            label = "السنة المالية $year",
+                            scopeOwnerId = "GLOBAL",
+                            startDateEpochMs = startMs,
+                            endDateEpochMs = endExclusiveMs,
+                            status = FiscalYearStatus.OPEN
+                        )
                     )
-                )
+                }
             }
             val defaultCategories = listOf(
                 PersonalCategoryEntity("cat_home", "المنزل", iconKey = "home"),
@@ -437,6 +546,75 @@ class HesabatiRepository(
         recordAudit("UPDATE_COMPANY_ACCOUNTANT", "COMPANY", companyId, "تحديث بيانات محاسب الشركة: $cleanName ($cleanWa)")
     }
 
+    /**
+     * FIX 10: Separates creating a new currency from editing existing currency metadata,
+     * blocks duplicate currency codes, and strictly prohibits changing [decimalPlaces] once used.
+     */
+    suspend fun createCurrency(
+        code: String,
+        nameAr: String,
+        nameEn: String,
+        symbol: String,
+        decimals: Int,
+        denominationsCsv: String,
+        isCustom: Boolean = true
+    ): CurrencyEntity = runAtomicWrite {
+        val cleanCode = MoneyFactory.normalizeCurrencyCode(code)
+        val existing = adminDao.getCurrencyByCode(cleanCode)
+        if (existing != null) {
+            throw AccountingException("رمز العملة ($cleanCode) موجود مسبقاً — لا يمكن إعادة تعريفه")
+        }
+        require(decimals in 0..6) { "عدد المنازل العشرية يجب أن يكون بين 0 و 6" }
+        val entity = CurrencyEntity(
+            code = cleanCode,
+            nameAr = nameAr.trim().ifBlank { cleanCode },
+            nameEn = nameEn.trim().ifBlank { cleanCode },
+            symbol = symbol.trim().ifBlank { cleanCode },
+            decimalPlaces = decimals,
+            denominationsCsv = denominationsCsv,
+            isActive = true,
+            isCustom = isCustom
+        )
+        adminDao.upsertCurrency(entity)
+        recordAudit("CREATE_CURRENCY", "CURRENCY", cleanCode, "إضافة عملة جديدة ($cleanCode) بدقة $decimals")
+        entity
+    }
+
+    suspend fun updateCurrencyMetadata(
+        code: String,
+        nameAr: String? = null,
+        nameEn: String? = null,
+        symbol: String? = null,
+        denominationsCsv: String? = null,
+        isActive: Boolean? = null,
+        decimalPlaces: Int? = null
+    ): CurrencyEntity = runAtomicWrite {
+        val cleanCode = MoneyFactory.normalizeCurrencyCode(code)
+        val existing = adminDao.getCurrencyByCode(cleanCode)
+            ?: throw AccountingException("العملة ($cleanCode) غير موجودة")
+        if (decimalPlaces != null && decimalPlaces != existing.decimalPlaces) {
+            require(decimalPlaces in 0..6) { "عدد المنازل العشرية يجب أن يكون بين 0 و 6" }
+            val usedCount = ledgerDao.countTransactionsByCurrency(cleanCode) +
+                ledgerDao.countJournalLinesByCurrency(cleanCode)
+            if (usedCount > 0) {
+                throw AccountingException(
+                    "يمنع تغيير عدد المنازل العشرية للعملة ($cleanCode) بعد تسجيل حركات مالية بها ($usedCount حركة/سطر قيد) حفاظاً على سلامة القيود التاريخية"
+                )
+            }
+        }
+        val updated = existing.copy(
+            nameAr = nameAr?.trim()?.takeIf { it.isNotBlank() } ?: existing.nameAr,
+            nameEn = nameEn?.trim()?.takeIf { it.isNotBlank() } ?: existing.nameEn,
+            symbol = symbol?.trim()?.takeIf { it.isNotBlank() } ?: existing.symbol,
+            denominationsCsv = denominationsCsv ?: existing.denominationsCsv,
+            isActive = isActive ?: existing.isActive,
+            decimalPlaces = decimalPlaces ?: existing.decimalPlaces
+        )
+        adminDao.upsertCurrency(updated)
+        recordAudit("UPDATE_CURRENCY", "CURRENCY", cleanCode, "تحديث بيانات العملة ($cleanCode)")
+        updated
+    }
+
     suspend fun addCustomCurrency(
         code: String,
         nameAr: String,
@@ -444,20 +622,15 @@ class HesabatiRepository(
         symbol: String,
         decimals: Int,
         denominationsCsv: String
-    ) = runAtomicWrite {
-        val cleanCode = code.trim().uppercase()
-        require(cleanCode.length in 2..8) { "رمز العملة يجب أن يكون بين 2 و 8 أحرف" }
-        adminDao.upsertCurrency(
-            CurrencyEntity(
-                code = cleanCode,
-                nameAr = nameAr.ifBlank { cleanCode },
-                nameEn = nameEn.ifBlank { cleanCode },
-                symbol = symbol.ifBlank { cleanCode },
-                decimalPlaces = decimals.coerceIn(0, 6),
-                denominationsCsv = denominationsCsv,
-                isActive = true,
-                isCustom = true
-            )
+    ) {
+        createCurrency(
+            code = code,
+            nameAr = nameAr,
+            nameEn = nameEn,
+            symbol = symbol,
+            decimals = decimals,
+            denominationsCsv = denominationsCsv,
+            isCustom = true
         )
     }
 
@@ -540,6 +713,10 @@ class HesabatiRepository(
         return "$prefix-${next.toString().padStart(6, '0')}"
     }
 
+    /**
+     * V3 FIX 34: Full idempotent request verification including legacy pre-V3 fallback checks
+     * for owner, wallets, customer, funding source, allocations count, and journal consistency.
+     */
     private suspend fun resolveIdempotentTransaction(
         idempotencyKey: String,
         operationType: String,
@@ -548,7 +725,12 @@ class HesabatiRepository(
         expectedAmount: BigDecimal,
         expectedCurrency: String,
         expectedDateEpochMs: Long,
-        expectedCompanyId: String? = null
+        expectedCompanyId: String? = null,
+        expectedOwnerId: String? = null,
+        expectedWalletId: String? = null,
+        expectedDestinationWalletId: String? = null,
+        expectedCustomerId: String? = null,
+        expectedFundingSource: FundingSourceType? = null
     ): FinancialTransactionEntity? {
         postingService.findOrValidateIdempotentOperation(idempotencyKey, operationType, fingerprint)?.let { op ->
             val txId = postingService.requireResultTransactionId(op)
@@ -557,13 +739,26 @@ class HesabatiRepository(
         }
         // Provable legacy pre-V3 fallback ONLY when no OperationExecutionEntity exists
         val legacyTx = ledgerDao.findByIdempotencyKey(idempotencyKey) ?: return null
+        val legacyLines = ledgerDao.getPostedJournalLinesForTransaction(legacyTx.id)
+        val sourceMatches = expectedFundingSource == null || legacyLines.any { it.fundingSourceType == expectedFundingSource }
+        val ownerMatches = expectedOwnerId == null || legacyTx.ownerId == expectedOwnerId
+        val walletMatches = expectedWalletId == null || legacyTx.walletId == expectedWalletId
+        val destWalletMatches = expectedDestinationWalletId == null || legacyTx.destinationWalletId == expectedDestinationWalletId
+        val customerMatches = expectedCustomerId == null || legacyTx.customerId == expectedCustomerId
+
         val matches = legacyTx.transactionType in expectedTxTypes &&
             legacyTx.amount.compareTo(expectedAmount) == 0 &&
             legacyTx.currencyCode.equals(expectedCurrency, ignoreCase = true) &&
             legacyTx.transactionDateEpochMs == expectedDateEpochMs &&
-            legacyTx.companyId == expectedCompanyId
+            legacyTx.companyId == expectedCompanyId &&
+            ownerMatches &&
+            walletMatches &&
+            destWalletMatches &&
+            customerMatches &&
+            sourceMatches &&
+            legacyLines.isNotEmpty()
         if (!matches) {
-            throw AccountingException("تعارض مفتاح عملية مكررة لعملية تاريخية — لا يمكن إثبات تطابق الطلب مع القيد السابق")
+            throw AccountingException("تعارض مفتاح عملية مكررة لعملية تاريخية — لا يمكن إثبات تطابق كامل الطلب مع القيد السابق")
         }
         return legacyTx
     }
@@ -699,8 +894,54 @@ class HesabatiRepository(
         ledgerDao.insertTransaction(txEntity)
         ledgerDao.insertJournalEntry(entryEntity)
         ledgerDao.insertJournalLines(lineEntities)
+        FinancialIntegrityChecker.validatePreCommitTransactionLocked(db, txEntity)
         recordAudit("POST_${draft.transactionType.name}", "TRANSACTION", txEntity.id, "${draft.transactionType.labelAr}: ${draft.description}")
         return txEntity
+    }
+
+    /**
+     * V3 FIX 18: Resolves & validates strict consistency between [ownerId], [companyId],
+     * wallet owner permissions, and [fundingSourceType].
+     * Returns validated `companyId` (null for `PERSONAL_OWNER_ID`, matching `CompanyEntity.id` for companies).
+     */
+    private suspend fun resolveAndValidateCompanyOwnership(
+        ownerId: String,
+        companyId: String?,
+        walletDescriptor: WalletDescriptor? = null,
+        fundingSourceType: FundingSourceType? = null
+    ): String? {
+        if (ownerId.isBlank()) {
+            throw AccountingException("معرّف المالك مطلوب")
+        }
+        if (walletDescriptor != null && !walletDescriptor.permitsOwner(ownerId)) {
+            throw AccountingException("المحفظة (${walletDescriptor.walletName.ifBlank { walletDescriptor.walletId }}) لا تسمح بأموال هذا المالك ($ownerId)")
+        }
+        val cleanCompanyId = companyId?.takeIf { it.isNotBlank() }
+        if (ownerId == PERSONAL_OWNER_ID) {
+            if (cleanCompanyId != null) {
+                throw AccountingException("لا يجوز ربط حركة مالكها شخصي (OWNER_PERSONAL) بمعرف شركة ($cleanCompanyId)")
+            }
+            if (fundingSourceType != null && fundingSourceType != FundingSourceType.PERSONAL_CASH) {
+                throw AccountingException("مصدر التمويل (${fundingSourceType.labelAr}) غير متوافق مع المال الشخصي")
+            }
+            return null
+        }
+
+        val companies = adminDao.getAllCompanies()
+        val ownerCompany = companies.firstOrNull { it.ownerId == ownerId }
+            ?: throw AccountingException("المالك ($ownerId) لا يرتبط بأي شركة مسجلة")
+        if (cleanCompanyId != null && cleanCompanyId != ownerCompany.id) {
+            throw AccountingException(
+                "تعارض ملكية: معرف الشركة الممرر ($cleanCompanyId) يختلف عن الشركة المالكة (${ownerCompany.id})"
+            )
+        }
+        if (fundingSourceType != null &&
+            fundingSourceType != FundingSourceType.COMPANY_ADVANCE &&
+            fundingSourceType != FundingSourceType.CUSTOMER_COLLECTION
+        ) {
+            throw AccountingException("مصدر التمويل (${fundingSourceType.labelAr}) غير متوافق مع أموال الشركة (${ownerCompany.name})")
+        }
+        return ownerCompany.id
     }
 
     private suspend fun recordAudit(action: String, entityType: String, entityId: String, summary: String) {
@@ -741,15 +982,27 @@ class HesabatiRepository(
         dateEpochMs: Long,
         idempotencyKey: String
     ): FinancialTransactionEntity {
-        val cleanCur = currencyCode.trim().uppercase()
+        val validatedMoney = postingService.createValidatedMoney(amount, currencyCode)
+        val cleanCur = validatedMoney.currencyCode
+        val exactAmount = validatedMoney.normalizedAmount
+        val wallet = getWalletDescriptor(walletId)
+        val validatedCompanyId = resolveAndValidateCompanyOwnership(ownerId, companyId, wallet, fundingSourceType)
+
+        // FIX 22: Block generic CUSTOMER_COLLECTION opening balances without customer + collection document
+        if (fundingSourceType == FundingSourceType.CUSTOMER_COLLECTION) {
+            throw AccountingException(
+                "يمنع تسجيل مقبوضات الزبائن كرصيد افتتاحي عام بدون بيانات الزبون وسجل القبض وتخصيص المحفظة — استخدم شاشة قبض الزبون المخصصة"
+            )
+        }
+
         val fp = LedgerPostingService.computeCanonicalFingerprint(
             "OPENING_BALANCE",
             mapOf(
                 "ownerId" to ownerId,
-                "companyId" to companyId,
+                "companyId" to validatedCompanyId,
                 "walletId" to walletId,
                 "fundingSourceType" to fundingSourceType,
-                "amount" to amount,
+                "amount" to exactAmount,
                 "currency" to cleanCur,
                 "description" to description,
                 "dateEpochMs" to dateEpochMs
@@ -757,12 +1010,12 @@ class HesabatiRepository(
         )
         resolveIdempotentTransaction(
             idempotencyKey, "OPENING_BALANCE", fp,
-            setOf(TransactionType.OPENING_BALANCE), amount, cleanCur, dateEpochMs, companyId
+            setOf(TransactionType.OPENING_BALANCE), exactAmount, cleanCur, dateEpochMs, validatedCompanyId,
+            expectedOwnerId = ownerId, expectedWalletId = walletId, expectedFundingSource = fundingSourceType
         )?.let { return it }
 
         val fy = postingService.requireOpenFiscalYear(dateEpochMs)
-        postingService.requireDayNotClosed(dateEpochMs, companyId)
-        val wallet = getWalletDescriptor(walletId)
+        postingService.requireDayNotClosed(dateEpochMs, validatedCompanyId)
         val draft = AccountingPostingRules.generateJournal(
             PostingCommand.OpeningBalance(
                 idempotencyKey = idempotencyKey,
@@ -772,30 +1025,30 @@ class HesabatiRepository(
                 ownerId = ownerId,
                 wallet = wallet,
                 fundingSourceType = fundingSourceType,
-                money = Money(amount, cleanCur)
+                money = validatedMoney
             )
         )
-        val tx = commitJournalAtomic(draft, companyId, ownerId, walletId, amount = amount, currencyCode = cleanCur, docPrefix = "OPN")
-        if (companyId != null && fundingSourceType == FundingSourceType.COMPANY_ADVANCE) {
+        val tx = commitJournalAtomic(draft, validatedCompanyId, ownerId, walletId, amount = exactAmount, currencyCode = cleanCur, docPrefix = "OPN")
+        if (validatedCompanyId != null && fundingSourceType == FundingSourceType.COMPANY_ADVANCE) {
             val adv = AdvanceEntity(
                 internalNumber = nextDocumentNumber("ADV"),
                 transactionId = tx.id,
-                companyId = companyId,
+                companyId = validatedCompanyId,
                 walletId = walletId,
-                amount = amount,
+                amount = exactAmount,
                 currencyCode = cleanCur,
                 description = description,
                 receivedAtEpochMs = dateEpochMs
             )
             profDao.upsertAdvance(adv)
             postingService.creditCustodyWalletAllocation(
-                companyId = companyId,
+                companyId = validatedCompanyId,
                 ownerId = ownerId,
                 walletId = walletId,
                 sourceType = FundingSourceType.COMPANY_ADVANCE,
                 sourceRecordId = adv.id,
                 currencyCode = cleanCur,
-                delta = amount
+                delta = exactAmount
             )
         }
         postingService.recordOperationExecution(idempotencyKey, "OPENING_BALANCE", fp, tx.id, tx.id)
@@ -829,13 +1082,15 @@ class HesabatiRepository(
         dateEpochMs: Long,
         idempotencyKey: String
     ): FinancialTransactionEntity {
-        val cleanCur = currencyCode.trim().uppercase()
+        val validatedMoney = postingService.createValidatedMoney(amount, currencyCode)
+        val cleanCur = validatedMoney.currencyCode
+        val exactAmount = validatedMoney.normalizedAmount
         val fp = LedgerPostingService.computeCanonicalFingerprint(
             "COMPANY_ADVANCE",
             mapOf(
                 "companyId" to companyId,
                 "walletId" to walletId,
-                "amount" to amount,
+                "amount" to exactAmount,
                 "currency" to cleanCur,
                 "deliveredBy" to deliveredBy,
                 "voucherNumber" to voucherNumber,
@@ -846,7 +1101,8 @@ class HesabatiRepository(
         )
         resolveIdempotentTransaction(
             idempotencyKey, "COMPANY_ADVANCE", fp,
-            setOf(TransactionType.COMPANY_ADVANCE), amount, cleanCur, dateEpochMs, companyId
+            setOf(TransactionType.COMPANY_ADVANCE), exactAmount, cleanCur, dateEpochMs, companyId,
+            expectedWalletId = walletId, expectedFundingSource = FundingSourceType.COMPANY_ADVANCE
         )?.let { return it }
 
         val fy = postingService.requireOpenFiscalYear(dateEpochMs)
@@ -862,16 +1118,16 @@ class HesabatiRepository(
                 description = desc,
                 companyOwnerId = company.ownerId,
                 wallet = wallet,
-                money = Money(amount, cleanCur)
+                money = validatedMoney
             )
         )
-        val tx = commitJournalAtomic(draft, companyId, company.ownerId, walletId, amount = amount, currencyCode = cleanCur, attachmentUri = attachmentUri, docPrefix = "ADV")
+        val tx = commitJournalAtomic(draft, companyId, company.ownerId, walletId, amount = exactAmount, currencyCode = cleanCur, attachmentUri = attachmentUri, docPrefix = "ADV")
         val adv = AdvanceEntity(
             internalNumber = tx.documentNumber,
             transactionId = tx.id,
             companyId = companyId,
             walletId = walletId,
-            amount = amount,
+            amount = exactAmount,
             currencyCode = cleanCur,
             deliveredBy = deliveredBy.trim(),
             companyVoucherNumber = voucherNumber.trim(),
@@ -887,7 +1143,7 @@ class HesabatiRepository(
             sourceType = FundingSourceType.COMPANY_ADVANCE,
             sourceRecordId = adv.id,
             currencyCode = cleanCur,
-            delta = amount
+            delta = exactAmount
         )
         postingService.recordOperationExecution(idempotencyKey, "COMPANY_ADVANCE", fp, tx.id, tx.id)
         return tx
@@ -931,7 +1187,9 @@ class HesabatiRepository(
         dateEpochMs: Long,
         idempotencyKey: String
     ): FinancialTransactionEntity {
-        val cleanCur = currencyCode.trim().uppercase()
+        val validatedMoney = postingService.createValidatedMoney(amount, currencyCode)
+        val cleanCur = validatedMoney.currencyCode
+        val exactAmount = validatedMoney.normalizedAmount
         val fp = LedgerPostingService.computeCanonicalFingerprint(
             "CUSTOMER_COLLECTION",
             mapOf(
@@ -941,7 +1199,7 @@ class HesabatiRepository(
                 "customerPhoneFallback" to customerPhoneFallback,
                 "customerAccountNumberFallback" to customerAccountNumberFallback,
                 "walletId" to walletId,
-                "amount" to amount,
+                "amount" to exactAmount,
                 "currency" to cleanCur,
                 "paymentMethod" to paymentMethod,
                 "receiptNumber" to receiptNumber,
@@ -952,7 +1210,8 @@ class HesabatiRepository(
         )
         resolveIdempotentTransaction(
             idempotencyKey, "CUSTOMER_COLLECTION", fp,
-            setOf(TransactionType.CUSTOMER_COLLECTION), amount, cleanCur, dateEpochMs, companyId
+            setOf(TransactionType.CUSTOMER_COLLECTION), exactAmount, cleanCur, dateEpochMs, companyId,
+            expectedWalletId = walletId, expectedCustomerId = customerId, expectedFundingSource = FundingSourceType.CUSTOMER_COLLECTION
         )?.let { return it }
 
         val fy = postingService.requireOpenFiscalYear(dateEpochMs)
@@ -975,12 +1234,12 @@ class HesabatiRepository(
                 description = desc,
                 companyOwnerId = company.ownerId,
                 wallet = wallet,
-                money = Money(amount, cleanCur)
+                money = validatedMoney
             )
         )
         val tx = commitJournalAtomic(
             draft, companyId, company.ownerId, walletId,
-            customerId = customerId, amount = amount, currencyCode = cleanCur,
+            customerId = customerId, amount = exactAmount, currencyCode = cleanCur,
             attachmentUri = attachmentUri, docPrefix = "COL"
         )
         val col = CollectionEntity(
@@ -990,7 +1249,7 @@ class HesabatiRepository(
             customerAccountNumberSnapshot = snapAcc,
             customerNameSnapshot = snapName,
             customerPhoneSnapshot = snapPhone,
-            amount = amount,
+            amount = exactAmount,
             currencyCode = cleanCur,
             walletId = walletId,
             paymentMethod = paymentMethod,
@@ -1007,7 +1266,7 @@ class HesabatiRepository(
             sourceType = FundingSourceType.CUSTOMER_COLLECTION,
             sourceRecordId = col.id,
             currencyCode = cleanCur,
-            delta = amount
+            delta = exactAmount
         )
         postingService.recordOperationExecution(idempotencyKey, "CUSTOMER_COLLECTION", fp, tx.id, tx.id)
         return tx
@@ -1045,8 +1304,17 @@ class HesabatiRepository(
         idempotencyKey: String,
         allowAutoReleaseSavings: Boolean
     ): FinancialTransactionEntity {
-        val cleanCur = currencyCode.trim().uppercase()
-        val canonicalSplits = splits.map {
+        val validatedTotalMoney = postingService.createValidatedMoney(totalAmount, currencyCode)
+        val cleanCur = validatedTotalMoney.currencyCode
+        val exactTotalAmount = validatedTotalMoney.normalizedAmount
+        val currencyScale = validatedTotalMoney.scale
+        if (splits.isEmpty()) throw AccountingException("يجب تحديد مصدر تمويل واحد على الأقل للمصروف")
+
+        val validatedInputSplits = splits.map { sp ->
+            val spMoney = postingService.createValidatedMoney(sp.amount, cleanCur)
+            sp.copy(amount = spMoney.normalizedAmount)
+        }
+        val canonicalSplits = validatedInputSplits.map {
             mapOf(
                 "sourceType" to it.sourceType,
                 "walletId" to it.walletId,
@@ -1063,7 +1331,7 @@ class HesabatiRepository(
             mapOf(
                 "companyId" to companyId,
                 "expenseCategory" to expenseCategory,
-                "totalAmount" to totalAmount,
+                "totalAmount" to exactTotalAmount,
                 "currency" to cleanCur,
                 "splits" to canonicalSplits,
                 "description" to description,
@@ -1075,19 +1343,18 @@ class HesabatiRepository(
         resolveIdempotentTransaction(
             idempotencyKey, "COMPANY_EXPENSE", fp,
             setOf(TransactionType.COMPANY_EXPENSE, TransactionType.PERSONAL_FUNDED_EXPENSE),
-            totalAmount, cleanCur, dateEpochMs, companyId
+            exactTotalAmount, cleanCur, dateEpochMs, companyId
         )?.let { return it }
 
         val fy = postingService.requireOpenFiscalYear(dateEpochMs)
         postingService.requireDayNotClosed(dateEpochMs, companyId)
         val company = adminDao.getCompanyById(companyId) ?: throw AccountingException("الشركة غير موجودة")
-        if (splits.isEmpty()) throw AccountingException("يجب تحديد مصدر تمويل واحد على الأقل للمصروف")
 
         val allCompanies = adminDao.getAllCompanies()
         val walletsById = mutableMapOf<String, WalletDescriptor>()
 
         // Normalize splits (resolve lender ownerId if caller passed lender companyId instead of ownerId)
-        val normalizedSplits = splits.map { split ->
+        val normalizedSplits = validatedInputSplits.map { split ->
             if (split.sourceType == FundingSourceType.OTHER_COMPANY_EXCEPTION) {
                 val rawRef = split.otherCompanyId?.takeIf { it.isNotBlank() }
                     ?: throw AccountingException("الشركة الممولة مطلوبة للتمويل الاستثنائي")
@@ -1152,15 +1419,16 @@ class HesabatiRepository(
                 description = description.ifBlank { "مصروف شركة: $expenseCategory" },
                 companyOwnerId = company.ownerId,
                 currencyCode = cleanCur,
-                totalAmount = totalAmount,
+                totalAmount = exactTotalAmount,
                 splits = normalizedSplits,
-                walletsById = walletsById
+                walletsById = walletsById,
+                currencyScale = currencyScale
             )
         )
         val primaryWalletId = normalizedSplits.first().walletId
         val tx = commitJournalAtomic(
             draft, companyId, company.ownerId, primaryWalletId,
-            amount = totalAmount, currencyCode = cleanCur,
+            amount = exactTotalAmount, currencyCode = cleanCur,
             attachmentUri = attachmentUri, docPrefix = "EXP"
         )
 
@@ -1168,7 +1436,7 @@ class HesabatiRepository(
             transactionId = tx.id,
             companyId = companyId,
             expenseCategory = expenseCategory.ifBlank { "مصروف تشغيلي" },
-            totalAmount = totalAmount,
+            totalAmount = exactTotalAmount,
             currencyCode = cleanCur,
             description = description.ifBlank { expenseCategory },
             voucherNumber = voucherNumber,
@@ -1236,7 +1504,7 @@ class HesabatiRepository(
                     )
                     splitEntities += splitEntity
 
-                    // Deduct lender's operational custody mirror + wallet-level custody allocation (FIX 22)
+                    // FIX 12 & 14: Populate complete INTERCOMPANY_LENDER allocation via TransactionAllocationFactory
                     when (split.lenderSourceType) {
                         FundingSourceType.COMPANY_ADVANCE -> {
                             val allocs = postingService.allocateCompanyAdvances(lenderCompany.id, split.walletId, cleanCur, split.amount, split.advanceId)
@@ -1246,30 +1514,32 @@ class HesabatiRepository(
                                 postingService.debitCustodyWalletAllocation(
                                     FundingSourceType.COMPANY_ADVANCE, adv.id, split.walletId, cleanCur, a.allocatedAmount
                                 )
-                                txAllocations += TransactionAllocationEntity(
+                                val financing = IntercompanyFinancingEntity(
                                     transactionId = tx.id,
-                                    allocationKind = "INTERCOMPANY_LENDER",
+                                    expenseId = compExpense.id,
+                                    expenseSplitId = splitEntity.id,
+                                    lenderCompanyId = lenderCompany.id,
+                                    borrowerCompanyId = company.id,
+                                    lenderOwnerId = lenderCompany.ownerId,
+                                    borrowerOwnerId = company.ownerId,
+                                    walletId = split.walletId,
+                                    sourceType = FundingSourceType.COMPANY_ADVANCE,
                                     advanceId = adv.id,
-                                    referenceId = splitEntity.id,
-                                    amount = a.allocatedAmount
+                                    amount = a.allocatedAmount,
+                                    currencyCode = cleanCur,
+                                    notes = description.ifBlank { expenseCategory },
+                                    createdAtEpochMs = dateEpochMs
                                 )
-                                profDao.upsertIntercompanyFinancing(
-                                    IntercompanyFinancingEntity(
-                                        transactionId = tx.id,
-                                        expenseId = compExpense.id,
-                                        expenseSplitId = splitEntity.id,
-                                        lenderCompanyId = lenderCompany.id,
-                                        borrowerCompanyId = company.id,
-                                        lenderOwnerId = lenderCompany.ownerId,
-                                        borrowerOwnerId = company.ownerId,
-                                        walletId = split.walletId,
-                                        sourceType = FundingSourceType.COMPANY_ADVANCE,
-                                        advanceId = adv.id,
-                                        amount = a.allocatedAmount,
-                                        currencyCode = cleanCur,
-                                        notes = description.ifBlank { expenseCategory },
-                                        createdAtEpochMs = dateEpochMs
-                                    )
+                                profDao.upsertIntercompanyFinancing(financing)
+                                txAllocations += TransactionAllocationFactory.createIntercompanyLender(
+                                    transactionId = tx.id,
+                                    lenderCompanyId = lenderCompany.id,
+                                    lenderWalletId = split.walletId,
+                                    lenderSourceType = FundingSourceType.COMPANY_ADVANCE,
+                                    advanceId = adv.id,
+                                    collectionId = null,
+                                    financingId = financing.id,
+                                    amount = a.allocatedAmount
                                 )
                             }
                         }
@@ -1281,30 +1551,32 @@ class HesabatiRepository(
                                 postingService.debitCustodyWalletAllocation(
                                     FundingSourceType.CUSTOMER_COLLECTION, col.id, split.walletId, cleanCur, a.allocatedAmount
                                 )
-                                txAllocations += TransactionAllocationEntity(
+                                val financing = IntercompanyFinancingEntity(
                                     transactionId = tx.id,
-                                    allocationKind = "INTERCOMPANY_LENDER",
+                                    expenseId = compExpense.id,
+                                    expenseSplitId = splitEntity.id,
+                                    lenderCompanyId = lenderCompany.id,
+                                    borrowerCompanyId = company.id,
+                                    lenderOwnerId = lenderCompany.ownerId,
+                                    borrowerOwnerId = company.ownerId,
+                                    walletId = split.walletId,
+                                    sourceType = FundingSourceType.CUSTOMER_COLLECTION,
                                     collectionId = col.id,
-                                    referenceId = splitEntity.id,
-                                    amount = a.allocatedAmount
+                                    amount = a.allocatedAmount,
+                                    currencyCode = cleanCur,
+                                    notes = description.ifBlank { expenseCategory },
+                                    createdAtEpochMs = dateEpochMs
                                 )
-                                profDao.upsertIntercompanyFinancing(
-                                    IntercompanyFinancingEntity(
-                                        transactionId = tx.id,
-                                        expenseId = compExpense.id,
-                                        expenseSplitId = splitEntity.id,
-                                        lenderCompanyId = lenderCompany.id,
-                                        borrowerCompanyId = company.id,
-                                        lenderOwnerId = lenderCompany.ownerId,
-                                        borrowerOwnerId = company.ownerId,
-                                        walletId = split.walletId,
-                                        sourceType = FundingSourceType.CUSTOMER_COLLECTION,
-                                        collectionId = col.id,
-                                        amount = a.allocatedAmount,
-                                        currencyCode = cleanCur,
-                                        notes = description.ifBlank { expenseCategory },
-                                        createdAtEpochMs = dateEpochMs
-                                    )
+                                profDao.upsertIntercompanyFinancing(financing)
+                                txAllocations += TransactionAllocationFactory.createIntercompanyLender(
+                                    transactionId = tx.id,
+                                    lenderCompanyId = lenderCompany.id,
+                                    lenderWalletId = split.walletId,
+                                    lenderSourceType = FundingSourceType.CUSTOMER_COLLECTION,
+                                    advanceId = null,
+                                    collectionId = col.id,
+                                    financingId = financing.id,
+                                    amount = a.allocatedAmount
                                 )
                             }
                         }
@@ -1411,13 +1683,18 @@ class HesabatiRepository(
     suspend fun reverseIntercompanyApproval(
         settlementId: String,
         reason: String,
+        reversalDateEpochMs: Long = System.currentTimeMillis(),
         idempotencyKey: String = UUID.randomUUID().toString()
     ): SettlementEntity = runAtomicWrite {
         val cleanReason = reason.trim()
         require(cleanReason.isNotBlank()) { "سبب إلغاء الاعتماد مطلوب" }
         val fp = LedgerPostingService.computeCanonicalFingerprint(
             "REVERSE_INTERCOMPANY_APPROVAL",
-            mapOf("settlementId" to settlementId, "reason" to cleanReason)
+            mapOf(
+                "settlementId" to settlementId,
+                "reason" to cleanReason,
+                "reversalDateEpochMs" to reversalDateEpochMs
+            )
         )
         postingService.findOrValidateIdempotentOperation(idempotencyKey, "REVERSE_INTERCOMPANY_APPROVAL", fp)?.let { op ->
             val sid = postingService.requireResultEntityId(op)
@@ -1433,10 +1710,19 @@ class HesabatiRepository(
         if (settlement.isReversed) {
             throw AccountingException("تم إلغاء هذا الاعتماد مسبقاً")
         }
+        if (reversalDateEpochMs < settlement.approvalDateEpochMs) {
+            throw AccountingException("يمنع إلغاء اعتماد بتاريخ يسبق تاريخ الاعتماد الأصلي")
+        }
         val financingId = settlement.intercompanyFinancingId
             ?: throw AccountingException("سجل الاعتماد يفتقد معرف التمويل بين الشركات المرتبط به")
         val financing = profDao.getIntercompanyFinancingById(financingId)
             ?: throw AccountingException("سجل التمويل بين الشركات المرتبط غير موجود")
+
+        // FIX 26: Enforce Fiscal Year + Global & ALL Affected Companies Daily Closing locks at reversalDateEpochMs
+        postingService.requireOpenFiscalYear(reversalDateEpochMs)
+        postingService.requireDayNotClosed(reversalDateEpochMs, null)
+        postingService.requireDayNotClosed(reversalDateEpochMs, financing.borrowerCompanyId)
+        postingService.requireDayNotClosed(reversalDateEpochMs, financing.lenderCompanyId)
 
         // Guard: block reversal if active cash settlements exist that depend on this approval
         val activeCashSettlements = profDao.getSettlementsForFinancing(financing.id).filter { !it.isReversed }
@@ -1466,28 +1752,32 @@ class HesabatiRepository(
         val updated = settlement.copy(
             isReversed = true,
             reversedReason = cleanReason,
-            reversedAtEpochMs = System.currentTimeMillis()
+            reversedAtEpochMs = reversalDateEpochMs
         )
         profDao.updateSettlement(updated)
-        recordAudit("REVERSE_INTERCOMPANY_APPROVAL", "SETTLEMENT", settlement.id, "إلغاء اعتماد تمويل بين شركات بمبلغ ${settlement.approvedAmount} ${settlement.currencyCode}: $cleanReason")
+        recordAudit("REVERSE_INTERCOMPANY_APPROVAL", "SETTLEMENT", settlement.id, "إلغاء اعتماد تمويل بين شركات بمبلغ ${settlement.approvedAmount} ${settlement.currencyCode} بتاريخ ${transactionDateKey(reversalDateEpochMs)}: $cleanReason")
         postingService.recordOperationExecution(idempotencyKey, "REVERSE_INTERCOMPANY_APPROVAL", fp, updated.id, null)
         updated
     }
 
     /**
-     * FIX 24: Reverses a Personal-Funded Expense Approval (which has no FinancialTransaction) without touching cash.
-     * Blocks if active reimbursements depend on it.
+     * FIX 26: Reverses a Personal-Funded Expense Approval with full date/FY/closing guards.
      */
     suspend fun reversePersonalExpenseApproval(
         settlementId: String,
         reason: String,
+        reversalDateEpochMs: Long = System.currentTimeMillis(),
         idempotencyKey: String = UUID.randomUUID().toString()
     ): SettlementEntity = runAtomicWrite {
         val cleanReason = reason.trim()
         require(cleanReason.isNotBlank()) { "سبب إلغاء الاعتماد مطلوب" }
         val fp = LedgerPostingService.computeCanonicalFingerprint(
             "REVERSE_PERSONAL_APPROVAL",
-            mapOf("settlementId" to settlementId, "reason" to cleanReason)
+            mapOf(
+                "settlementId" to settlementId,
+                "reason" to cleanReason,
+                "reversalDateEpochMs" to reversalDateEpochMs
+            )
         )
         postingService.findOrValidateIdempotentOperation(idempotencyKey, "REVERSE_PERSONAL_APPROVAL", fp)?.let { op ->
             val sid = postingService.requireResultEntityId(op)
@@ -1503,12 +1793,22 @@ class HesabatiRepository(
         if (settlement.isReversed) {
             throw AccountingException("تم إلغاء هذا الاعتماد مسبقاً")
         }
+        if (reversalDateEpochMs < settlement.approvalDateEpochMs) {
+            throw AccountingException("يمنع إلغاء اعتماد بتاريخ يسبق تاريخ الاعتماد الأصلي")
+        }
 
         val items = profDao.getSettlementItems(settlement.id)
         val splitId = settlement.expenseSplitId ?: items.firstOrNull()?.expenseSplitId
             ?: throw AccountingException("سجل الاعتماد يفتقد معرف تخصيص المصروف المرتبط به")
         val split = profDao.getExpenseSplitById(splitId)
             ?: throw AccountingException("تخصيص المصروف المرتبط بالاعتماد غير موجود")
+        val exp = profDao.getCompanyExpenseById(split.companyExpenseId)
+            ?: throw AccountingException("المصروف المرتبط بالاعتماد غير موجود")
+
+        // FIX 26: Enforce open FY & Daily Closing locks for global + company
+        postingService.requireOpenFiscalYear(reversalDateEpochMs)
+        postingService.requireDayNotClosed(reversalDateEpochMs, null)
+        postingService.requireDayNotClosed(reversalDateEpochMs, exp.companyId)
 
         val remainingApprovedAfterRev = split.approvedAmount.subtract(settlement.approvedAmount)
         if (remainingApprovedAfterRev < BigDecimal.ZERO) {
@@ -1521,18 +1821,16 @@ class HesabatiRepository(
         }
 
         profDao.updateExpenseFundingSplit(split.copy(approvedAmount = remainingApprovedAfterRev))
-        val exp = profDao.getCompanyExpenseById(split.companyExpenseId)
-            ?: throw AccountingException("المصروف المرتبط بالاعتماد غير موجود")
         val newExpApproved = LedgerPostingService.safeSubtractMirror(exp.approvedAmount, settlement.approvedAmount, "المعتمد في المصروف")
         profDao.upsertCompanyExpense(exp.copy(approvedAmount = newExpApproved))
 
         val updated = settlement.copy(
             isReversed = true,
             reversedReason = cleanReason,
-            reversedAtEpochMs = System.currentTimeMillis()
+            reversedAtEpochMs = reversalDateEpochMs
         )
         profDao.updateSettlement(updated)
-        recordAudit("REVERSE_PERSONAL_APPROVAL", "SETTLEMENT", settlement.id, "إلغاء اعتماد مصروف شخصي بمبلغ ${settlement.approvedAmount} ${settlement.currencyCode}: $cleanReason")
+        recordAudit("REVERSE_PERSONAL_APPROVAL", "SETTLEMENT", settlement.id, "إلغاء اعتماد مصروف شخصي بمبلغ ${settlement.approvedAmount} ${settlement.currencyCode} بتاريخ ${transactionDateKey(reversalDateEpochMs)}: $cleanReason")
         postingService.recordOperationExecution(idempotencyKey, "REVERSE_PERSONAL_APPROVAL", fp, updated.id, null)
         updated
     }
@@ -1548,6 +1846,10 @@ class HesabatiRepository(
         dateEpochMs: Long = System.currentTimeMillis(),
         idempotencyKey: String = UUID.randomUUID().toString()
     ): IntercompanySettlementEntity = runAtomicWrite {
+        val financing = profDao.getIntercompanyFinancingById(financingId)
+            ?: throw AccountingException("سجل التمويل بين الشركات غير موجود")
+        val validatedMoney = postingService.createValidatedMoney(amount, financing.currencyCode)
+        val exactAmount = validatedMoney.normalizedAmount
         val fp = LedgerPostingService.computeCanonicalFingerprint(
             "SETTLE_INTERCOMPANY",
             mapOf(
@@ -1556,7 +1858,7 @@ class HesabatiRepository(
                 "creditorWalletId" to creditorWalletId,
                 "debtorSourceType" to debtorSourceType,
                 "creditorSourceType" to creditorSourceType,
-                "amount" to amount,
+                "amount" to exactAmount,
                 "notes" to notes,
                 "dateEpochMs" to dateEpochMs
             )
@@ -1567,12 +1869,9 @@ class HesabatiRepository(
                 ?: throw AccountingException("سجل تسوية التمويل السابق ($sid) مفقود")
         }
 
-        val financing = profDao.getIntercompanyFinancingById(financingId)
-            ?: throw AccountingException("سجل التمويل بين الشركات غير موجود")
         if (financing.isReversed) throw AccountingException("لا يمكن تسوية تمويل معكوس")
-        if (amount <= BigDecimal.ZERO) throw AccountingException("مبلغ التسوية يجب أن يكون موجباً")
-        if (amount > financing.remainingToSettle) {
-            throw AccountingException("مبلغ التسوية ($amount) يتجاوز الرصيد القائم بين الشركتين (${financing.remainingToSettle})")
+        if (exactAmount > financing.remainingToSettle) {
+            throw AccountingException("مبلغ التسوية ($exactAmount) يتجاوز الرصيد القائم بين الشركتين (${financing.remainingToSettle})")
         }
         if (debtorSourceType != FundingSourceType.COMPANY_ADVANCE && debtorSourceType != FundingSourceType.CUSTOMER_COLLECTION) {
             throw AccountingException("مصدر تسديد الشركة المدينة يجب أن يكون سلفة أو مقبوضات زبائن")
@@ -1599,21 +1898,20 @@ class HesabatiRepository(
         val debtorAvail = postingService.getWalletSourceBalance(
             financing.borrowerOwnerId, debtorSourceType, financing.currencyCode, debtorWalletId
         )
-        if (debtorAvail < amount) {
-            throw AccountingException("رصيد الشركة المدينة المتاح ($debtorAvail ${financing.currencyCode}) غير كافٍ لتسوية التمويل ($amount)")
+        if (debtorAvail < exactAmount) {
+            throw AccountingException("رصيد الشركة المدينة المتاح ($debtorAvail ${financing.currencyCode}) غير كافٍ لتسوية التمويل ($exactAmount)")
         }
 
-        // FIX 23: Pre-validate BOTH debtor deduction allocations AND creditor restoration target BEFORE committing journal!
         val debtorAllocations = when (debtorSourceType) {
             FundingSourceType.COMPANY_ADVANCE ->
-                postingService.allocateCompanyAdvances(financing.borrowerCompanyId, debtorWalletId, financing.currencyCode, amount)
+                postingService.allocateCompanyAdvances(financing.borrowerCompanyId, debtorWalletId, financing.currencyCode, exactAmount)
             FundingSourceType.CUSTOMER_COLLECTION ->
-                postingService.allocateCompanyCollections(financing.borrowerCompanyId, debtorWalletId, financing.currencyCode, amount)
+                postingService.allocateCompanyCollections(financing.borrowerCompanyId, debtorWalletId, financing.currencyCode, exactAmount)
             else -> throw AccountingException("مصدر تسديد الشركة المدينة غير صالح")
         }
         val debtorAllocSum = debtorAllocations.fold(BigDecimal.ZERO) { acc, a -> acc.add(a.allocatedAmount) }
-        if (debtorAllocSum.compareTo(amount) != 0) {
-            throw AccountingException("فشل تطابق تخصيصات خصم عهدة الشركة المدينة ($debtorAllocSum) مع مبلغ التسوية ($amount)")
+        if (debtorAllocSum.compareTo(exactAmount) != 0) {
+            throw AccountingException("فشل تطابق تخصيصات خصم عهدة الشركة المدينة ($debtorAllocSum) مع مبلغ التسوية ($exactAmount)")
         }
 
         val creditorAdvanceTarget: AdvanceEntity? = if (resolvedCreditorSource == FundingSourceType.COMPANY_ADVANCE) {
@@ -1621,8 +1919,8 @@ class HesabatiRepository(
                 ?: throw AccountingException("سجل التمويل بين الشركات يفتقد معرف السلفة الأصلية للشركة الدائنة — تعذر استرداد العهدة بأمان")
             val adv = profDao.getAdvanceById(advId)
                 ?: throw AccountingException("السلفة الأصلية للشركة الدائنة ($advId) غير موجودة")
-            if (adv.spentAmount < amount) {
-                throw AccountingException("المبلغ المصروف من سلفة الشركة الدائنة (${adv.spentAmount}) أقل من مبلغ التسوية ($amount) — تعذر استرداد العهدة دون تضارب")
+            if (adv.spentAmount < exactAmount) {
+                throw AccountingException("المبلغ المصروف من سلفة الشركة الدائنة (${adv.spentAmount}) أقل من مبلغ التسوية ($exactAmount) — تعذر استرداد العهدة دون تضارب")
             }
             adv
         } else null
@@ -1632,8 +1930,8 @@ class HesabatiRepository(
                 ?: throw AccountingException("سجل التمويل بين الشركات يفتقد معرف مقبوضات الشركة الدائنة — تعذر استرداد العهدة بأمان")
             val col = profDao.getCollectionById(colId)
                 ?: throw AccountingException("سجل مقبوضات الشركة الدائنة ($colId) غير موجود")
-            if (col.spentFromCollectionAmount < amount) {
-                throw AccountingException("المبلغ المصروف من مقبوضات الشركة الدائنة (${col.spentFromCollectionAmount}) أقل من مبلغ التسوية ($amount) — تعذر استرداد العهدة دون تضارب")
+            if (col.spentFromCollectionAmount < exactAmount) {
+                throw AccountingException("المبلغ المصروف من مقبوضات الشركة الدائنة (${col.spentFromCollectionAmount}) أقل من مبلغ التسوية ($exactAmount) — تعذر استرداد العهدة دون تضارب")
             }
             col
         } else null
@@ -1654,30 +1952,33 @@ class HesabatiRepository(
                 creditorWallet = creditorWallet,
                 debtorSourceType = debtorSourceType,
                 creditorSourceType = resolvedCreditorSource,
-                money = Money(amount, financing.currencyCode)
+                money = validatedMoney
             )
         )
         val tx = commitJournalAtomic(
             draft, financing.borrowerCompanyId, financing.borrowerOwnerId, debtorWalletId,
-            destinationWalletId = creditorWalletId, amount = amount, currencyCode = financing.currencyCode, docPrefix = "ICS"
+            destinationWalletId = creditorWalletId, amount = exactAmount, currencyCode = validatedMoney.currencyCode, docPrefix = "ICS"
         )
 
         val txAllocs = mutableListOf<TransactionAllocationEntity>()
 
-        // 1. Deduct debtor company's advance/collection mirror & wallet-level custody allocation (FIX 22 & 23)
+        // 1. Deduct debtor company's advance/collection mirror & wallet-level custody allocation (FIX 12 & 17)
         for (a in debtorAllocations) {
             if (debtorSourceType == FundingSourceType.COMPANY_ADVANCE) {
                 val adv = profDao.getAdvanceById(a.itemId)
                     ?: throw AccountingException("سلفة الشركة المدينة (${a.itemId}) غير موجودة")
                 profDao.upsertAdvance(adv.copy(returnedAmount = adv.returnedAmount.add(a.allocatedAmount)))
                 postingService.debitCustodyWalletAllocation(
-                    FundingSourceType.COMPANY_ADVANCE, adv.id, debtorWalletId, financing.currencyCode, a.allocatedAmount
+                    FundingSourceType.COMPANY_ADVANCE, adv.id, debtorWalletId, validatedMoney.currencyCode, a.allocatedAmount
                 )
-                txAllocs += TransactionAllocationEntity(
+                txAllocs += TransactionAllocationFactory.createIntercompanySettleDebtor(
                     transactionId = tx.id,
-                    allocationKind = "INTERCOMPANY_SETTLE_DEBTOR",
+                    debtorCompanyId = financing.borrowerCompanyId,
+                    debtorWalletId = debtorWalletId,
+                    debtorSourceType = FundingSourceType.COMPANY_ADVANCE,
                     advanceId = adv.id,
-                    referenceId = financing.id,
+                    collectionId = null,
+                    financingId = financing.id,
                     amount = a.allocatedAmount
                 )
             } else {
@@ -1685,61 +1986,70 @@ class HesabatiRepository(
                     ?: throw AccountingException("مقبوضات الشركة المدينة (${a.itemId}) غير موجودة")
                 profDao.upsertCollection(col.copy(handedOverAmount = col.handedOverAmount.add(a.allocatedAmount)))
                 postingService.debitCustodyWalletAllocation(
-                    FundingSourceType.CUSTOMER_COLLECTION, col.id, debtorWalletId, financing.currencyCode, a.allocatedAmount
+                    FundingSourceType.CUSTOMER_COLLECTION, col.id, debtorWalletId, validatedMoney.currencyCode, a.allocatedAmount
                 )
-                txAllocs += TransactionAllocationEntity(
+                txAllocs += TransactionAllocationFactory.createIntercompanySettleDebtor(
                     transactionId = tx.id,
-                    allocationKind = "INTERCOMPANY_SETTLE_DEBTOR",
+                    debtorCompanyId = financing.borrowerCompanyId,
+                    debtorWalletId = debtorWalletId,
+                    debtorSourceType = FundingSourceType.CUSTOMER_COLLECTION,
+                    advanceId = null,
                     collectionId = col.id,
-                    referenceId = financing.id,
+                    financingId = financing.id,
                     amount = a.allocatedAmount
                 )
             }
         }
 
-        // 2. Restore creditor company's original advance/collection mirror & wallet-level custody allocation (ZERO silent skips!)
+        // 2. Restore creditor company's original advance/collection mirror & wallet-level custody allocation (FIX 12 & 17)
         if (creditorAdvanceTarget != null) {
-            profDao.upsertAdvance(creditorAdvanceTarget.copy(spentAmount = creditorAdvanceTarget.spentAmount.subtract(amount)))
+            profDao.upsertAdvance(creditorAdvanceTarget.copy(spentAmount = creditorAdvanceTarget.spentAmount.subtract(exactAmount)))
             postingService.creditCustodyWalletAllocation(
                 companyId = financing.lenderCompanyId,
                 ownerId = financing.lenderOwnerId,
                 walletId = creditorWalletId,
                 sourceType = FundingSourceType.COMPANY_ADVANCE,
                 sourceRecordId = creditorAdvanceTarget.id,
-                currencyCode = financing.currencyCode,
-                delta = amount
+                currencyCode = validatedMoney.currencyCode,
+                delta = exactAmount
             )
-            txAllocs += TransactionAllocationEntity(
+            txAllocs += TransactionAllocationFactory.createIntercompanySettleCreditor(
                 transactionId = tx.id,
-                allocationKind = "INTERCOMPANY_SETTLE_CREDITOR",
+                creditorCompanyId = financing.lenderCompanyId,
+                creditorWalletId = creditorWalletId,
+                creditorSourceType = FundingSourceType.COMPANY_ADVANCE,
                 advanceId = creditorAdvanceTarget.id,
-                referenceId = financing.id,
-                amount = amount
+                collectionId = null,
+                financingId = financing.id,
+                amount = exactAmount
             )
         } else if (creditorCollectionTarget != null) {
-            profDao.upsertCollection(creditorCollectionTarget.copy(spentFromCollectionAmount = creditorCollectionTarget.spentFromCollectionAmount.subtract(amount)))
+            profDao.upsertCollection(creditorCollectionTarget.copy(spentFromCollectionAmount = creditorCollectionTarget.spentFromCollectionAmount.subtract(exactAmount)))
             postingService.creditCustodyWalletAllocation(
                 companyId = financing.lenderCompanyId,
                 ownerId = financing.lenderOwnerId,
                 walletId = creditorWalletId,
                 sourceType = FundingSourceType.CUSTOMER_COLLECTION,
                 sourceRecordId = creditorCollectionTarget.id,
-                currencyCode = financing.currencyCode,
-                delta = amount
+                currencyCode = validatedMoney.currencyCode,
+                delta = exactAmount
             )
-            txAllocs += TransactionAllocationEntity(
+            txAllocs += TransactionAllocationFactory.createIntercompanySettleCreditor(
                 transactionId = tx.id,
-                allocationKind = "INTERCOMPANY_SETTLE_CREDITOR",
+                creditorCompanyId = financing.lenderCompanyId,
+                creditorWalletId = creditorWalletId,
+                creditorSourceType = FundingSourceType.CUSTOMER_COLLECTION,
+                advanceId = null,
                 collectionId = creditorCollectionTarget.id,
-                referenceId = financing.id,
-                amount = amount
+                financingId = financing.id,
+                amount = exactAmount
             )
         } else {
             throw AccountingException("تعذر تحديد سجل عهدة الشركة الدائنة للاسترداد")
         }
 
         ledgerDao.insertTransactionAllocations(txAllocs)
-        profDao.upsertIntercompanyFinancing(financing.copy(settledAmount = financing.settledAmount.add(amount)))
+        profDao.upsertIntercompanyFinancing(financing.copy(settledAmount = financing.settledAmount.add(exactAmount)))
         val icSettlement = IntercompanySettlementEntity(
             financingId = financing.id,
             settlementTransactionId = tx.id,
@@ -1747,8 +2057,8 @@ class HesabatiRepository(
             creditorWalletId = creditorWalletId,
             debtorSourceType = debtorSourceType,
             creditorSourceType = resolvedCreditorSource,
-            amount = amount,
-            currencyCode = financing.currencyCode,
+            amount = exactAmount,
+            currencyCode = validatedMoney.currencyCode,
             notes = desc,
             settledAtEpochMs = dateEpochMs
         )
@@ -1772,11 +2082,24 @@ class HesabatiRepository(
         approvalDateEpochMs: Long = System.currentTimeMillis(),
         idempotencyKey: String = UUID.randomUUID().toString()
     ): SettlementEntity = runAtomicWrite {
+        val split = profDao.getExpenseSplitById(expenseSplitId)
+            ?: throw AccountingException("تخصيص المصروف غير موجود")
+        // FIX 25: Prevent dual approval paths — OTHER_COMPANY_EXCEPTION MUST go through approveIntercompanyFinancing!
+        if (split.sourceType == FundingSourceType.OTHER_COMPANY_EXCEPTION) {
+            throw AccountingException("اعتماد مصاريف التمويل بين الشركات يتم حصراً عبر مسار اعتماد التمويل بين الشركات لمنع الازدواجية وتحديث سجل التمويل المتبادل")
+        }
+        val expense = profDao.getCompanyExpenseById(split.companyExpenseId)
+            ?: throw AccountingException("سجل المصروف غير موجود")
+        val company = adminDao.getCompanyById(expense.companyId)
+            ?: throw AccountingException("الشركة غير موجودة")
+        val validatedMoney = postingService.createValidatedMoney(approveAmount, expense.currencyCode)
+        val exactApprove = validatedMoney.normalizedAmount
+
         val fp = LedgerPostingService.computeCanonicalFingerprint(
             "SETTLE_EXPENSE_SPLIT",
             mapOf(
                 "expenseSplitId" to expenseSplitId,
-                "approveAmount" to approveAmount,
+                "approveAmount" to exactApprove,
                 "accountantName" to accountantName,
                 "externalEntryNumber" to externalEntryNumber,
                 "notes" to notes,
@@ -1789,23 +2112,10 @@ class HesabatiRepository(
                 ?: throw AccountingException("سجل اعتماد المصروف السابق ($sid) مفقود")
         }
 
-        val split = profDao.getExpenseSplitById(expenseSplitId)
-            ?: throw AccountingException("تخصيص المصروف غير موجود")
-        // FIX 25: Prevent dual approval paths — OTHER_COMPANY_EXCEPTION MUST go through approveIntercompanyFinancing!
-        if (split.sourceType == FundingSourceType.OTHER_COMPANY_EXCEPTION) {
-            throw AccountingException("اعتماد مصاريف التمويل بين الشركات يتم حصراً عبر مسار اعتماد التمويل بين الشركات لمنع الازدواجية وتحديث سجل التمويل المتبادل")
-        }
-        val expense = profDao.getCompanyExpenseById(split.companyExpenseId)
-            ?: throw AccountingException("سجل المصروف غير موجود")
-        val company = adminDao.getCompanyById(expense.companyId)
-            ?: throw AccountingException("الشركة غير موجودة")
-
-        if (approveAmount <= BigDecimal.ZERO) throw AccountingException("مبلغ الاعتماد يجب أن يكون أكبر من صفر")
-        if (approveAmount > split.pendingApprovalAmount) {
-            throw AccountingException("المبلغ المطلوب اعتماده ($approveAmount) يتجاوز الرصيد غير المعتمد (${split.pendingApprovalAmount}) — منع الاعتماد المزدوج")
+        if (exactApprove > split.pendingApprovalAmount) {
+            throw AccountingException("المبلغ المطلوب اعتماده ($exactApprove) يتجاوز الرصيد غير المعتمد (${split.pendingApprovalAmount}) — منع الاعتماد المزدوج")
         }
 
-        // FIX 30: Strictly validate user-chosen approvalDateEpochMs against open fiscal year (NEVER coerceIn!)
         val fy = postingService.requireOpenFiscalYear(approvalDateEpochMs)
         postingService.requireDayNotClosed(approvalDateEpochMs, null)
         postingService.requireDayNotClosed(approvalDateEpochMs, company.id)
@@ -1819,22 +2129,22 @@ class HesabatiRepository(
                     description = "اعتماد مصروف (${split.sourceType.labelAr}): ${expense.description}",
                     companyOwnerId = company.ownerId,
                     sourceType = split.sourceType,
-                    money = Money(approveAmount, expense.currencyCode)
+                    money = validatedMoney
                 )
             )
-            commitJournalAtomic(draft, company.id, company.ownerId, null, amount = approveAmount, currencyCode = expense.currencyCode, docPrefix = "SET")
+            commitJournalAtomic(draft, company.id, company.ownerId, null, amount = exactApprove, currencyCode = validatedMoney.currencyCode, docPrefix = "SET")
         } else null
 
-        profDao.updateExpenseFundingSplit(split.copy(approvedAmount = split.approvedAmount.add(approveAmount)))
-        profDao.upsertCompanyExpense(expense.copy(approvedAmount = expense.approvedAmount.add(approveAmount)))
+        profDao.updateExpenseFundingSplit(split.copy(approvedAmount = split.approvedAmount.add(exactApprove)))
+        profDao.upsertCompanyExpense(expense.copy(approvedAmount = expense.approvedAmount.add(exactApprove)))
 
         if (split.sourceType == FundingSourceType.COMPANY_ADVANCE && split.advanceId != null) {
             profDao.getAdvanceById(split.advanceId)?.let { adv ->
-                profDao.upsertAdvance(adv.copy(approvedAmount = adv.approvedAmount.add(approveAmount)))
+                profDao.upsertAdvance(adv.copy(approvedAmount = adv.approvedAmount.add(exactApprove)))
             }
         } else if (split.sourceType == FundingSourceType.CUSTOMER_COLLECTION && split.collectionId != null) {
             profDao.getCollectionById(split.collectionId)?.let { col ->
-                profDao.upsertCollection(col.copy(approvedExpenseAmount = col.approvedExpenseAmount.add(approveAmount)))
+                profDao.upsertCollection(col.copy(approvedExpenseAmount = col.approvedExpenseAmount.add(exactApprove)))
             }
         }
 
@@ -1850,8 +2160,8 @@ class HesabatiRepository(
             accountantName = accountantName.ifBlank { company.primaryAccountantName },
             settlementType = settlementType,
             fundingSourceType = split.sourceType,
-            approvedAmount = approveAmount,
-            currencyCode = expense.currencyCode,
+            approvedAmount = exactApprove,
+            currencyCode = validatedMoney.currencyCode,
             externalEntryNumber = externalEntryNumber,
             notes = notes,
             approvalDateEpochMs = approvalDateEpochMs,
@@ -1865,7 +2175,7 @@ class HesabatiRepository(
                     expenseSplitId = split.id,
                     advanceId = split.advanceId,
                     collectionId = split.collectionId,
-                    settledAmount = approveAmount
+                    settledAmount = exactApprove
                 )
             )
         )
@@ -1908,13 +2218,15 @@ class HesabatiRepository(
         idempotencyKey: String,
         approveIfUnapproved: Boolean
     ): FinancialTransactionEntity {
-        val cleanCur = currencyCode.trim().uppercase()
+        val validatedMoney = postingService.createValidatedMoney(amount, currencyCode)
+        val cleanCur = validatedMoney.currencyCode
+        val exactAmount = validatedMoney.normalizedAmount
         val fp = LedgerPostingService.computeCanonicalFingerprint(
             "REIMBURSEMENT",
             mapOf(
                 "companyId" to companyId,
                 "personalWalletId" to personalWalletId,
-                "amount" to amount,
+                "amount" to exactAmount,
                 "currency" to cleanCur,
                 "fromCompanyCustodyWalletId" to fromCompanyCustodyWalletId,
                 "custodySourceType" to custodySourceType,
@@ -1925,7 +2237,8 @@ class HesabatiRepository(
         )
         resolveIdempotentTransaction(
             idempotencyKey, "REIMBURSEMENT", fp,
-            setOf(TransactionType.REIMBURSEMENT), amount, cleanCur, dateEpochMs, companyId
+            setOf(TransactionType.REIMBURSEMENT), exactAmount, cleanCur, dateEpochMs, companyId,
+            expectedWalletId = personalWalletId
         )?.let { return it }
 
         val fy = postingService.requireOpenFiscalYear(dateEpochMs)
@@ -1936,8 +2249,18 @@ class HesabatiRepository(
         val currentReceivable = postingService.getAccountBalance(
             AccountRole.PERSONAL_RECEIVABLE_FROM_COMPANY, company.ownerId, cleanCur
         )
-        if (amount > currentReceivable) {
-            throw AccountingException("مبلغ الاسترداد ($amount) يتجاوز المستحقات القائمة لدى الشركة ($currentReceivable)")
+        if (exactAmount > currentReceivable) {
+            throw AccountingException("مبلغ الاسترداد ($exactAmount) يتجاوز المستحقات القائمة لدى الشركة ($currentReceivable)")
+        }
+
+        // FIX 20: Pre-compute reimbursable splits BEFORE committing journal (exclude reversed/rejected; keep approveIfUnapproved policy)
+        val reimbursableSplits = profDao.getCompanyExpenseSplitsForCurrency(companyId, cleanCur)
+            .filter { it.sourceType == FundingSourceType.PERSONAL_CASH && it.remainingToReimburse > BigDecimal.ZERO }
+        val totalAllocatable = reimbursableSplits.fold(BigDecimal.ZERO) { a, sp -> a.add(sp.remainingToReimburse) }
+        if (totalAllocatable < exactAmount) {
+            throw AccountingException(
+                "المبلغ القابل للاسترداد في تفاصيل المصاريف غير المعكوسة (${totalAllocatable.stripTrailingZeros().toPlainString()} $cleanCur) لا يغطي مبلغ الاسترداد ($exactAmount $cleanCur)"
+            )
         }
 
         val custodyWallet = fromCompanyCustodyWalletId?.let { getWalletDescriptor(it) }
@@ -1945,8 +2268,8 @@ class HesabatiRepository(
             val availCustody = postingService.getWalletSourceBalance(
                 company.ownerId, custodySourceType, cleanCur, custodyWallet.walletId
             )
-            if (availCustody < amount) {
-                throw AccountingException("رصيد عهدة الشركة المتاح ($availCustody) غير كافٍ للاسترداد ($amount)")
+            if (availCustody < exactAmount) {
+                throw AccountingException("رصيد عهدة الشركة المتاح ($availCustody) غير كافٍ للاسترداد ($exactAmount)")
             }
         }
 
@@ -1958,12 +2281,12 @@ class HesabatiRepository(
                 description = description.ifBlank { "استرداد مصاريف شخصية من ${company.name}" },
                 companyOwnerId = company.ownerId,
                 personalWallet = personalWallet,
-                money = Money(amount, cleanCur),
+                money = validatedMoney,
                 fromCompanyCustodyWallet = custodyWallet,
                 custodySourceType = custodySourceType
             )
         )
-        val tx = commitJournalAtomic(draft, companyId, PERSONAL_OWNER_ID, personalWalletId, amount = amount, currencyCode = cleanCur, docPrefix = "RMB")
+        val tx = commitJournalAtomic(draft, companyId, PERSONAL_OWNER_ID, personalWalletId, amount = exactAmount, currencyCode = cleanCur, docPrefix = "RMB")
 
         val settlement = SettlementEntity(
             transactionId = tx.id,
@@ -1971,18 +2294,17 @@ class HesabatiRepository(
             accountantName = company.primaryAccountantName,
             settlementType = SettlementType.PERSONAL_REIMBURSEMENT,
             fundingSourceType = FundingSourceType.PERSONAL_CASH,
-            approvedAmount = amount,
+            approvedAmount = exactAmount,
             currencyCode = cleanCur,
             notes = description,
             approvalDateEpochMs = dateEpochMs
         )
         profDao.insertSettlement(settlement)
 
-        val settlementItems = mutableListOf<SettlementItemEntity>()
-        val autoApprovalAllocs = mutableListOf<TransactionAllocationEntity>()
-        var remainingReimb = amount
-        val reimbursableSplits = profDao.getCompanyExpenseSplitsForCurrency(companyId, cleanCur)
-            .filter { it.sourceType == FundingSourceType.PERSONAL_CASH && it.remainingToReimburse > BigDecimal.ZERO }
+        val expenseItems = mutableListOf<SettlementItemEntity>()
+        val custodyItems = mutableListOf<SettlementItemEntity>()
+        val extraAllocs = mutableListOf<TransactionAllocationEntity>()
+        var remainingReimb = exactAmount
 
         for (sp in reimbursableSplits) {
             if (remainingReimb <= BigDecimal.ZERO) break
@@ -1998,14 +2320,15 @@ class HesabatiRepository(
                 profDao.getCompanyExpenseById(sp.companyExpenseId)?.let { exp ->
                     profDao.upsertCompanyExpense(exp.copy(approvedAmount = exp.approvedAmount.add(autoApprove)))
                 }
-                autoApprovalAllocs += TransactionAllocationEntity(
+                extraAllocs += TransactionAllocationEntity(
                     transactionId = tx.id,
                     allocationKind = "REIMBURSEMENT_AUTO_APPROVAL",
+                    companyId = companyId,
                     referenceId = sp.id,
                     amount = autoApprove
                 )
             }
-            settlementItems += SettlementItemEntity(
+            expenseItems += SettlementItemEntity(
                 settlementId = settlement.id,
                 expenseSplitId = sp.id,
                 settledAmount = take
@@ -2013,38 +2336,65 @@ class HesabatiRepository(
             remainingReimb = remainingReimb.subtract(take)
         }
 
+        // FIX 20: Mandatory post-allocation invariant
+        val allocatedExpenseSum = expenseItems.fold(BigDecimal.ZERO) { a, i -> a.add(i.settledAmount) }
+        if (remainingReimb.compareTo(BigDecimal.ZERO) != 0 || allocatedExpenseSum.compareTo(exactAmount) != 0) {
+            throw AccountingException(
+                "فشل تخصيص كامل مبلغ الاسترداد ($exactAmount $cleanCur): المخصص=$allocatedExpenseSum، المتبقي=$remainingReimb"
+            )
+        }
+
         if (custodyWallet != null && custodySourceType != null) {
             when (custodySourceType) {
                 FundingSourceType.COMPANY_ADVANCE -> {
-                    val allocs = postingService.allocateCompanyAdvances(companyId, custodyWallet.walletId, cleanCur, amount)
+                    val allocs = postingService.allocateCompanyAdvances(companyId, custodyWallet.walletId, cleanCur, exactAmount)
                     for (a in allocs) {
                         val adv = profDao.getAdvanceById(a.itemId)!!
                         profDao.upsertAdvance(adv.copy(returnedAmount = adv.returnedAmount.add(a.allocatedAmount)))
                         postingService.debitCustodyWalletAllocation(
                             FundingSourceType.COMPANY_ADVANCE, adv.id, custodyWallet.walletId, cleanCur, a.allocatedAmount
                         )
-                        settlementItems += SettlementItemEntity(settlementId = settlement.id, advanceId = adv.id, settledAmount = a.allocatedAmount)
+                        custodyItems += SettlementItemEntity(settlementId = settlement.id, advanceId = adv.id, settledAmount = a.allocatedAmount)
+                        extraAllocs += TransactionAllocationFactory.createCustodyReimbursement(
+                            transactionId = tx.id,
+                            companyId = companyId,
+                            walletId = custodyWallet.walletId,
+                            sourceType = FundingSourceType.COMPANY_ADVANCE,
+                            advanceId = adv.id,
+                            settlementId = settlement.id,
+                            amount = a.allocatedAmount
+                        )
                     }
                 }
                 FundingSourceType.CUSTOMER_COLLECTION -> {
-                    val allocs = postingService.allocateCompanyCollections(companyId, custodyWallet.walletId, cleanCur, amount)
+                    val allocs = postingService.allocateCompanyCollections(companyId, custodyWallet.walletId, cleanCur, exactAmount)
                     for (a in allocs) {
                         val col = profDao.getCollectionById(a.itemId)!!
                         profDao.upsertCollection(col.copy(handedOverAmount = col.handedOverAmount.add(a.allocatedAmount)))
                         postingService.debitCustodyWalletAllocation(
                             FundingSourceType.CUSTOMER_COLLECTION, col.id, custodyWallet.walletId, cleanCur, a.allocatedAmount
                         )
-                        settlementItems += SettlementItemEntity(settlementId = settlement.id, collectionId = col.id, settledAmount = a.allocatedAmount)
+                        custodyItems += SettlementItemEntity(settlementId = settlement.id, collectionId = col.id, settledAmount = a.allocatedAmount)
+                        extraAllocs += TransactionAllocationFactory.createCustodyReimbursement(
+                            transactionId = tx.id,
+                            companyId = companyId,
+                            walletId = custodyWallet.walletId,
+                            sourceType = FundingSourceType.CUSTOMER_COLLECTION,
+                            collectionId = col.id,
+                            settlementId = settlement.id,
+                            amount = a.allocatedAmount
+                        )
                     }
                 }
                 else -> Unit
             }
         }
-        if (settlementItems.isNotEmpty()) {
-            profDao.insertSettlementItems(settlementItems)
+        val allSettlementItems = expenseItems + custodyItems
+        if (allSettlementItems.isNotEmpty()) {
+            profDao.insertSettlementItems(allSettlementItems)
         }
-        if (autoApprovalAllocs.isNotEmpty()) {
-            ledgerDao.insertTransactionAllocations(autoApprovalAllocs)
+        if (extraAllocs.isNotEmpty()) {
+            ledgerDao.insertTransactionAllocations(extraAllocs)
         }
         postingService.recordOperationExecution(idempotencyKey, "REIMBURSEMENT", fp, tx.id, tx.id)
         return tx
@@ -2086,18 +2436,24 @@ class HesabatiRepository(
         dateEpochMs: Long,
         idempotencyKey: String
     ): FinancialTransactionEntity {
-        val cleanCur = currencyCode.trim().uppercase()
+        val validatedMoney = postingService.createValidatedMoney(amount, currencyCode)
+        val cleanCur = validatedMoney.currencyCode
+        val exactAmount = validatedMoney.normalizedAmount
+        val validatedManualAllocs = manualAllocations?.map { alloc ->
+            val aMoney = postingService.createValidatedMoney(alloc.allocatedAmount, cleanCur)
+            alloc.copy(allocatedAmount = aMoney.normalizedAmount)
+        }
         val fp = LedgerPostingService.computeCanonicalFingerprint(
             "CASH_HANDOVER",
             mapOf(
                 "companyId" to companyId,
                 "walletId" to walletId,
                 "sourceType" to sourceType,
-                "amount" to amount,
+                "amount" to exactAmount,
                 "currency" to cleanCur,
                 "accountantName" to accountantName,
                 "paymentMethod" to paymentMethod,
-                "manualAllocations" to manualAllocations?.map { mapOf("itemId" to it.itemId, "amount" to it.allocatedAmount) },
+                "manualAllocations" to validatedManualAllocs?.map { mapOf("itemId" to it.itemId, "amount" to it.allocatedAmount) },
                 "proofReference" to proofReference,
                 "notes" to notes,
                 "dateEpochMs" to dateEpochMs
@@ -2105,7 +2461,8 @@ class HesabatiRepository(
         )
         resolveIdempotentTransaction(
             idempotencyKey, "CASH_HANDOVER", fp,
-            setOf(TransactionType.CASH_HANDOVER, TransactionType.ADVANCE_RETURN), amount, cleanCur, dateEpochMs, companyId
+            setOf(TransactionType.CASH_HANDOVER, TransactionType.ADVANCE_RETURN), exactAmount, cleanCur, dateEpochMs, companyId,
+            expectedWalletId = walletId, expectedFundingSource = sourceType
         )?.let { return it }
 
         val fy = postingService.requireOpenFiscalYear(dateEpochMs)
@@ -2114,29 +2471,29 @@ class HesabatiRepository(
         val wallet = getWalletDescriptor(walletId)
 
         val availWalletSource = postingService.getWalletSourceBalance(company.ownerId, sourceType, cleanCur, walletId)
-        if (availWalletSource < amount) {
-            throw AccountingException("النقد المتاح من ${sourceType.labelAr} في المحفظة ($availWalletSource) غير كافٍ لتسليم ($amount)")
+        if (availWalletSource < exactAmount) {
+            throw AccountingException("النقد المتاح من ${sourceType.labelAr} في المحفظة ($availWalletSource) غير كافٍ لتسليم ($exactAmount)")
         }
 
         val resolvedAllocations: List<AllocationEngine.ProposedAllocation> = when (sourceType) {
             FundingSourceType.CUSTOMER_COLLECTION -> {
-                if (manualAllocations != null) {
+                if (validatedManualAllocs != null) {
                     val walletAllocs = profDao.getCustodyWalletAllocationsForWallet(companyId, walletId, FundingSourceType.CUSTOMER_COLLECTION, cleanCur)
                         .associate { it.sourceRecordId to it.remainingAmount }
-                    AllocationEngine.validateManualAllocations(amount, manualAllocations, walletAllocs)
-                    manualAllocations
+                    AllocationEngine.validateManualAllocations(exactAmount, validatedManualAllocs, walletAllocs)
+                    validatedManualAllocs
                 } else {
-                    postingService.allocateCompanyCollections(companyId, walletId, cleanCur, amount)
+                    postingService.allocateCompanyCollections(companyId, walletId, cleanCur, exactAmount)
                 }
             }
             FundingSourceType.COMPANY_ADVANCE -> {
-                if (manualAllocations != null) {
+                if (validatedManualAllocs != null) {
                     val walletAllocs = profDao.getCustodyWalletAllocationsForWallet(companyId, walletId, FundingSourceType.COMPANY_ADVANCE, cleanCur)
                         .associate { it.sourceRecordId to it.remainingAmount }
-                    AllocationEngine.validateManualAllocations(amount, manualAllocations, walletAllocs)
-                    manualAllocations
+                    AllocationEngine.validateManualAllocations(exactAmount, validatedManualAllocs, walletAllocs)
+                    validatedManualAllocs
                 } else {
-                    postingService.allocateCompanyAdvances(companyId, walletId, cleanCur, amount)
+                    postingService.allocateCompanyAdvances(companyId, walletId, cleanCur, exactAmount)
                 }
             }
             else -> throw AccountingException("مصدر التسليم يجب أن يكون سلفة أو مقبوضات زبائن")
@@ -2152,10 +2509,10 @@ class HesabatiRepository(
                 companyOwnerId = company.ownerId,
                 wallet = wallet,
                 sourceType = sourceType,
-                money = Money(amount, cleanCur)
+                money = validatedMoney
             )
         )
-        val tx = commitJournalAtomic(draft, companyId, company.ownerId, walletId, amount = amount, currencyCode = cleanCur, docPrefix = "HND")
+        val tx = commitJournalAtomic(draft, companyId, company.ownerId, walletId, amount = exactAmount, currencyCode = cleanCur, docPrefix = "HND")
 
         val handover = HandoverEntity(
             transactionId = tx.id,
@@ -2163,7 +2520,7 @@ class HesabatiRepository(
             accountantName = accountantName.ifBlank { company.primaryAccountantName.ifBlank { "المحاسب" } },
             sourceType = sourceType,
             walletId = walletId,
-            amount = amount,
+            amount = exactAmount,
             currencyCode = cleanCur,
             paymentMethod = paymentMethod,
             proofReference = proofReference,
@@ -2203,52 +2560,55 @@ class HesabatiRepository(
         dateEpochMs: Long = System.currentTimeMillis(),
         idempotencyKey: String = UUID.randomUUID().toString()
     ): FinancialTransactionEntity = runAtomicWrite {
+        val colForKeyCheck = profDao.getCollectionById(collectionId)
+        val curForValidation = colForKeyCheck?.currencyCode
+        val validatedMoney = if (curForValidation != null) postingService.createValidatedMoney(amount, curForValidation) else null
+        val exactAmount = validatedMoney?.normalizedAmount ?: amount
         val fp = LedgerPostingService.computeCanonicalFingerprint(
             "CUSTOMER_REFUND",
             mapOf(
                 "companyId" to companyId,
                 "collectionId" to collectionId,
                 "walletId" to walletId,
-                "amount" to amount,
+                "amount" to exactAmount,
                 "description" to description,
                 "dateEpochMs" to dateEpochMs
             )
         )
-        val colForKeyCheck = profDao.getCollectionById(collectionId)
         resolveIdempotentTransaction(
             idempotencyKey, "CUSTOMER_REFUND", fp,
-            setOf(TransactionType.CUSTOMER_REFUND), amount, colForKeyCheck?.currencyCode ?: "", dateEpochMs, companyId
+            setOf(TransactionType.CUSTOMER_REFUND), exactAmount, curForValidation ?: "", dateEpochMs, companyId,
+            expectedWalletId = walletId, expectedFundingSource = FundingSourceType.CUSTOMER_COLLECTION
         )?.let { return@runAtomicWrite it }
 
-        if (amount <= BigDecimal.ZERO) throw AccountingException("مبلغ الرد للزبون يجب أن يكون أكبر من صفر")
+        val col = colForKeyCheck ?: throw AccountingException("عملية القبض غير موجودة")
+        val finalMoney = validatedMoney ?: postingService.createValidatedMoney(amount, col.currencyCode)
         val fy = postingService.requireOpenFiscalYear(dateEpochMs)
         postingService.requireDayNotClosed(dateEpochMs, companyId)
         val company = adminDao.getCompanyById(companyId) ?: throw AccountingException("الشركة غير موجودة")
-        val col = colForKeyCheck ?: throw AccountingException("عملية القبض غير موجودة")
 
         if (col.companyId != companyId) {
             throw AccountingException("عملية القبض المحددة تابعة لشركة أخرى — يمنع الرد عبر شركة مختلفة")
         }
         val colTx = ledgerDao.getTransactionById(col.transactionId)
-        if (colTx != null && colTx.status == TransactionStatus.REVERSED) {
+        if (col.isReversed || (colTx != null && colTx.status == TransactionStatus.REVERSED)) {
             throw AccountingException("عملية القبض الأصلية معكوسة بالفعل — لا يمكن رد مبلغ منها")
         }
-        if (amount > col.remainingCash) {
-            throw AccountingException("مبلغ الرد ($amount) يتجاوز المتبقي نقداً من عملية القبض (${col.remainingCash})")
+        if (finalMoney.normalizedAmount > col.remainingCash) {
+            throw AccountingException("مبلغ الرد (${finalMoney.normalizedAmount}) يتجاوز المتبقي نقداً من عملية القبض (${col.remainingCash})")
         }
 
         val wallet = getWalletDescriptor(walletId)
         val availWalletCol = postingService.getWalletSourceBalance(
             company.ownerId, FundingSourceType.CUSTOMER_COLLECTION, col.currencyCode, walletId
         )
-        if (availWalletCol < amount) {
-            throw AccountingException("رصيد مقبوضات الزبائن في المحفظة المختارة ($availWalletCol ${col.currencyCode}) غير كافٍ للرد ($amount)")
+        if (availWalletCol < finalMoney.normalizedAmount) {
+            throw AccountingException("رصيد مقبوضات الزبائن في المحفظة المختارة ($availWalletCol ${col.currencyCode}) غير كافٍ للرد (${finalMoney.normalizedAmount})")
         }
-        // FIX 22: Verify exact wallet-level allocation for this collection inside walletId
         val walletAlloc = profDao.getCustodyWalletAllocation(FundingSourceType.CUSTOMER_COLLECTION, col.id, walletId, col.currencyCode)
-        if (walletAlloc == null || walletAlloc.remainingAmount < amount) {
+        if (walletAlloc == null || walletAlloc.remainingAmount < finalMoney.normalizedAmount) {
             throw AccountingException(
-                "رصيد هذه المقبوضة داخل المحفظة المختارة (${walletAlloc?.remainingAmount ?: BigDecimal.ZERO} ${col.currencyCode}) غير كافٍ للرد ($amount) — قم بالتحويل بين المحافظ أولاً"
+                "رصيد هذه المقبوضة داخل المحفظة المختارة (${walletAlloc?.remainingAmount ?: BigDecimal.ZERO} ${col.currencyCode}) غير كافٍ للرد (${finalMoney.normalizedAmount}) — قم بالتحويل بين المحافظ أولاً"
             )
         }
 
@@ -2260,25 +2620,26 @@ class HesabatiRepository(
                 description = description.ifBlank { "رد مبلغ للزبون ${col.customerNameSnapshot}" },
                 companyOwnerId = company.ownerId,
                 wallet = wallet,
-                money = Money(amount, col.currencyCode)
+                money = finalMoney
             )
         )
         val tx = commitJournalAtomic(
             draft, companyId, company.ownerId, walletId,
-            customerId = col.customerId, amount = amount, currencyCode = col.currencyCode, docPrefix = "RFD"
+            customerId = col.customerId, amount = finalMoney.normalizedAmount, currencyCode = col.currencyCode, docPrefix = "RFD"
         )
-        profDao.upsertCollection(col.copy(refundedAmount = col.refundedAmount.add(amount)))
+        profDao.upsertCollection(col.copy(refundedAmount = col.refundedAmount.add(finalMoney.normalizedAmount)))
         postingService.debitCustodyWalletAllocation(
-            FundingSourceType.CUSTOMER_COLLECTION, col.id, walletId, col.currencyCode, amount
+            FundingSourceType.CUSTOMER_COLLECTION, col.id, walletId, col.currencyCode, finalMoney.normalizedAmount
         )
+        // FIX 12 & 16: Full CUSTOMER_REFUND allocation via TransactionAllocationFactory (companyId + walletId + sourceType + collectionId)
         ledgerDao.insertTransactionAllocations(
             listOf(
-                TransactionAllocationEntity(
+                TransactionAllocationFactory.createCustomerRefund(
                     transactionId = tx.id,
-                    allocationKind = "CUSTOMER_REFUND",
+                    companyId = col.companyId,
+                    walletId = walletId,
                     collectionId = col.id,
-                    referenceId = walletId,
-                    amount = amount
+                    amount = finalMoney.normalizedAmount
                 )
             )
         )
@@ -2316,13 +2677,15 @@ class HesabatiRepository(
         dateEpochMs: Long,
         idempotencyKey: String
     ): FinancialTransactionEntity {
-        val cleanCur = currencyCode.trim().uppercase()
+        val validatedMoney = postingService.createValidatedMoney(amount, currencyCode)
+        val cleanCur = validatedMoney.currencyCode
+        val exactAmount = validatedMoney.normalizedAmount
         val opType = if (isBonus) "BONUS" else "SALARY"
         val fp = LedgerPostingService.computeCanonicalFingerprint(
             opType,
             mapOf(
                 "personalWalletId" to personalWalletId,
-                "amount" to amount,
+                "amount" to exactAmount,
                 "currency" to cleanCur,
                 "isBonus" to isBonus,
                 "description" to description,
@@ -2335,7 +2698,8 @@ class HesabatiRepository(
         resolveIdempotentTransaction(
             idempotencyKey, opType, fp,
             setOf(if (isBonus) TransactionType.BONUS else TransactionType.SALARY),
-            amount, cleanCur, dateEpochMs, fromCompanyId
+            exactAmount, cleanCur, dateEpochMs, fromCompanyId,
+            expectedWalletId = personalWalletId
         )?.let { return it }
 
         val fy = postingService.requireOpenFiscalYear(dateEpochMs)
@@ -2351,7 +2715,7 @@ class HesabatiRepository(
             compWallet = getWalletDescriptor(cWalletId)
             val src = fromCompanySourceType ?: throw AccountingException("يرجى تحديد مصدر العهدة (سلفة أو مقبوضات)")
             val avail = postingService.getWalletSourceBalance(comp.ownerId, src, cleanCur, cWalletId)
-            if (avail < amount) throw AccountingException("رصيد عهدة الشركة المتاح ($avail) غير كافٍ لصرف الراتب ($amount)")
+            if (avail < exactAmount) throw AccountingException("رصيد عهدة الشركة المتاح ($avail) غير كافٍ لصرف الراتب ($exactAmount)")
         }
 
         val draft = AccountingPostingRules.generateJournal(
@@ -2361,48 +2725,53 @@ class HesabatiRepository(
                 dateEpochMs = dateEpochMs,
                 description = description.ifBlank { if (isBonus) "مكافأة" else "استلام راتب" },
                 personalWallet = personalWallet,
-                money = Money(amount, cleanCur),
+                money = validatedMoney,
                 isBonus = isBonus,
                 fromCompanyOwnerId = compOwnerId,
                 fromCompanyWallet = compWallet,
                 fromCompanySourceType = fromCompanySourceType
             )
         )
-        val tx = commitJournalAtomic(draft, fromCompanyId, PERSONAL_OWNER_ID, personalWalletId, amount = amount, currencyCode = cleanCur, docPrefix = if (isBonus) "BNS" else "SAL")
+        val tx = commitJournalAtomic(draft, fromCompanyId, PERSONAL_OWNER_ID, personalWalletId, amount = exactAmount, currencyCode = cleanCur, docPrefix = if (isBonus) "BNS" else "SAL")
 
         if (!fromCompanyId.isNullOrBlank() && fromCompanySourceType != null && compWallet != null) {
             val custodyAllocs = mutableListOf<TransactionAllocationEntity>()
             when (fromCompanySourceType) {
                 FundingSourceType.COMPANY_ADVANCE -> {
-                    val allocs = postingService.allocateCompanyAdvances(fromCompanyId, compWallet.walletId, cleanCur, amount)
+                    val allocs = postingService.allocateCompanyAdvances(fromCompanyId, compWallet.walletId, cleanCur, exactAmount)
                     for (a in allocs) {
                         val adv = profDao.getAdvanceById(a.itemId)!!
                         profDao.upsertAdvance(adv.copy(returnedAmount = adv.returnedAmount.add(a.allocatedAmount)))
                         postingService.debitCustodyWalletAllocation(
                             FundingSourceType.COMPANY_ADVANCE, adv.id, compWallet.walletId, cleanCur, a.allocatedAmount
                         )
-                        custodyAllocs += TransactionAllocationEntity(
+                        // FIX 12 & 15: Full CUSTODY_SALARY allocation via factory
+                        custodyAllocs += TransactionAllocationFactory.createCustodySalary(
                             transactionId = tx.id,
-                            allocationKind = "CUSTODY_SALARY",
+                            companyId = fromCompanyId,
+                            walletId = compWallet.walletId,
+                            sourceType = FundingSourceType.COMPANY_ADVANCE,
                             advanceId = adv.id,
-                            referenceId = compWallet.walletId,
+                            collectionId = null,
                             amount = a.allocatedAmount
                         )
                     }
                 }
                 FundingSourceType.CUSTOMER_COLLECTION -> {
-                    val allocs = postingService.allocateCompanyCollections(fromCompanyId, compWallet.walletId, cleanCur, amount)
+                    val allocs = postingService.allocateCompanyCollections(fromCompanyId, compWallet.walletId, cleanCur, exactAmount)
                     for (a in allocs) {
                         val col = profDao.getCollectionById(a.itemId)!!
                         profDao.upsertCollection(col.copy(handedOverAmount = col.handedOverAmount.add(a.allocatedAmount)))
                         postingService.debitCustodyWalletAllocation(
                             FundingSourceType.CUSTOMER_COLLECTION, col.id, compWallet.walletId, cleanCur, a.allocatedAmount
                         )
-                        custodyAllocs += TransactionAllocationEntity(
+                        custodyAllocs += TransactionAllocationFactory.createCustodySalary(
                             transactionId = tx.id,
-                            allocationKind = "CUSTODY_SALARY",
+                            companyId = fromCompanyId,
+                            walletId = compWallet.walletId,
+                            sourceType = FundingSourceType.CUSTOMER_COLLECTION,
+                            advanceId = null,
                             collectionId = col.id,
-                            referenceId = compWallet.walletId,
                             amount = a.allocatedAmount
                         )
                     }
@@ -2440,12 +2809,14 @@ class HesabatiRepository(
         dateEpochMs: Long,
         idempotencyKey: String
     ): FinancialTransactionEntity {
-        val cleanCur = currencyCode.trim().uppercase()
+        val validatedMoney = postingService.createValidatedMoney(amount, currencyCode)
+        val cleanCur = validatedMoney.currencyCode
+        val exactAmount = validatedMoney.normalizedAmount
         val fp = LedgerPostingService.computeCanonicalFingerprint(
             "PERSONAL_INCOME",
             mapOf(
                 "walletId" to walletId,
-                "amount" to amount,
+                "amount" to exactAmount,
                 "currency" to cleanCur,
                 "categoryId" to categoryId,
                 "description" to description,
@@ -2454,7 +2825,8 @@ class HesabatiRepository(
         )
         resolveIdempotentTransaction(
             idempotencyKey, "PERSONAL_INCOME", fp,
-            setOf(TransactionType.PERSONAL_INCOME), amount, cleanCur, dateEpochMs, null
+            setOf(TransactionType.PERSONAL_INCOME), exactAmount, cleanCur, dateEpochMs, null,
+            expectedOwnerId = PERSONAL_OWNER_ID, expectedWalletId = walletId
         )?.let { return it }
 
         val fy = postingService.requireOpenFiscalYear(dateEpochMs)
@@ -2467,10 +2839,10 @@ class HesabatiRepository(
                 dateEpochMs = dateEpochMs,
                 description = description.ifBlank { "دخل شخصي" },
                 personalWallet = wallet,
-                money = Money(amount, cleanCur)
+                money = validatedMoney
             )
         )
-        val tx = commitJournalAtomic(draft, null, PERSONAL_OWNER_ID, walletId, categoryId = categoryId, amount = amount, currencyCode = cleanCur, docPrefix = "INC")
+        val tx = commitJournalAtomic(draft, null, PERSONAL_OWNER_ID, walletId, categoryId = categoryId, amount = exactAmount, currencyCode = cleanCur, docPrefix = "INC")
         postingService.recordOperationExecution(idempotencyKey, "PERSONAL_INCOME", fp, tx.id, tx.id)
         return tx
     }
@@ -2505,12 +2877,14 @@ class HesabatiRepository(
         idempotencyKey: String,
         allowAutoReleaseSavings: Boolean
     ): FinancialTransactionEntity {
-        val cleanCur = currencyCode.trim().uppercase()
+        val validatedMoney = postingService.createValidatedMoney(amount, currencyCode)
+        val cleanCur = validatedMoney.currencyCode
+        val exactAmount = validatedMoney.normalizedAmount
         val fp = LedgerPostingService.computeCanonicalFingerprint(
             "PERSONAL_EXPENSE",
             mapOf(
                 "walletId" to walletId,
-                "amount" to amount,
+                "amount" to exactAmount,
                 "currency" to cleanCur,
                 "categoryId" to categoryId,
                 "projectId" to projectId,
@@ -2521,7 +2895,8 @@ class HesabatiRepository(
         )
         resolveIdempotentTransaction(
             idempotencyKey, "PERSONAL_EXPENSE", fp,
-            setOf(TransactionType.PERSONAL_EXPENSE), amount, cleanCur, dateEpochMs, null
+            setOf(TransactionType.PERSONAL_EXPENSE), exactAmount, cleanCur, dateEpochMs, null,
+            expectedOwnerId = PERSONAL_OWNER_ID, expectedWalletId = walletId
         )?.let { return it }
 
         val fy = postingService.requireOpenFiscalYear(dateEpochMs)
@@ -2529,13 +2904,13 @@ class HesabatiRepository(
         val wallet = getWalletDescriptor(walletId)
 
         val avail = postingService.getWalletSourceBalance(PERSONAL_OWNER_ID, FundingSourceType.PERSONAL_CASH, cleanCur, walletId)
-        if (avail < amount) {
-            throw AccountingException("النقد الشخصي المتاح في المحفظة ($avail) غير كافٍ لمبلغ المصروف ($amount)")
+        if (avail < exactAmount) {
+            throw AccountingException("النقد الشخصي المتاح في المحفظة ($avail) غير كافٍ لمبلغ المصروف ($exactAmount)")
         }
 
         postingService.enforceOrReleasePersonalSavings(
             currencyCode = cleanCur,
-            outflowAmount = amount,
+            outflowAmount = exactAmount,
             allowAutoReleaseSavings = allowAutoReleaseSavings,
             reason = description.ifBlank { "مصروف شخصي" }
         )
@@ -2547,13 +2922,13 @@ class HesabatiRepository(
                 dateEpochMs = dateEpochMs,
                 description = description.ifBlank { "مصروف شخصي" },
                 personalWallet = wallet,
-                money = Money(amount, cleanCur)
+                money = validatedMoney
             )
         )
         val tx = commitJournalAtomic(
             draft, null, PERSONAL_OWNER_ID, walletId,
             categoryId = categoryId, projectId = projectId?.takeIf { it.isNotBlank() },
-            amount = amount, currencyCode = cleanCur, attachmentUri = attachmentUri, docPrefix = "PEX"
+            amount = exactAmount, currencyCode = cleanCur, attachmentUri = attachmentUri, docPrefix = "PEX"
         )
         postingService.recordOperationExecution(idempotencyKey, "PERSONAL_EXPENSE", fp, tx.id, tx.id)
         return tx
@@ -2596,14 +2971,15 @@ class HesabatiRepository(
         dateEpochMs: Long,
         idempotencyKey: String
     ): FinancialTransactionEntity {
-        val cleanCur = currencyCode.trim().uppercase()
-        val resolvedCompanyId = if (ownerId == PERSONAL_OWNER_ID) {
-            null
-        } else {
-            companyId?.takeIf { it.isNotBlank() }
-                ?: adminDao.getAllCompanies().firstOrNull { it.ownerId == ownerId }?.id
-                ?: throw AccountingException("تعذر تحديد الشركة المرتبطة بالتحويل بين المحافظ")
-        }
+        val validatedMoney = postingService.createValidatedMoney(amount, currencyCode)
+        val cleanCur = validatedMoney.currencyCode
+        val exactAmount = validatedMoney.normalizedAmount
+        val fromW = getWalletDescriptor(fromWalletId)
+        val toW = getWalletDescriptor(toWalletId)
+        // FIX 18: Strict owner <-> companyId <-> wallet <-> fundingSourceType validation
+        val resolvedCompanyId = resolveAndValidateCompanyOwnership(ownerId, companyId, fromW, fundingSourceType)
+        resolveAndValidateCompanyOwnership(ownerId, companyId, toW, fundingSourceType)
+
         val fp = LedgerPostingService.computeCanonicalFingerprint(
             "WALLET_TRANSFER",
             mapOf(
@@ -2612,7 +2988,7 @@ class HesabatiRepository(
                 "fundingSourceType" to fundingSourceType,
                 "fromWalletId" to fromWalletId,
                 "toWalletId" to toWalletId,
-                "amount" to amount,
+                "amount" to exactAmount,
                 "currency" to cleanCur,
                 "description" to description,
                 "dateEpochMs" to dateEpochMs
@@ -2620,26 +2996,25 @@ class HesabatiRepository(
         )
         resolveIdempotentTransaction(
             idempotencyKey, "WALLET_TRANSFER", fp,
-            setOf(TransactionType.WALLET_TRANSFER), amount, cleanCur, dateEpochMs, resolvedCompanyId
+            setOf(TransactionType.WALLET_TRANSFER), exactAmount, cleanCur, dateEpochMs, resolvedCompanyId,
+            expectedOwnerId = ownerId, expectedWalletId = fromWalletId, expectedDestinationWalletId = toWalletId,
+            expectedFundingSource = fundingSourceType
         )?.let { return it }
 
         val fy = postingService.requireOpenFiscalYear(dateEpochMs)
         postingService.requireDayNotClosed(dateEpochMs, resolvedCompanyId)
-        val fromW = getWalletDescriptor(fromWalletId)
-        val toW = getWalletDescriptor(toWalletId)
 
         val avail = postingService.getWalletSourceBalance(ownerId, fundingSourceType, cleanCur, fromWalletId)
-        if (avail < amount) {
+        if (avail < exactAmount) {
             throw AccountingException("الرصيد المتاح للتحويل في المحفظة المرسلة ($avail) غير كافٍ")
         }
 
-        // FIX 22: Pre-allocate exact company custody source records inside fromWalletId BEFORE committing transfer
         val custodyTransferAllocs: List<AllocationEngine.ProposedAllocation> = if (resolvedCompanyId != null) {
             when (fundingSourceType) {
                 FundingSourceType.COMPANY_ADVANCE ->
-                    postingService.allocateCompanyAdvances(resolvedCompanyId, fromWalletId, cleanCur, amount)
+                    postingService.allocateCompanyAdvances(resolvedCompanyId, fromWalletId, cleanCur, exactAmount)
                 FundingSourceType.CUSTOMER_COLLECTION ->
-                    postingService.allocateCompanyCollections(resolvedCompanyId, fromWalletId, cleanCur, amount)
+                    postingService.allocateCompanyCollections(resolvedCompanyId, fromWalletId, cleanCur, exactAmount)
                 else -> emptyList()
             }
         } else emptyList()
@@ -2654,15 +3029,15 @@ class HesabatiRepository(
                 fundingSourceType = fundingSourceType,
                 fromWallet = fromW,
                 toWallet = toW,
-                money = Money(amount, cleanCur)
+                money = validatedMoney
             )
         )
         val tx = commitJournalAtomic(
             draft, resolvedCompanyId, ownerId, fromWalletId,
-            destinationWalletId = toWalletId, amount = amount, currencyCode = cleanCur, docPrefix = "TRF"
+            destinationWalletId = toWalletId, amount = exactAmount, currencyCode = cleanCur, docPrefix = "TRF"
         )
 
-        // Move exact CustodySourceWalletAllocationEntity balances from fromWalletId -> toWalletId (FIX 22)
+        // Move exact CustodySourceWalletAllocationEntity balances & persist complete WALLET_TRANSFER_CUSTODY allocations (FIX 12 & 13)
         if (resolvedCompanyId != null && custodyTransferAllocs.isNotEmpty()) {
             val txAllocEntities = mutableListOf<TransactionAllocationEntity>()
             for (alloc in custodyTransferAllocs) {
@@ -2682,12 +3057,14 @@ class HesabatiRepository(
                     currencyCode = cleanCur,
                     delta = alloc.allocatedAmount
                 )
-                txAllocEntities += TransactionAllocationEntity(
+                txAllocEntities += TransactionAllocationFactory.createWalletTransferCustody(
                     transactionId = tx.id,
-                    allocationKind = "WALLET_TRANSFER_CUSTODY",
+                    companyId = resolvedCompanyId,
+                    fromWalletId = fromWalletId,
+                    toWalletId = toWalletId,
+                    sourceType = fundingSourceType,
                     advanceId = if (fundingSourceType == FundingSourceType.COMPANY_ADVANCE) alloc.itemId else null,
                     collectionId = if (fundingSourceType == FundingSourceType.CUSTOMER_COLLECTION) alloc.itemId else null,
-                    referenceId = "$fromWalletId->$toWalletId",
                     amount = alloc.allocatedAmount
                 )
             }
@@ -2738,9 +3115,16 @@ class HesabatiRepository(
         idempotencyKey: String,
         allowAutoReleaseSavings: Boolean
     ): FinancialTransactionEntity {
-        val cleanSoldCur = soldCurrency.trim().uppercase()
-        val cleanBoughtCur = boughtCurrency.trim().uppercase()
-        val cleanFuncCur = functionalCurrency.trim().uppercase()
+        val soldMoney = postingService.createValidatedMoney(soldAmount, soldCurrency)
+        val boughtMoney = postingService.createValidatedMoney(boughtAmount, boughtCurrency)
+        val cleanSoldCur = soldMoney.currencyCode
+        val cleanBoughtCur = boughtMoney.currencyCode
+        val exactSold = soldMoney.normalizedAmount
+        val exactBought = boughtMoney.normalizedAmount
+        val (_, exactCommission) = postingService.validateManualAmount(commissionInSold, cleanSoldCur, allowZero = true)
+        val cleanFuncCur = MoneyFactory.normalizeCurrencyCode(functionalCurrency)
+        val funcScale = postingService.resolveCurrencyScale(cleanFuncCur)
+        val validatedFuncVal = functionalValue?.let { postingService.validateManualAmount(it, cleanFuncCur).second }
 
         val fp = LedgerPostingService.computeCanonicalFingerprint(
             "FX_EXCHANGE",
@@ -2748,13 +3132,13 @@ class HesabatiRepository(
                 "ownerId" to ownerId,
                 "fromWalletId" to fromWalletId,
                 "toWalletId" to toWalletId,
-                "soldAmount" to soldAmount,
+                "soldAmount" to exactSold,
                 "soldCurrency" to cleanSoldCur,
-                "boughtAmount" to boughtAmount,
+                "boughtAmount" to exactBought,
                 "boughtCurrency" to cleanBoughtCur,
-                "commissionInSold" to commissionInSold,
+                "commissionInSold" to exactCommission,
                 "functionalCurrency" to cleanFuncCur,
-                "functionalValue" to functionalValue,
+                "functionalValue" to validatedFuncVal,
                 "isBuy" to isBuy,
                 "description" to description,
                 "dateEpochMs" to dateEpochMs
@@ -2762,14 +3146,12 @@ class HesabatiRepository(
         )
         resolveIdempotentTransaction(
             idempotencyKey, "FX_EXCHANGE", fp,
-            setOf(TransactionType.FX_BUY, TransactionType.FX_SELL), soldAmount, cleanSoldCur, dateEpochMs, null
+            setOf(TransactionType.FX_BUY, TransactionType.FX_SELL), exactSold, cleanSoldCur, dateEpochMs, null,
+            expectedOwnerId = ownerId, expectedWalletId = fromWalletId, expectedDestinationWalletId = toWalletId
         )?.let { return it }
 
         if (cleanSoldCur == cleanBoughtCur) throw AccountingException("لا يمكن إجراء صرافة بين نفس العملة ($cleanSoldCur)")
-        if (soldAmount <= BigDecimal.ZERO || boughtAmount <= BigDecimal.ZERO) throw AccountingException("مبلغ البيع ومبلغ الشراء يجب أن يكونا أكبر من صفر")
-        if (commissionInSold < BigDecimal.ZERO) throw AccountingException("عمولة الصرافة لا يمكن أن تكون سالبة")
 
-        // FIX 38: Resolve companyId & guard company custody FX cleanly so operational mirrors never diverge!
         val resolvedCompanyId: String? = if (ownerId != PERSONAL_OWNER_ID) {
             val comp = adminDao.getAllCompanies().firstOrNull { it.ownerId == ownerId }
                 ?: throw AccountingException("تعذر تحديد الشركة المرتبطة بعملية الصرافة")
@@ -2785,7 +3167,7 @@ class HesabatiRepository(
         postingService.requireDayNotClosed(dateEpochMs, resolvedCompanyId)
         val fromW = getWalletDescriptor(fromWalletId)
         val toW = getWalletDescriptor(toWalletId)
-        val totalOut = soldAmount.add(commissionInSold)
+        val totalOut = exactSold.add(exactCommission)
         val srcType = FundingSourceType.PERSONAL_CASH
 
         val avail = postingService.getWalletSourceBalance(ownerId, srcType, cleanSoldCur, fromWalletId)
@@ -2795,58 +3177,53 @@ class HesabatiRepository(
             currencyCode = cleanSoldCur,
             outflowAmount = totalOut,
             allowAutoReleaseSavings = allowAutoReleaseSavings,
-            reason = "صرافة $soldAmount $cleanSoldCur -> $boughtAmount $cleanBoughtCur"
+            reason = "صرافة $exactSold $cleanSoldCur -> $exactBought $cleanBoughtCur"
         )
 
-        val funcScale = postingService.resolveCurrencyScale(cleanFuncCur)
         var manualFunctionalProvenanceNote: String? = null
-
-        // FIX 35, 36, 37: Historical FX rate resolution asOfEpochMs + validated manual functional value provenance
         val resolvedFunctionalVal = when {
-            cleanSoldCur == cleanFuncCur -> IsoCurrencies.round(soldAmount, funcScale)
-            cleanBoughtCur == cleanFuncCur -> IsoCurrencies.round(boughtAmount, funcScale)
-            functionalValue != null -> {
-                if (functionalValue <= BigDecimal.ZERO) {
+            cleanSoldCur == cleanFuncCur -> MoneyFactory.roundCalculatedAmount(exactSold, cleanFuncCur, funcScale)
+            cleanBoughtCur == cleanFuncCur -> MoneyFactory.roundCalculatedAmount(exactBought, cleanFuncCur, funcScale)
+            validatedFuncVal != null -> {
+                if (validatedFuncVal <= BigDecimal.ZERO) {
                     throw AccountingException("القيمة الوظيفية اليدوية لعملية الصرافة يجب أن تكون موجبة")
                 }
-                if (cleanFuncCur.isBlank()) {
-                    throw AccountingException("العملة الوظيفية مطلوبة عند إدخال قيمة وظيفية يدوية")
-                }
-                val roundedManual = IsoCurrencies.round(functionalValue, funcScale)
-                val impliedManualRate = roundedManual.divide(soldAmount, Money.MONEY_MATH_CONTEXT).stripTrailingZeros().toPlainString()
-                manualFunctionalProvenanceNote = "قيمة وظيفية يدوية: $roundedManual $cleanFuncCur (سعر صرف مستنتج: 1 $cleanSoldCur = $impliedManualRate $cleanFuncCur بتاريخ ${transactionDateKey(dateEpochMs)})"
-                roundedManual
+                val impliedManualRate = validatedFuncVal.divide(exactSold, Money.MONEY_MATH_CONTEXT).stripTrailingZeros().toPlainString()
+                manualFunctionalProvenanceNote = "قيمة وظيفية يدوية: $validatedFuncVal $cleanFuncCur (سعر صرف مستنتج: 1 $cleanSoldCur = $impliedManualRate $cleanFuncCur بتاريخ ${transactionDateKey(dateEpochMs)})"
+                validatedFuncVal
             }
-            else -> postingService.resolveFunctionalAmountOrNull(soldAmount, cleanSoldCur, cleanFuncCur, asOfEpochMs = dateEpochMs)
-                ?: postingService.resolveFunctionalAmountOrNull(boughtAmount, cleanBoughtCur, cleanFuncCur, asOfEpochMs = dateEpochMs)
+            else -> postingService.resolveFunctionalAmountOrNull(exactSold, cleanSoldCur, cleanFuncCur, asOfEpochMs = dateEpochMs)
+                ?: postingService.resolveFunctionalAmountOrNull(exactBought, cleanBoughtCur, cleanFuncCur, asOfEpochMs = dateEpochMs)
                 ?: throw AccountingException(
                     "تعذر تحديد القيمة الوظيفية بعملة $cleanFuncCur لعملية الصرافة بتاريخ ${transactionDateKey(dateEpochMs)} — يرجى إدخال سعر صرف يدوي سارٍ في هذا التاريخ أو قبله لعملة $cleanSoldCur أو $cleanBoughtCur مقابل $cleanFuncCur"
                 )
         }
 
         val commissionFunctionalVal = when {
-            commissionInSold.compareTo(BigDecimal.ZERO) == 0 -> BigDecimal.ZERO
-            cleanSoldCur == cleanFuncCur -> IsoCurrencies.round(commissionInSold, funcScale)
-            else -> postingService.resolveFunctionalAmountOrNull(commissionInSold, cleanSoldCur, cleanFuncCur, asOfEpochMs = dateEpochMs)
-                ?: IsoCurrencies.round(
-                    resolvedFunctionalVal.multiply(commissionInSold).divide(soldAmount, Money.MONEY_MATH_CONTEXT),
+            exactCommission.compareTo(BigDecimal.ZERO) == 0 -> BigDecimal.ZERO
+            cleanSoldCur == cleanFuncCur -> MoneyFactory.roundCalculatedAmount(exactCommission, cleanFuncCur, funcScale)
+            else -> postingService.resolveFunctionalAmountOrNull(exactCommission, cleanSoldCur, cleanFuncCur, asOfEpochMs = dateEpochMs)
+                ?: MoneyFactory.roundCalculatedAmount(
+                    resolvedFunctionalVal.multiply(exactCommission, Money.MONEY_MATH_CONTEXT).divide(exactSold, Money.MONEY_MATH_CONTEXT),
+                    cleanFuncCur,
                     funcScale
                 )
         }
 
-        val impliedRate = boughtAmount.divide(soldAmount, 6, RoundingMode.HALF_UP)
+        // FIX 11: Use full MONEY_MATH_CONTEXT precision for exchangeRateUsed (no fixed 6-decimal truncation losing small rates)
+        val impliedRate = exactBought.divide(exactSold, Money.MONEY_MATH_CONTEXT).stripTrailingZeros()
         val draft = AccountingPostingRules.generateJournal(
             PostingCommand.FxExchange(
                 idempotencyKey = idempotencyKey,
                 fiscalYearId = fy.id,
                 dateEpochMs = dateEpochMs,
-                description = description.ifBlank { "صرافة $soldAmount $cleanSoldCur -> $boughtAmount $cleanBoughtCur" },
+                description = description.ifBlank { "صرافة $exactSold $cleanSoldCur -> $exactBought $cleanBoughtCur" },
                 ownerId = ownerId,
                 fromWallet = fromW,
                 toWallet = toW,
-                soldMoney = Money(soldAmount, cleanSoldCur),
-                boughtMoney = Money(boughtAmount, cleanBoughtCur),
-                commissionInSoldCurrency = commissionInSold,
+                soldMoney = soldMoney,
+                boughtMoney = boughtMoney,
+                commissionInSoldCurrency = exactCommission,
                 commissionFunctionalValue = commissionFunctionalVal,
                 functionalCurrency = cleanFuncCur,
                 soldFunctionalValue = resolvedFunctionalVal,
@@ -2857,8 +3234,8 @@ class HesabatiRepository(
         val tx = commitJournalAtomic(
             draft, resolvedCompanyId, ownerId, fromWalletId,
             destinationWalletId = toWalletId,
-            amount = soldAmount, currencyCode = cleanSoldCur,
-            secondaryAmount = boughtAmount, secondaryCurrencyCode = cleanBoughtCur,
+            amount = exactSold, currencyCode = cleanSoldCur,
+            secondaryAmount = exactBought, secondaryCurrencyCode = cleanBoughtCur,
             exchangeRateUsed = impliedRate, docPrefix = "FX"
         )
         if (manualFunctionalProvenanceNote != null) {
@@ -2888,7 +3265,11 @@ class HesabatiRepository(
         isDivisible: Boolean = assetType.divisibleByDefault,
         allowAutoReleaseSavings: Boolean = false
     ): GoldLotEntity = runAtomicWrite {
-        val cleanCur = currencyCode.trim().uppercase()
+        val (cleanCur, exactPrice) = postingService.validateManualAmount(purchasePrice, currencyCode)
+        val (_, exactFee) = postingService.validateManualAmount(craftingFee, cleanCur, allowZero = true)
+        val (_, exactComm) = postingService.validateManualAmount(commission, cleanCur, allowZero = true)
+        val totalCostMoney = postingService.createValidatedMoney(exactPrice.add(exactFee).add(exactComm), cleanCur)
+        val exactTotalCost = totalCostMoney.normalizedAmount
         val fp = LedgerPostingService.computeCanonicalFingerprint(
             "GOLD_PURCHASE",
             mapOf(
@@ -2898,9 +3279,9 @@ class HesabatiRepository(
                 "karat" to karat,
                 "grossWeightGrams" to grossWeightGrams,
                 "nonGoldWeightGrams" to nonGoldWeightGrams,
-                "purchasePrice" to purchasePrice,
-                "craftingFee" to craftingFee,
-                "commission" to commission,
+                "purchasePrice" to exactPrice,
+                "craftingFee" to exactFee,
+                "commission" to exactComm,
                 "currency" to cleanCur,
                 "storageLocation" to storageLocation,
                 "isDivisible" to isDivisible,
@@ -2914,24 +3295,21 @@ class HesabatiRepository(
                 ?: throw AccountingException("مقتنى الذهب السابق ($lotId) مفقود")
         }
 
-        if (karat <= BigDecimal.ZERO || karat > BigDecimal(24)) throw AccountingException("العيار يجب أن يكون بين 1 و 24")
+        if (karat < BigDecimal.ONE || karat > BigDecimal(24)) throw AccountingException("العيار يجب أن يكون بين 1 و 24")
         if (grossWeightGrams <= BigDecimal.ZERO) throw AccountingException("الوزن الإجمالي للذهب يجب أن يكون أكبر من صفر")
         if (nonGoldWeightGrams < BigDecimal.ZERO) throw AccountingException("وزن الإضافات غير الذهبية لا يمكن أن يكون سالباً")
         if (nonGoldWeightGrams >= grossWeightGrams) throw AccountingException("وزن الإضافات يجب أن يكون أقل من الوزن الإجمالي")
-        if (purchasePrice <= BigDecimal.ZERO) throw AccountingException("سعر الشراء يجب أن يكون أكبر من صفر")
-        if (craftingFee < BigDecimal.ZERO || commission < BigDecimal.ZERO) throw AccountingException("أجور المصنعية والعمولة لا يمكن أن تكون سالبة")
 
         val fy = postingService.requireOpenFiscalYear(dateEpochMs)
         postingService.requireDayNotClosed(dateEpochMs, null)
         val wallet = getWalletDescriptor(personalWalletId)
-        val totalCost = purchasePrice.add(craftingFee).add(commission)
 
         val avail = postingService.getWalletSourceBalance(PERSONAL_OWNER_ID, FundingSourceType.PERSONAL_CASH, cleanCur, personalWalletId)
-        if (avail < totalCost) throw AccountingException("النقد الشخصي المتاح ($avail) غير كافٍ لشراء الذهب ($totalCost)")
+        if (avail < exactTotalCost) throw AccountingException("النقد الشخصي المتاح ($avail) غير كافٍ لشراء الذهب ($exactTotalCost)")
 
         postingService.enforceOrReleasePersonalSavings(
             currencyCode = cleanCur,
-            outflowAmount = totalCost,
+            outflowAmount = exactTotalCost,
             allowAutoReleaseSavings = allowAutoReleaseSavings,
             reason = "شراء ذهب: $label"
         )
@@ -2943,10 +3321,10 @@ class HesabatiRepository(
                 dateEpochMs = dateEpochMs,
                 description = "شراء ذهب: $label (${grossWeightGrams}غ عيار $karat)",
                 personalWallet = wallet,
-                totalCost = Money(totalCost, cleanCur)
+                totalCost = totalCostMoney
             )
         )
-        val tx = commitJournalAtomic(draft, null, PERSONAL_OWNER_ID, personalWalletId, amount = totalCost, currencyCode = cleanCur, docPrefix = "GLD")
+        val tx = commitJournalAtomic(draft, null, PERSONAL_OWNER_ID, personalWalletId, amount = exactTotalCost, currencyCode = cleanCur, docPrefix = "GLD")
         val lot = GoldLotEntity(
             transactionId = tx.id,
             label = label.ifBlank { "${assetType.labelAr} عيار $karat" },
@@ -2956,10 +3334,10 @@ class HesabatiRepository(
             remainingGrossWeightGrams = grossWeightGrams,
             nonGoldWeightGrams = nonGoldWeightGrams,
             remainingNonGoldWeightGrams = nonGoldWeightGrams,
-            purchasePrice = purchasePrice,
-            craftingFee = craftingFee,
-            commission = commission,
-            remainingBookCost = totalCost,
+            purchasePrice = exactPrice,
+            craftingFee = exactFee,
+            commission = exactComm,
+            remainingBookCost = exactTotalCost,
             currencyCode = cleanCur,
             storageLocation = storageLocation,
             isDivisible = isDivisible,
@@ -2984,13 +3362,16 @@ class HesabatiRepository(
         acquisitionCurrencyCode: String? = null,
         manualFxRateToProceeds: BigDecimal? = null
     ): GoldValuationEngine.GoldDisposalResult = runAtomicWrite {
-        val cleanProceedsCur = currencyCode.trim().uppercase()
+        val validatedProceedsMoney = postingService.createValidatedMoney(saleProceeds, currencyCode)
+        val cleanProceedsCur = validatedProceedsMoney.currencyCode
+        val exactProceeds = validatedProceedsMoney.normalizedAmount
+        val proceedsScale = validatedProceedsMoney.scale
         val fp = LedgerPostingService.computeCanonicalFingerprint(
             "GOLD_SALE",
             mapOf(
                 "personalWalletId" to personalWalletId,
                 "sellGrossWeightGrams" to sellGrossWeightGrams,
-                "saleProceeds" to saleProceeds,
+                "saleProceeds" to exactProceeds,
                 "currency" to cleanProceedsCur,
                 "method" to method,
                 "specificLotId" to specificLotId,
@@ -3038,17 +3419,15 @@ class HesabatiRepository(
         postingService.requireDayNotClosed(dateEpochMs, null)
         val wallet = getWalletDescriptor(personalWalletId)
         val currencyScales = postingService.getCurrencyScaleMap()
-        val proceedsScale = IsoCurrencies.resolveScale(cleanProceedsCur, currencyScales)
 
         val activeLots = personalDao.getAllGoldLots().filter { it.remainingGrossWeightGrams > BigDecimal.ZERO }
         val targetAcqCurrency = when {
-            !acquisitionCurrencyCode.isNullOrBlank() -> acquisitionCurrencyCode.trim().uppercase()
+            !acquisitionCurrencyCode.isNullOrBlank() -> MoneyFactory.normalizeCurrencyCode(acquisitionCurrencyCode)
             specificLotId != null -> activeLots.firstOrNull { it.id == specificLotId }?.currencyCode?.uppercase() ?: cleanProceedsCur
             else -> cleanProceedsCur
         }
         val candidateLots = activeLots.filter { it.currencyCode.equals(targetAcqCurrency, ignoreCase = true) }
 
-        // FIX 35: Use historical exchange rate asOfEpochMs = dateEpochMs when converting cost basis to proceeds currency!
         val fxRateFromCostToProceeds: BigDecimal? = if (!targetAcqCurrency.equals(cleanProceedsCur, ignoreCase = true)) {
             val resolved = manualFxRateToProceeds?.takeIf { it > BigDecimal.ZERO }
                 ?: ExchangeRateResolver.resolveRate(
@@ -3080,19 +3459,23 @@ class HesabatiRepository(
                 )
             },
             sellGrossWeightGrams = sellGrossWeightGrams,
-            saleProceeds = saleProceeds,
+            saleProceeds = exactProceeds,
             method = method,
             specificLotId = specificLotId,
             currencyScales = currencyScales,
             proceedsCurrencyCode = cleanProceedsCur
         )
 
-        // FIX 36 & FIX 39: Compute Total Converted Cost ONCE using proceeds currency precision,
-        // pass it identically to AccountingEngine, and reconcile lot rounding remainder on the final lot!
+        val acqScale = IsoCurrencies.resolveScale(targetAcqCurrency, currencyScales)
+        val costBasisMoney = MoneyFactory.roundCalculatedMoney(result.totalCostBasis, targetAcqCurrency, acqScale)
         val totalConvertedCostInProceeds = if (fxRateFromCostToProceeds != null) {
-            IsoCurrencies.round(result.totalCostBasis.multiply(fxRateFromCostToProceeds), proceedsScale)
+            MoneyFactory.roundCalculatedAmount(
+                costBasisMoney.normalizedAmount.multiply(fxRateFromCostToProceeds, Money.MONEY_MATH_CONTEXT),
+                cleanProceedsCur,
+                proceedsScale
+            )
         } else {
-            IsoCurrencies.round(result.totalCostBasis, proceedsScale)
+            MoneyFactory.roundCalculatedAmount(costBasisMoney.normalizedAmount, cleanProceedsCur, proceedsScale)
         }
 
         val draft = AccountingPostingRules.generateJournal(
@@ -3102,8 +3485,8 @@ class HesabatiRepository(
                 dateEpochMs = dateEpochMs,
                 description = notes.ifBlank { "بيع ذهب (${sellGrossWeightGrams}غ)" },
                 personalWallet = wallet,
-                proceeds = Money(saleProceeds, cleanProceedsCur),
-                costBasis = Money(result.totalCostBasis, targetAcqCurrency),
+                proceeds = validatedProceedsMoney,
+                costBasis = costBasisMoney,
                 fxRateFromCostToProceeds = fxRateFromCostToProceeds,
                 proceedsCurrencyScale = proceedsScale,
                 overrideConvertedCostInProceeds = totalConvertedCostInProceeds
@@ -3111,7 +3494,7 @@ class HesabatiRepository(
         )
         val tx = commitJournalAtomic(
             draft, null, PERSONAL_OWNER_ID, personalWalletId,
-            amount = saleProceeds, currencyCode = cleanProceedsCur,
+            amount = exactProceeds, currencyCode = cleanProceedsCur,
             exchangeRateUsed = fxRateFromCostToProceeds, docPrefix = "GLS"
         )
 
@@ -3135,10 +3518,11 @@ class HesabatiRepository(
             )
             val isLast = idx == result.allocations.lastIndex
             val portionProceeds = if (isLast) {
-                saleProceeds.subtract(allocatedProceedsSoFar)
+                exactProceeds.subtract(allocatedProceedsSoFar)
             } else {
-                IsoCurrencies.round(
-                    saleProceeds.multiply(alloc.soldGrossWeightGrams).divide(sellGrossWeightGrams, Money.MONEY_MATH_CONTEXT),
+                MoneyFactory.roundCalculatedAmount(
+                    exactProceeds.multiply(alloc.soldGrossWeightGrams, Money.MONEY_MATH_CONTEXT).divide(sellGrossWeightGrams, Money.MONEY_MATH_CONTEXT),
+                    cleanProceedsCur,
                     proceedsScale
                 )
             }
@@ -3147,7 +3531,7 @@ class HesabatiRepository(
             val portionCostInProceeds = if (isLast) {
                 totalConvertedCostInProceeds.subtract(allocatedConvertedCostSoFar)
             } else if (fxRateFromCostToProceeds != null) {
-                IsoCurrencies.round(alloc.allocatedCostBasis.multiply(fxRateFromCostToProceeds), proceedsScale)
+                MoneyFactory.roundCalculatedAmount(alloc.allocatedCostBasis.multiply(fxRateFromCostToProceeds, Money.MONEY_MATH_CONTEXT), cleanProceedsCur, proceedsScale)
             } else {
                 alloc.allocatedCostBasis
             }
@@ -3171,22 +3555,23 @@ class HesabatiRepository(
             )
         }
 
-        // Exact Gold Rounding Reconciliation Invariant Verification (FIX 39)
         val sumProceeds = disposals.fold(BigDecimal.ZERO) { a, d -> a.add(d.saleProceeds) }
+        val sumCostBasis = disposals.fold(BigDecimal.ZERO) { a, d -> a.add(d.allocatedCostBasis) }
         val sumProfit = disposals.fold(BigDecimal.ZERO) { a, d -> a.add(d.realizedProfitLoss) }
-        val expectedProfit = saleProceeds.subtract(totalConvertedCostInProceeds)
-        if (sumProceeds.compareTo(saleProceeds) != 0 ||
+        val expectedProfit = exactProceeds.subtract(totalConvertedCostInProceeds)
+        if (sumProceeds.compareTo(exactProceeds) != 0 ||
+            sumCostBasis.compareTo(costBasisMoney.normalizedAmount) != 0 ||
             allocatedConvertedCostSoFar.compareTo(totalConvertedCostInProceeds) != 0 ||
             sumProfit.compareTo(expectedProfit) != 0
         ) {
             throw AccountingException(
-                "فشل تطابق تقريب بيع الذهب: العائد ($sumProceeds vs $saleProceeds)، التكلفة المحولة ($allocatedConvertedCostSoFar vs $totalConvertedCostInProceeds)، الربح ($sumProfit vs $expectedProfit)"
+                "فشل تطابق تقريب بيع الذهب: العائد ($sumProceeds vs $exactProceeds)، التكلفة ($sumCostBasis vs ${costBasisMoney.normalizedAmount})، المحولة ($allocatedConvertedCostSoFar vs $totalConvertedCostInProceeds)"
             )
         }
 
         personalDao.insertGoldDisposals(disposals)
         val finalResult = result.copy(
-            saleProceeds = saleProceeds,
+            saleProceeds = exactProceeds,
             realizedProfitLoss = expectedProfit
         )
         val encodedPayload = payloadJson.encodeToString(PersistedGoldDisposalResult.fromDomain(finalResult))
@@ -3219,7 +3604,9 @@ class HesabatiRepository(
         idempotencyKey: String = UUID.randomUUID().toString(),
         allowAutoReleaseSavings: Boolean = false
     ): DebtEntity = runAtomicWrite {
-        val cleanCur = currencyCode.trim().uppercase()
+        val validatedMoney = postingService.createValidatedMoney(amount, currencyCode)
+        val cleanCur = validatedMoney.currencyCode
+        val exactAmount = validatedMoney.normalizedAmount
         val fp = LedgerPostingService.computeCanonicalFingerprint(
             "CREATE_DEBT",
             mapOf(
@@ -3227,7 +3614,7 @@ class HesabatiRepository(
                 "counterpartyName" to counterpartyName,
                 "counterpartyPhone" to counterpartyPhone,
                 "personalWalletId" to personalWalletId,
-                "amount" to amount,
+                "amount" to exactAmount,
                 "currency" to cleanCur,
                 "installmentCount" to installmentCount,
                 "dueDateEpochMs" to dueDateEpochMs,
@@ -3246,7 +3633,6 @@ class HesabatiRepository(
         }
 
         if (counterpartyName.isBlank()) throw AccountingException("اسم الطرف المقابل مطلوب")
-        if (amount <= BigDecimal.ZERO) throw AccountingException("مبلغ الدين يجب أن يكون أكبر من صفر")
 
         val txType = when (direction) {
             DebtDirection.LENT -> TransactionType.LOAN_GIVEN
@@ -3261,10 +3647,10 @@ class HesabatiRepository(
 
         if (txType == TransactionType.LOAN_GIVEN) {
             val avail = postingService.getWalletSourceBalance(PERSONAL_OWNER_ID, FundingSourceType.PERSONAL_CASH, cleanCur, personalWalletId)
-            if (avail < amount) throw AccountingException("النقد الشخصي المتاح ($avail) غير كافٍ للإقراض ($amount)")
+            if (avail < exactAmount) throw AccountingException("النقد الشخصي المتاح ($avail) غير كافٍ للإقراض ($exactAmount)")
             postingService.enforceOrReleasePersonalSavings(
                 currencyCode = cleanCur,
-                outflowAmount = amount,
+                outflowAmount = exactAmount,
                 allowAutoReleaseSavings = allowAutoReleaseSavings,
                 reason = "إقراض شخصي إلى $counterpartyName"
             )
@@ -3278,17 +3664,17 @@ class HesabatiRepository(
                 description = "${direction.labelAr}: ${counterpartyName.trim()}",
                 type = txType,
                 personalWallet = wallet,
-                principal = Money(amount, cleanCur)
+                principal = validatedMoney
             )
         )
-        val tx = commitJournalAtomic(draft, null, PERSONAL_OWNER_ID, personalWalletId, amount = amount, currencyCode = cleanCur, docPrefix = "DBT")
-        val legalDocNo = nextDocumentNumber("DEBT-${LocalDate.now().year}")
+        val tx = commitJournalAtomic(draft, null, PERSONAL_OWNER_ID, personalWalletId, amount = exactAmount, currencyCode = cleanCur, docPrefix = "DBT")
+        val legalDocNo = nextDocumentNumber("DEBT-${LocalDate.now(LedgerPostingService.accountingZone()).year}")
         val debt = DebtEntity(
             transactionId = tx.id,
             direction = direction,
             counterpartyName = counterpartyName.trim(),
             counterpartyPhone = ArabicTextUtils.normalizePhone(counterpartyPhone),
-            originalAmount = amount,
+            originalAmount = exactAmount,
             currencyCode = cleanCur,
             installmentCount = installmentCount.coerceAtLeast(1),
             dueDateEpochMs = dueDateEpochMs,
@@ -3301,7 +3687,7 @@ class HesabatiRepository(
             handoverMethod = handoverMethod.ifBlank { "نقداً باليد" }
         )
         personalDao.upsertDebt(debt)
-        recordAudit("DEBT_CREATED", "Debt", debt.id, "تسجيل ${direction.labelAr} بمبلغ $amount $cleanCur — ${debt.counterpartyName} ($legalDocNo)")
+        recordAudit("DEBT_CREATED", "Debt", debt.id, "تسجيل ${direction.labelAr} بمبلغ $exactAmount $cleanCur — ${debt.counterpartyName} ($legalDocNo)")
         postingService.recordOperationExecution(idempotencyKey, "CREATE_DEBT", fp, debt.id, tx.id)
         debt
     }
@@ -3316,13 +3702,17 @@ class HesabatiRepository(
         idempotencyKey: String = UUID.randomUUID().toString(),
         allowAutoReleaseSavings: Boolean = false
     ): DebtPaymentEntity = runAtomicWrite {
+        val debt = personalDao.getDebtById(debtId) ?: throw AccountingException("الدين غير موجود")
+        val principalMoney = postingService.createValidatedMoney(principalAmount, debt.currencyCode)
+        val exactPrincipal = principalMoney.normalizedAmount
+        val (_, exactFee) = postingService.validateManualAmount(interestOrFee, debt.currencyCode, allowZero = true)
         val fp = LedgerPostingService.computeCanonicalFingerprint(
             "DEBT_PAYMENT",
             mapOf(
                 "debtId" to debtId,
                 "personalWalletId" to personalWalletId,
-                "principalAmount" to principalAmount,
-                "interestOrFee" to interestOrFee,
+                "principalAmount" to exactPrincipal,
+                "interestOrFee" to exactFee,
                 "note" to note,
                 "dateEpochMs" to dateEpochMs
             )
@@ -3333,11 +3723,8 @@ class HesabatiRepository(
                 ?: throw AccountingException("سجل دفعة الدين السابقة للقيد ($txId) مفقود")
         }
 
-        val debt = personalDao.getDebtById(debtId) ?: throw AccountingException("الدين غير موجود")
         if (debt.isReversed) throw AccountingException("لا يمكن تسجيل دفعة على دين معكوس")
-        if (principalAmount <= BigDecimal.ZERO) throw AccountingException("مبلغ السداد يجب أن يكون موجباً")
-        if (interestOrFee < BigDecimal.ZERO) throw AccountingException("الرسوم أو الفائدة لا يمكن أن تكون سالبة")
-        if (principalAmount > debt.remainingAmount) {
+        if (exactPrincipal > debt.remainingAmount) {
             throw AccountingException("يمنع السداد بأكثر من الرصيد المتبقي (${debt.remainingAmount})")
         }
 
@@ -3347,7 +3734,7 @@ class HesabatiRepository(
         val txType = if (debt.direction == DebtDirection.LENT || debt.direction == DebtDirection.COMPANY_RECEIVABLE) {
             TransactionType.LOAN_RECEIVED_BACK
         } else {
-            val totalOut = principalAmount.add(interestOrFee)
+            val totalOut = exactPrincipal.add(exactFee)
             val avail = postingService.getWalletSourceBalance(PERSONAL_OWNER_ID, FundingSourceType.PERSONAL_CASH, debt.currencyCode, personalWalletId)
             if (avail < totalOut) throw AccountingException("النقد الشخصي المتاح ($avail) غير كافٍ لسداد القسط ($totalOut)")
             postingService.enforceOrReleasePersonalSavings(
@@ -3367,19 +3754,19 @@ class HesabatiRepository(
                 description = "دفعة دين (${debt.counterpartyName}): $note",
                 type = txType,
                 personalWallet = wallet,
-                principal = Money(principalAmount, debt.currencyCode),
-                interestOrFee = interestOrFee
+                principal = principalMoney,
+                interestOrFee = exactFee
             )
         )
-        val tx = commitJournalAtomic(draft, null, PERSONAL_OWNER_ID, personalWalletId, amount = principalAmount, currencyCode = debt.currencyCode, docPrefix = "DPM")
-        val newPaid = debt.paidAmount.add(principalAmount)
+        val tx = commitJournalAtomic(draft, null, PERSONAL_OWNER_ID, personalWalletId, amount = exactPrincipal, currencyCode = debt.currencyCode, docPrefix = "DPM")
+        val newPaid = debt.paidAmount.add(exactPrincipal)
         val newStatus = if (newPaid >= debt.originalAmount) DebtStatus.PAID else DebtStatus.PARTIALLY_PAID
         personalDao.upsertDebt(debt.copy(paidAmount = newPaid, status = newStatus))
         val payment = DebtPaymentEntity(
             debtId = debt.id,
             transactionId = tx.id,
-            principalPaid = principalAmount,
-            interestOrFeePaid = interestOrFee,
+            principalPaid = exactPrincipal,
+            interestOrFeePaid = exactFee,
             currencyCode = debt.currencyCode,
             paidAtEpochMs = dateEpochMs,
             note = note.trim()
@@ -3577,11 +3964,14 @@ class HesabatiRepository(
             ?: throw AccountingException("القيد المحاسبي الأصلي غير موجود")
         val origLines = ledgerDao.getLinesByEntryId(origEntry.id).map { it.toDraft() }
 
+        val reversalTxId = UUID.randomUUID().toString()
+
         // Always rollback operational mirrors & custody wallet allocations atomically
-        reversalService.rollbackOperationalMirrors(origTx)
+        reversalService.rollbackOperationalMirrors(origTx, reversalTxId)
 
         val revDraft = AccountingPostingRules.generateJournal(
             PostingCommand.Reversal(
+                transactionId = reversalTxId,
                 idempotencyKey = idempotencyKey,
                 fiscalYearId = fy.id,
                 dateEpochMs = reversalDateEpochMs,
@@ -3750,57 +4140,209 @@ class HesabatiRepository(
         return advOpening to colOpening
     }
 
+    /**
+     * V3 FIX 21: Server-side authoritative cash reconciliation.
+     * NEVER trusts any client/UI `bookBalance` — computes authoritative ledger balance inside `runAtomicWrite`,
+     * validates hybrid wallet owner/source separation, blocks negative balances & savings violations on shortages,
+     * and blocks unsupported custody surplus cash posting without an Advance/Collection source document.
+     */
+    suspend fun reconcileWalletCash(
+        walletId: String,
+        ownerId: String,
+        currencyCode: String,
+        fundingSourceType: FundingSourceType,
+        actualCountedBalance: BigDecimal,
+        denominationsJson: String = "",
+        reason: String = "",
+        notes: String = "",
+        postAdjustmentNow: Boolean = false,
+        idempotencyKey: String = UUID.randomUUID().toString(),
+        allowAutoReleaseSavings: Boolean = false,
+        expectedBookBalanceFromUi: BigDecimal? = null
+    ): ReconciliationEntity = runAtomicWrite {
+        val (cleanCur, exactActual) = postingService.validateManualAmount(
+            amount = actualCountedBalance,
+            currencyCode = currencyCode,
+            allowZero = true,
+            allowNegative = false
+        )
+        val curScale = postingService.resolveCurrencyScale(cleanCur)
+        val wallet = getWalletDescriptor(walletId)
+        if (!wallet.permitsCurrency(cleanCur)) {
+            throw AccountingException("عملة الجرد ($cleanCur) لا تطابق عملة المحفظة (${wallet.currencyCode})")
+        }
+        val resolvedCompanyId = resolveAndValidateCompanyOwnership(ownerId, null, wallet, fundingSourceType)
+
+        val fp = LedgerPostingService.computeCanonicalFingerprint(
+            "WALLET_RECONCILIATION",
+            mapOf(
+                "walletId" to walletId,
+                "ownerId" to ownerId,
+                "currency" to cleanCur,
+                "fundingSourceType" to fundingSourceType,
+                "actualCountedBalance" to exactActual,
+                "postAdjustmentNow" to postAdjustmentNow,
+                "reason" to reason
+            )
+        )
+        postingService.findOrValidateIdempotentOperation(idempotencyKey, "WALLET_RECONCILIATION", fp)?.let { op ->
+            val recId = postingService.requireResultEntityId(op)
+            return@runAtomicWrite closingDao.getReconciliationById(recId)
+                ?: throw AccountingException("سجل الجرد النقدي السابق ($recId) مفقود")
+        }
+        closingDao.getReconciliationByIdempotencyKey(idempotencyKey)?.let { return@runAtomicWrite it }
+
+        // Authoritative book balance recomputed strictly from ledger inside the transaction
+        val serverBookBalance = postingService.getWalletSourceBalance(ownerId, fundingSourceType, cleanCur, walletId)
+            .let { MoneyFactory.roundCalculatedAmount(it, cleanCur, curScale) }
+
+        if (expectedBookBalanceFromUi != null && expectedBookBalanceFromUi.compareTo(serverBookBalance) != 0) {
+            throw AccountingException(
+                "تغير الرصيد الدفتري الفعلي في الدفتر ($serverBookBalance $cleanCur) عن الرصيد المعروض سابقاً ($expectedBookBalanceFromUi $cleanCur) — أعد الجرد بالقيمة الحالية"
+            )
+        }
+
+        val variance = exactActual.subtract(serverBookBalance)
+        val revisionSnapshot = "book=${serverBookBalance.toPlainString()};txs=${ledgerDao.getAllTransactionsOnce().size}"
+
+        var adjTxId: String? = null
+        if (postAdjustmentNow && variance.compareTo(BigDecimal.ZERO) != 0) {
+            val now = System.currentTimeMillis()
+            val fy = postingService.requireOpenFiscalYear(now)
+            postingService.requireDayNotClosed(now, null)
+            if (resolvedCompanyId != null) {
+                postingService.requireDayNotClosed(now, resolvedCompanyId)
+            }
+
+            if (variance > BigDecimal.ZERO && fundingSourceType != FundingSourceType.PERSONAL_CASH) {
+                throw AccountingException(
+                    "لا يمكن ترحيل زيادة نقدية لعهدة شركة (${fundingSourceType.labelAr}) دون مستند سلفة أو قبض مصدر — احفظ الفرق كمعلق للمراجعة أو سجّل سلفة/قبضاً فعلياً"
+                )
+            }
+            if (variance < BigDecimal.ZERO) {
+                val shortage = variance.abs()
+                if (serverBookBalance < shortage) {
+                    throw AccountingException("عجز الجرد ($shortage $cleanCur) يتجاوز الرصيد الدفتري المتاح ($serverBookBalance $cleanCur) وسيؤدي لرصيد سالب")
+                }
+                if (fundingSourceType == FundingSourceType.PERSONAL_CASH) {
+                    postingService.enforceOrReleasePersonalSavings(
+                        currencyCode = cleanCur,
+                        outflowAmount = shortage,
+                        allowAutoReleaseSavings = allowAutoReleaseSavings,
+                        reason = "عجز جرد نقدي: $reason"
+                    )
+                } else {
+                    // Validate company custody allocations exist in this wallet before committing shortage adjustment
+                    when (fundingSourceType) {
+                        FundingSourceType.COMPANY_ADVANCE ->
+                            postingService.allocateCompanyAdvances(resolvedCompanyId!!, walletId, cleanCur, shortage)
+                        FundingSourceType.CUSTOMER_COLLECTION ->
+                            postingService.allocateCompanyCollections(resolvedCompanyId!!, walletId, cleanCur, shortage)
+                        else -> Unit
+                    }
+                }
+            }
+
+            val draft = AccountingPostingRules.generateJournal(
+                PostingCommand.ReconciliationAdjustment(
+                    idempotencyKey = "REC_ADJ_$idempotencyKey",
+                    fiscalYearId = fy.id,
+                    dateEpochMs = now,
+                    description = "تسوية فرق جرد نقدي: ${reason.ifBlank { "مطابقة الصندوق" }}",
+                    ownerId = ownerId,
+                    wallet = wallet,
+                    varianceAmount = variance,
+                    currencyCode = cleanCur,
+                    fundingSourceType = fundingSourceType,
+                    currencyScale = curScale
+                )
+            )
+            val tx = commitJournalAtomic(
+                draft, resolvedCompanyId, ownerId, walletId,
+                amount = variance.abs(), currencyCode = cleanCur, docPrefix = "ADJ"
+            )
+            adjTxId = tx.id
+
+            // Keep custody mirror & wallet-level custody allocations 100% consistent on company shortage
+            if (variance < BigDecimal.ZERO && resolvedCompanyId != null) {
+                val shortage = variance.abs()
+                when (fundingSourceType) {
+                    FundingSourceType.COMPANY_ADVANCE -> {
+                        val allocs = postingService.allocateCompanyAdvances(resolvedCompanyId, walletId, cleanCur, shortage)
+                        for (a in allocs) {
+                            val adv = profDao.getAdvanceById(a.itemId)!!
+                            profDao.upsertAdvance(adv.copy(returnedAmount = adv.returnedAmount.add(a.allocatedAmount)))
+                            postingService.debitCustodyWalletAllocation(
+                                FundingSourceType.COMPANY_ADVANCE, adv.id, walletId, cleanCur, a.allocatedAmount
+                            )
+                        }
+                    }
+                    FundingSourceType.CUSTOMER_COLLECTION -> {
+                        val allocs = postingService.allocateCompanyCollections(resolvedCompanyId, walletId, cleanCur, shortage)
+                        for (a in allocs) {
+                            val col = profDao.getCollectionById(a.itemId)!!
+                            profDao.upsertCollection(col.copy(handedOverAmount = col.handedOverAmount.add(a.allocatedAmount)))
+                            postingService.debitCustodyWalletAllocation(
+                                FundingSourceType.CUSTOMER_COLLECTION, col.id, walletId, cleanCur, a.allocatedAmount
+                            )
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+        }
+
+        val rec = ReconciliationEntity(
+            walletId = walletId,
+            currencyCode = cleanCur,
+            ownerId = ownerId,
+            fundingSourceType = fundingSourceType,
+            bookBalance = serverBookBalance,
+            actualCountedBalance = exactActual,
+            variance = variance,
+            denominationsJson = denominationsJson,
+            reason = reason,
+            notes = notes,
+            isSettled = variance.compareTo(BigDecimal.ZERO) == 0 || adjTxId != null,
+            adjustmentTransactionId = adjTxId,
+            idempotencyKey = idempotencyKey,
+            ledgerRevisionSnapshot = revisionSnapshot
+        )
+        closingDao.upsertReconciliation(rec)
+        postingService.recordOperationExecution(idempotencyKey, "WALLET_RECONCILIATION", fp, rec.id, adjTxId)
+        recordAudit("CASH_RECONCILIATION", "WALLET", walletId, "جرد محفظة ($cleanCur / $ownerId): الدفتري=$serverBookBalance الفعلي=$exactActual الفرق=$variance")
+        rec
+    }
+
+    /**
+     * Compatibility delegate: ignores UI-supplied [bookBalance] and computes authoritative server balance.
+     */
     suspend fun saveCashReconciliation(
         walletId: String,
         currencyCode: String,
-        bookBalance: BigDecimal,
+        @Suppress("UNUSED_PARAMETER") bookBalance: BigDecimal,
         actualCountedBalance: BigDecimal,
         denominationsJson: String,
         reason: String,
         notes: String,
         postAdjustmentNow: Boolean,
         adjustmentOwnerId: String = PERSONAL_OWNER_ID,
-        adjustmentSourceType: FundingSourceType = FundingSourceType.PERSONAL_CASH
-    ): ReconciliationEntity = runAtomicWrite {
-        val cleanCur = currencyCode.trim().uppercase()
-        val variance = actualCountedBalance.subtract(bookBalance)
-        var adjTxId: String? = null
-        if (postAdjustmentNow && variance.compareTo(BigDecimal.ZERO) != 0) {
-            val now = System.currentTimeMillis()
-            val fy = postingService.requireOpenFiscalYear(now)
-            postingService.requireDayNotClosed(now, null)
-            val wallet = getWalletDescriptor(walletId)
-            val draft = AccountingPostingRules.generateJournal(
-                PostingCommand.ReconciliationAdjustment(
-                    fiscalYearId = fy.id,
-                    dateEpochMs = now,
-                    description = "تسوية فرق جرد نقدي: $reason",
-                    ownerId = adjustmentOwnerId,
-                    wallet = wallet,
-                    varianceAmount = variance,
-                    currencyCode = cleanCur,
-                    fundingSourceType = adjustmentSourceType
-                )
-            )
-            val tx = commitJournalAtomic(draft, null, adjustmentOwnerId, walletId, amount = variance.abs(), currencyCode = cleanCur, docPrefix = "ADJ")
-            adjTxId = tx.id
-        }
-        val rec = ReconciliationEntity(
-            walletId = walletId,
-            currencyCode = cleanCur,
-            bookBalance = bookBalance,
-            actualCountedBalance = actualCountedBalance,
-            variance = variance,
-            denominationsJson = denominationsJson,
-            reason = reason,
-            notes = notes,
-            isSettled = variance.compareTo(BigDecimal.ZERO) == 0 || adjTxId != null,
-            adjustmentTransactionId = adjTxId
-        )
-        closingDao.upsertReconciliation(rec)
-        recordAudit("CASH_RECONCILIATION", "WALLET", walletId, "جرد محفظة ($cleanCur): الدفتري=$bookBalance الفعلي=$actualCountedBalance الفرق=$variance")
-        rec
-    }
+        adjustmentSourceType: FundingSourceType = FundingSourceType.PERSONAL_CASH,
+        idempotencyKey: String = UUID.randomUUID().toString(),
+        allowAutoReleaseSavings: Boolean = false
+    ): ReconciliationEntity = reconcileWalletCash(
+        walletId = walletId,
+        ownerId = adjustmentOwnerId,
+        currencyCode = currencyCode,
+        fundingSourceType = adjustmentSourceType,
+        actualCountedBalance = actualCountedBalance,
+        denominationsJson = denominationsJson,
+        reason = reason,
+        notes = notes,
+        postAdjustmentNow = postAdjustmentNow,
+        idempotencyKey = idempotencyKey,
+        allowAutoReleaseSavings = allowAutoReleaseSavings
+    )
 
     suspend fun saveDailyClosing(
         scopeKey: String,
@@ -3849,7 +4391,7 @@ class HesabatiRepository(
                 tier = "PRE_CLOSING",
                 retentionTags = "PRE_CLOSING"
             )
-            backupEngine.verifyBackupArchiveLocked(
+            val verifiedBackup = backupEngine.verifyBackupArchiveLocked(
                 backupFile = File(backupRecord.filePath),
                 recoveryPassphrase = recoveryPassphrase
             )
@@ -3857,7 +4399,7 @@ class HesabatiRepository(
             activeDb.withTransaction {
                 closingService.closeFiscalYear(
                     fiscalYearId = fiscalYearId,
-                    preClosingBackupPath = backupRecord.filePath
+                    verifiedBackup = verifiedBackup
                 ) { closingDraft ->
                     commitJournalAtomic(
                         draft = closingDraft,
@@ -3879,29 +4421,55 @@ class HesabatiRepository(
         }
     }
 
-    suspend fun closeFiscalYear(
-        fiscalYearId: String,
-        preClosingBackupPath: String
-    ): YearClosingEntity = runAtomicWrite {
-        closingService.closeFiscalYear(
-            fiscalYearId = fiscalYearId,
-            preClosingBackupPath = preClosingBackupPath
-        ) { closingDraft ->
-            commitJournalAtomic(
-                draft = closingDraft,
-                companyId = null,
-                ownerId = PERSONAL_OWNER_ID,
-                walletId = null,
-                amount = BigDecimal.ZERO,
-                currencyCode = "USD",
-                docPrefix = "YCL",
-                isClosingEntry = true
-            )
-        }
-    }
-
     suspend fun runIntegrityAudit(): FinancialIntegrityChecker.IntegrityReport =
         FinancialIntegrityChecker.runFullAudit(db, maintenanceCoordinator)
+
+    /**
+     * V3 FIX 32: Resolves an IntegrityConflict ONLY after executing/recording an explicit remediation reason
+     * and running [FinancialIntegrityChecker.runFullAuditLocked] to verify the underlying record no longer fails.
+     * Refuses to silently mark an unresolved error as resolved if the audit still reports a failure on that record.
+     */
+    suspend fun resolveIntegrityConflict(
+        conflictId: String,
+        remediationAction: String,
+        resolutionNote: String
+    ): IntegrityConflictEntity = runAtomicWrite {
+        val cleanNote = resolutionNote.trim()
+        require(remediationAction.isNotBlank()) { "يرجى تحديد إجراء التصحيح الفعلي" }
+        require(cleanNote.isNotBlank()) { "يرجى كتابة سبب ونتيجة التصحيح للتدقيق" }
+
+        val conflict = adminDao.getIntegrityConflictById(conflictId)
+            ?: throw AccountingException("سجل التعارض غير موجود ($conflictId)")
+        if (conflict.isResolved) {
+            throw AccountingException("تمت معالجة هذا التعارض مسبقاً")
+        }
+
+        val now = System.currentTimeMillis()
+        adminDao.markIntegrityConflictResolved(
+            id = conflict.id,
+            resolutionNote = "[$remediationAction] $cleanNote",
+            resolvedAtEpochMs = now
+        )
+        val reAudit = FinancialIntegrityChecker.runFullAuditLocked(db)
+        val stillBroken = reAudit.issues.any { issue ->
+            issue.severity == FinancialIntegrityChecker.IntegritySeverity.CRITICAL &&
+                (issue.affectedId == conflict.recordId ||
+                    (!conflict.relatedId.isNullOrBlank() && issue.affectedId == conflict.relatedId))
+        }
+        if (stillBroken) {
+            throw AccountingException(
+                "تعذر إغلاق التعارض لأن إعادة الفحص المحاسبي ما زالت ترصد خللاً حرجاً مرتبطاً بالسجل (${conflict.recordId}) — أصلح الخلل الفعلي أولاً"
+            )
+        }
+        recordAudit(
+            action = "RESOLVE_INTEGRITY_CONFLICT",
+            entityType = conflict.tableName,
+            entityId = conflict.recordId,
+            summary = "معالجة تعارض (${conflict.conflictType}) عبر ($remediationAction): $cleanNote"
+        )
+        adminDao.getIntegrityConflictById(conflict.id)
+            ?: conflict.copy(isResolved = true, resolutionNote = "[$remediationAction] $cleanNote", resolvedAtEpochMs = now)
+    }
 
     suspend fun saveReportSnapshot(snapshot: ReportSnapshotEntity) = runAtomicWrite { closingDao.insertReportSnapshot(snapshot) }
 

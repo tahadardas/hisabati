@@ -43,11 +43,14 @@ import com.example.hesabati.core.reporting.ArabicNumberToWords
 import com.example.hesabati.core.reporting.ArabicPdfGenerator
 import com.example.hesabati.core.reporting.DebtLegalProofEngine
 import com.example.hesabati.core.reporting.ShareManager
+import com.example.hesabati.core.smart.LearnedSuggestion
 import com.example.hesabati.core.smart.SmartInputLearningEngine
 import com.example.hesabati.data.OperationRequestIdentity
-import com.example.hesabati.viewmodel.HesabatiUiState
+import com.example.hesabati.viewmodel.DebtUiState
 import com.example.hesabati.viewmodel.HesabatiViewModel
+import com.example.hesabati.viewmodel.OperationKey
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.math.BigDecimal
@@ -63,17 +66,19 @@ private enum class DebtFilter(val labelAr: String) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DebtsAndProjectsTab(
-    uiState: HesabatiUiState,
+    debtState: DebtUiState,
+    projects: List<ProjectEntity>,
+    projectSpendByCurrency: Map<String, Map<String, BigDecimal>>,
     viewModel: HesabatiViewModel,
     initialDebtDirection: DebtDirection? = null,
     onConsumeInitialDebtDirection: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val cur = uiState.evalCurrency
+    val cur = debtState.evalCurrency
     val semantic = LocalHesabatiColors.current
-    val arDigits = uiState.prefs.useArabicDigits
-    val hide = uiState.prefs.hideBalances
+    val arDigits = debtState.useArabicDigits
+    val hide = debtState.hideBalances
     fun fmt(v: BigDecimal, c: String = cur) = MoneyFormatter.format(v, c, arDigits, hide)
 
     var selectedFilter by remember { mutableStateOf(DebtFilter.ALL) }
@@ -90,31 +95,31 @@ fun DebtsAndProjectsTab(
         }
     }
 
-    val paymentsByDebt = remember(uiState.debtPayments) {
-        uiState.debtPayments.groupBy { it.debtId }
+    LaunchedEffect(proofDebtId) {
+        viewModel.selectDebtForDetail(proofDebtId)
     }
 
-    val filteredDebts = remember(uiState.debts, selectedFilter) {
+    val filteredDebts = remember(debtState.debts, selectedFilter) {
         when (selectedFilter) {
-            DebtFilter.ALL -> uiState.debts
-            DebtFilter.LENT -> uiState.debts.filter {
+            DebtFilter.ALL -> debtState.debts
+            DebtFilter.LENT -> debtState.debts.filter {
                 (it.direction == DebtDirection.LENT || it.direction == DebtDirection.COMPANY_RECEIVABLE) && it.status != DebtStatus.PAID
             }
-            DebtFilter.BORROWED -> uiState.debts.filter {
+            DebtFilter.BORROWED -> debtState.debts.filter {
                 (it.direction == DebtDirection.BORROWED || it.direction == DebtDirection.COMPANY_PAYABLE) && it.status != DebtStatus.PAID
             }
-            DebtFilter.PAID -> uiState.debts.filter { it.status == DebtStatus.PAID }
+            DebtFilter.PAID -> debtState.debts.filter { it.status == DebtStatus.PAID }
         }
     }
 
-    val activeLentCount = remember(uiState.debts) {
-        uiState.debts.count { (it.direction == DebtDirection.LENT || it.direction == DebtDirection.COMPANY_RECEIVABLE) && it.status != DebtStatus.PAID }
+    val activeLentCount = remember(debtState.debts) {
+        debtState.debts.count { (it.direction == DebtDirection.LENT || it.direction == DebtDirection.COMPANY_RECEIVABLE) && it.status != DebtStatus.PAID }
     }
-    val activeBorrowedCount = remember(uiState.debts) {
-        uiState.debts.count { (it.direction == DebtDirection.BORROWED || it.direction == DebtDirection.COMPANY_PAYABLE) && it.status != DebtStatus.PAID }
+    val activeBorrowedCount = remember(debtState.debts) {
+        debtState.debts.count { (it.direction == DebtDirection.BORROWED || it.direction == DebtDirection.COMPANY_PAYABLE) && it.status != DebtStatus.PAID }
     }
-    val confirmedProofCount = remember(uiState.debts) {
-        uiState.debts.count { it.proofConfirmedAtEpochMs != null }
+    val confirmedProofCount = remember(debtState.debts) {
+        debtState.debts.count { it.proofConfirmedAtEpochMs != null }
     }
 
     LazyColumn(
@@ -147,7 +152,7 @@ fun DebtsAndProjectsTab(
                         Column {
                             Text("مركز الديون والإثبات القانوني", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                             Text(
-                                "موثّق ومؤكد: $confirmedProofCount من ${uiState.debts.size}",
+                                "موثّق ومؤكد: $confirmedProofCount من ${debtState.debts.size}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = semantic.textSecondary
                             )
@@ -176,7 +181,7 @@ fun DebtsAndProjectsTab(
                             Text("لي عند الناس ($activeLentCount)", style = MaterialTheme.typography.labelSmall, color = semantic.income, fontWeight = FontWeight.SemiBold)
                             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                                 Text(
-                                    text = fmt(uiState.totalPersonalReceivables),
+                                    text = fmt(debtState.totalPersonalReceivables),
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold,
                                     color = semantic.income,
@@ -195,7 +200,7 @@ fun DebtsAndProjectsTab(
                             Text("عليّ للناس ($activeBorrowedCount)", style = MaterialTheme.typography.labelSmall, color = semantic.expense, fontWeight = FontWeight.SemiBold)
                             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                                 Text(
-                                    text = fmt(uiState.totalPersonalLiabilities),
+                                    text = fmt(debtState.totalPersonalLiabilities),
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold,
                                     color = semantic.expense,
@@ -255,7 +260,7 @@ fun DebtsAndProjectsTab(
             item(key = "debt_empty_state") {
                 EmptyStateCard(
                     icon = Icons.Filled.Gavel,
-                    title = if (uiState.debts.isEmpty()) "لا توجد ديون مسجلة بعد" else "لا توجد ديون مطابقة للتصفية",
+                    title = if (debtState.debts.isEmpty()) "لا توجد ديون مسجلة بعد" else "لا توجد ديون مطابقة للتصفية",
                     description = "سجّل أي مبلغ تقرضه أو تقترضه مع رقم السند والتفقيط العربي وأرسل رسالة إثبات قانونية عبر واتساب بضغطة زر.",
                     actionText = "تسجيل دين جديد",
                     onAction = { createDebtDirection = DebtDirection.LENT }
@@ -263,10 +268,8 @@ fun DebtsAndProjectsTab(
             }
         } else {
             items(filteredDebts, key = { it.id }) { debt ->
-                val debtPayments = paymentsByDebt[debt.id].orEmpty()
                 DebtLegalCard(
                     debt = debt,
-                    paymentCount = debtPayments.size,
                     useArabicDigits = arDigits,
                     hideBalances = hide,
                     onOpenProof = { proofDebtId = debt.id },
@@ -280,7 +283,7 @@ fun DebtsAndProjectsTab(
             Spacer(Modifier.height(4.dp))
             SectionHeader("المشاريع الشخصية", actionLabel = "+ مشروع", onActionClick = { showAddProject = true })
         }
-        if (uiState.projects.isEmpty()) {
+        if (projects.isEmpty()) {
             item(key = "projects_empty") {
                 HesabatiCard {
                     Text(
@@ -291,8 +294,8 @@ fun DebtsAndProjectsTab(
                 }
             }
         } else {
-            items(uiState.projects, key = { it.id }) { proj ->
-                val spendByCur = uiState.projectSpendByCurrency[proj.id].orEmpty()
+            items(projects, key = { it.id }) { proj ->
+                val spendByCur = projectSpendByCurrency[proj.id].orEmpty()
                 val spentInProjCur = spendByCur[proj.currencyCode.uppercase()] ?: BigDecimal.ZERO
                 val pct = if (proj.budgetAmount > BigDecimal.ZERO) {
                     spentInProjCur.divide(proj.budgetAmount, 4, RoundingMode.HALF_UP).toFloat().coerceIn(0f, 1f)
@@ -324,25 +327,21 @@ fun DebtsAndProjectsTab(
         }
     }
 
-    // Create Debt Modal Bottom Sheet (Lent or Borrowed) — FIX 19 & FIX 48
+    // Create Debt Modal Bottom Sheet (Lent or Borrowed) — FIX 19 & FIX 48 & V3 FIX 55
     createDebtDirection?.let { initialDir ->
-        var isSavingDebt by remember(initialDir) { mutableStateOf(false) }
         CreateDebtSheet(
             initialDirection = initialDir,
-            uiState = uiState,
+            debtState = debtState,
             viewModel = viewModel,
-            isSaving = isSavingDebt,
-            onDismiss = { if (!isSavingDebt) createDebtDirection = null },
+            isSaving = debtState.isSavingDebt,
+            onDismiss = { if (!debtState.isSavingDebt) createDebtDirection = null },
             onSaveDebt = { params, identity, openProofImmediately ->
-                val opKey = "create_debt_${identity.idempotencyKey}"
-                if (isSavingDebt || viewModel.isOperationInFlight(opKey)) return@CreateDebtSheet
-                isSavingDebt = true
+                if (debtState.isSavingDebt) return@CreateDebtSheet
                 var createdDebt: DebtEntity? = null
-                viewModel.runSafely(
+                viewModel.runOperation(
+                    operationKey = OperationKey.SaveDebtLoading,
                     successMsg = null,
-                    operationKey = opKey,
                     onResult = { res ->
-                        isSavingDebt = false
                         if (res.isSuccess) {
                             val created = createdDebt
                             if (created != null) {
@@ -379,26 +378,22 @@ fun DebtsAndProjectsTab(
         )
     }
 
-    // Debt Payment Modal Bottom Sheet — FIX 19 & FIX 48
+    // Debt Payment Modal Bottom Sheet — FIX 19 & FIX 48 & V3 FIX 55
     debtToPay?.let { debt ->
-        var isSavingPayment by remember(debt.id) { mutableStateOf(false) }
         RecordDebtPaymentSheet(
             debt = debt,
-            uiState = uiState,
+            debtState = debtState,
             viewModel = viewModel,
-            isSaving = isSavingPayment,
-            onDismiss = { if (!isSavingPayment) debtToPay = null },
+            isSaving = debtState.isSavingDebt,
+            onDismiss = { if (!debtState.isSavingDebt) debtToPay = null },
             onConfirmPayment = { walletId, principal, fee, note, identity, shareReceiptImmediately ->
-                val opKey = "debt_pay_${identity.idempotencyKey}"
-                if (isSavingPayment || viewModel.isOperationInFlight(opKey)) return@RecordDebtPaymentSheet
-                isSavingPayment = true
+                if (debtState.isSavingDebt) return@RecordDebtPaymentSheet
                 var recordedPayment: DebtPaymentEntity? = null
                 var updatedDebtRef: DebtEntity? = null
-                viewModel.runSafely(
+                viewModel.runOperation(
+                    operationKey = OperationKey.SaveDebtLoading,
                     successMsg = null,
-                    operationKey = opKey,
                     onResult = { res ->
-                        isSavingPayment = false
                         if (res.isSuccess) {
                             val payment = recordedPayment
                             val updatedDebt = updatedDebtRef ?: debt.copy(paidAmount = debt.paidAmount.add(principal))
@@ -414,7 +409,7 @@ fun DebtsAndProjectsTab(
                                 val receiptMsg = DebtLegalProofEngine.buildPaymentReceiptLegalMessage(
                                     debt = updatedDebt,
                                     payment = payment,
-                                    userFullName = uiState.prefs.userFullName,
+                                    userFullName = debtState.userFullName,
                                     useArabicDigits = arDigits
                                 )
                                 ShareManager.shareDirectToWhatsAppPhone(context, updatedDebt.counterpartyPhone, receiptMsg)
@@ -438,14 +433,14 @@ fun DebtsAndProjectsTab(
         )
     }
 
-    // Legal Debt Proof, Statement & Payment Receipts Sheet
+    // Legal Debt Proof, Statement & Payment Receipts Sheet (debt-specific query ONLY)
     proofDebtId?.let { targetId ->
-        val activeDebt = uiState.debts.firstOrNull { it.id == targetId }
+        val activeDebt = debtState.debts.firstOrNull { it.id == targetId }
         if (activeDebt != null) {
             DebtLegalProofSheet(
                 debt = activeDebt,
-                payments = paymentsByDebt[activeDebt.id].orEmpty(),
-                uiState = uiState,
+                payments = debtState.selectedDebtPayments,
+                debtState = debtState,
                 viewModel = viewModel,
                 onDismiss = { proofDebtId = null },
                 onRequestPayment = {
@@ -461,7 +456,7 @@ fun DebtsAndProjectsTab(
     // Comprehensive All-Debts Portfolio Report Sheet
     if (showAllDebtsReport) {
         AllDebtsReportSheet(
-            uiState = uiState,
+            debtState = debtState,
             viewModel = viewModel,
             onDismiss = { showAllDebtsReport = false }
         )
@@ -509,7 +504,6 @@ fun DebtsAndProjectsTab(
 @Composable
 private fun DebtLegalCard(
     debt: DebtEntity,
-    paymentCount: Int,
     useArabicDigits: Boolean,
     hideBalances: Boolean,
     onOpenProof: () -> Unit,
@@ -603,7 +597,7 @@ private fun DebtLegalCard(
                     color = semantic.textSecondary
                 )
                 Text(
-                    text = if (paymentCount > 0) "مسدّد: ${MoneyFormatter.format(debt.paidAmount, debt.currencyCode, useArabicDigits, hideBalances)} ($paymentCount دفعة)"
+                    text = if (debt.paidAmount > BigDecimal.ZERO) "مسدّد: ${MoneyFormatter.format(debt.paidAmount, debt.currencyCode, useArabicDigits, hideBalances)} • ${debt.status.labelAr}"
                     else "التاريخ: ${DebtLegalProofEngine.formatDateOnly(debt.createdAtEpochMs)}",
                     style = MaterialTheme.typography.labelSmall,
                     color = semantic.textSecondary
@@ -699,7 +693,7 @@ private data class NewDebtParams(
 @Composable
 private fun CreateDebtSheet(
     initialDirection: DebtDirection,
-    uiState: HesabatiUiState,
+    debtState: DebtUiState,
     viewModel: HesabatiViewModel,
     isSaving: Boolean,
     onDismiss: () -> Unit,
@@ -714,21 +708,23 @@ private fun CreateDebtSheet(
     var amountText by remember { mutableStateOf("") }
     var selectedCurrency by remember {
         mutableStateOf(
-            uiState.wallets.firstOrNull()?.wallet?.defaultCurrencyCode
-                ?: uiState.currencies.firstOrNull { it.code.equals("USD", true) }?.code
-                ?: uiState.evalCurrency
+            debtState.wallets.firstOrNull()?.wallet?.defaultCurrencyCode
+                ?: debtState.currencies.firstOrNull { it.code.equals("USD", true) }?.code
+                ?: debtState.evalCurrency
         )
     }
     var selectedWalletId by remember {
         mutableStateOf(
-            uiState.wallets.firstOrNull { it.wallet.defaultCurrencyCode.equals(selectedCurrency, true) }?.wallet?.id
+            debtState.wallets.firstOrNull { it.wallet.defaultCurrencyCode.equals(selectedCurrency, true) }?.wallet?.id
                 ?: ""
         )
     }
-    val matchingWallets = uiState.wallets.filter {
-        it.wallet.defaultCurrencyCode.equals(selectedCurrency, ignoreCase = true)
+    val matchingWallets = remember(debtState.wallets, selectedCurrency) {
+        debtState.wallets.filter {
+            it.wallet.defaultCurrencyCode.equals(selectedCurrency, ignoreCase = true)
+        }
     }
-    LaunchedEffect(uiState.wallets, selectedCurrency) {
+    LaunchedEffect(matchingWallets, selectedCurrency) {
         if (matchingWallets.none { it.wallet.id == selectedWalletId }) {
             selectedWalletId = matchingWallets.firstOrNull()?.wallet?.id.orEmpty()
         }
@@ -814,12 +810,16 @@ private fun CreateDebtSheet(
                 onSelect = { direction = DebtDirection.valueOf(it) }
             )
 
-            val counterpartySuggestions = remember(counterpartyName, uiState.debts, uiState.customers) {
-                val candidates = buildList {
-                    uiState.debts.forEach { d -> add(Triple(d.counterpartyName, d.counterpartyPhone, d.createdAtEpochMs)) }
-                    uiState.customers.forEach { c -> add(Triple(c.fullName, c.primaryPhone, c.createdAtEpochMs)) }
+            var counterpartySuggestions by remember { mutableStateOf<List<LearnedSuggestion>>(emptyList()) }
+            LaunchedEffect(counterpartyName, debtState.counterpartyCorpus) {
+                if (counterpartyName.isBlank()) {
+                    counterpartySuggestions = emptyList()
+                } else {
+                    delay(180L)
+                    counterpartySuggestions = withContext(Dispatchers.Default) {
+                        debtState.counterpartyCorpus.search(counterpartyName, maxResults = 5)
+                    }
                 }
-                SmartInputLearningEngine.suggestTextItems(counterpartyName, candidates, maxResults = 5)
             }
             OutlinedTextField(
                 value = counterpartyName,
@@ -859,7 +859,7 @@ private fun CreateDebtSheet(
 
             Text("العملة", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
             ChipSelectorRow(
-                items = uiState.currencies.map { it.code to "${it.code} • ${it.nameAr}" },
+                items = remember(debtState.currencies) { debtState.currencies.map { it.code to "${it.code} • ${it.nameAr}" } },
                 selectedKey = selectedCurrency,
                 onSelect = { selectedCurrency = it }
             )
@@ -954,12 +954,20 @@ private fun CreateDebtSheet(
                 onSelect = { handoverMethod = it }
             )
 
-            val debtNoteSuggestions = remember(notes, uiState.debts) {
-                SmartInputLearningEngine.suggestTextItems(
-                    query = notes,
-                    candidates = uiState.debts.map { Triple(it.notes, "", it.createdAtEpochMs) },
-                    maxResults = 5
-                )
+            var debtNoteSuggestions by remember { mutableStateOf<List<LearnedSuggestion>>(emptyList()) }
+            LaunchedEffect(notes, debtState.debts) {
+                if (notes.isBlank()) {
+                    debtNoteSuggestions = emptyList()
+                } else {
+                    delay(180L)
+                    debtNoteSuggestions = withContext(Dispatchers.Default) {
+                        SmartInputLearningEngine.suggestTextItems(
+                            query = notes,
+                            candidates = debtState.debts.map { Triple(it.notes, "", it.createdAtEpochMs) },
+                            maxResults = 5
+                        )
+                    }
+                }
             }
             OutlinedTextField(
                 value = notes,
@@ -1155,7 +1163,7 @@ private fun CreateDebtSheet(
 @Composable
 private fun RecordDebtPaymentSheet(
     debt: DebtEntity,
-    uiState: HesabatiUiState,
+    debtState: DebtUiState,
     viewModel: HesabatiViewModel,
     isSaving: Boolean,
     onDismiss: () -> Unit,
@@ -1170,13 +1178,15 @@ private fun RecordDebtPaymentSheet(
     var principalText by remember { mutableStateOf(debt.remainingAmount.stripTrailingZeros().toPlainString()) }
     var feeText by remember { mutableStateOf("0") }
     var note by remember { mutableStateOf("") }
-    val matchingWallets = uiState.wallets.filter {
-        it.wallet.defaultCurrencyCode.equals(debt.currencyCode, ignoreCase = true)
+    val matchingWallets = remember(debtState.wallets, debt.currencyCode) {
+        debtState.wallets.filter {
+            it.wallet.defaultCurrencyCode.equals(debt.currencyCode, ignoreCase = true)
+        }
     }
     var selectedWalletId by remember {
         mutableStateOf(matchingWallets.firstOrNull()?.wallet?.id ?: "")
     }
-    LaunchedEffect(uiState.wallets, debt.currencyCode) {
+    LaunchedEffect(matchingWallets, debt.currencyCode) {
         if (matchingWallets.none { it.wallet.id == selectedWalletId }) {
             selectedWalletId = matchingWallets.firstOrNull()?.wallet?.id.orEmpty()
         }
@@ -1203,7 +1213,7 @@ private fun RecordDebtPaymentSheet(
                 color = accent
             )
             Text(
-                text = "المتبقي حالياً: ${MoneyFormatter.format(debt.remainingAmount, debt.currencyCode, uiState.prefs.useArabicDigits, false)}",
+                text = "المتبقي حالياً: ${MoneyFormatter.format(debt.remainingAmount, debt.currencyCode, debtState.useArabicDigits, false)}",
                 style = MaterialTheme.typography.bodyMedium,
                 color = semantic.textSecondary
             )
@@ -1340,48 +1350,51 @@ private fun RecordDebtPaymentSheet(
 private fun DebtLegalProofSheet(
     debt: DebtEntity,
     payments: List<DebtPaymentEntity>,
-    uiState: HesabatiUiState,
+    debtState: DebtUiState,
     viewModel: HesabatiViewModel,
     onDismiss: () -> Unit,
     onRequestPayment: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val semantic = LocalHesabatiColors.current
     val isLent = debt.direction == DebtDirection.LENT || debt.direction == DebtDirection.COMPANY_RECEIVABLE
     val accent = if (isLent) semantic.income else semantic.expense
 
-    var showIdentityEditor by remember { mutableStateOf(uiState.prefs.userFullName.isBlank()) }
-    var userFullNameInput by remember(uiState.prefs.userFullName) { mutableStateOf(uiState.prefs.userFullName) }
-    var userNationalIdInput by remember(uiState.prefs.userNationalId) { mutableStateOf(uiState.prefs.userNationalId) }
+    var showIdentityEditor by remember { mutableStateOf(debtState.userFullName.isBlank()) }
+    var userFullNameInput by remember(debtState.userFullName) { mutableStateOf(debtState.userFullName) }
+    var userNationalIdInput by remember(debtState.userNationalId) { mutableStateOf(debtState.userNationalId) }
 
     var showConfirmDialog by remember { mutableStateOf(false) }
     var showEditDetailsDialog by remember { mutableStateOf(false) }
+    var isExportingPdf by remember { mutableStateOf(false) }
 
     val docNo = remember(debt.id, debt.documentNumber) { DebtLegalProofEngine.resolveDocumentNumber(debt) }
-    val fingerprint = remember(debt, uiState.prefs.userFullName) {
-        DebtLegalProofEngine.computeLegalFingerprint(debt, uiState.prefs.userFullName)
+    val fingerprint = remember(debt, debtState.userFullName) {
+        DebtLegalProofEngine.computeLegalFingerprint(debt, debtState.userFullName)
     }
-    val legalMessage = remember(debt, payments, uiState.prefs.userFullName, uiState.prefs.userNationalId, uiState.prefs.useArabicDigits) {
+    val legalMessage = remember(debt, payments, debtState.userFullName, debtState.userNationalId, debtState.useArabicDigits) {
         DebtLegalProofEngine.buildDebtProofWhatsAppMessage(
             debt = debt,
-            userFullName = uiState.prefs.userFullName,
-            userNationalId = uiState.prefs.userNationalId,
+            userFullName = debtState.userFullName,
+            userNationalId = debtState.userNationalId,
             payments = payments,
-            useArabicDigits = uiState.prefs.useArabicDigits
+            useArabicDigits = debtState.useArabicDigits
         )
     }
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
-        Column(
+        LazyColumn(
             modifier = Modifier
                 .fillMaxWidth()
                 .imePadding()
-                .navigationBarsPadding()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 8.dp),
+                .navigationBarsPadding(),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             // Header
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1463,9 +1476,9 @@ private fun DebtLegalProofSheet(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("اسمك القانوني في السندات", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
                         Text(
-                            text = uiState.prefs.userFullName.ifBlank { "لم يُحدّد بعد — أضف اسمك الكامل ليظهر في السند القانوني" },
+                            text = debtState.userFullName.ifBlank { "لم يُحدّد بعد — أضف اسمك الكامل ليظهر في السند القانوني" },
                             style = MaterialTheme.typography.bodySmall,
-                            color = if (uiState.prefs.userFullName.isBlank()) semantic.warning else semantic.textSecondary
+                            color = if (debtState.userFullName.isBlank()) semantic.warning else semantic.textSecondary
                         )
                     }
                     TextButton(onClick = { showIdentityEditor = !showIdentityEditor }) {
@@ -1550,28 +1563,39 @@ private fun DebtLegalProofSheet(
                     Text("نسخ", maxLines = 1)
                 }
                 FilledTonalButton(
+                    enabled = !isExportingPdf,
                     onClick = {
-                        val body = DebtLegalProofEngine.buildDebtStatementPdfBody(
-                            debt = debt,
-                            payments = payments,
-                            userFullName = uiState.prefs.userFullName,
-                            userNationalId = uiState.prefs.userNationalId,
-                            useArabicDigits = uiState.prefs.useArabicDigits
-                        )
-                        val pdfTitle = if (isLent) "سند إقرار بدين وكشف حساب (لي)" else "سند إقرار بدين وكشف حساب (عليّ)"
-                        val pdfFile = ArabicPdfGenerator.generateReportPdf(
-                            context = context,
-                            title = pdfTitle,
-                            subtitle = "${debt.counterpartyName} | رقم السند: $docNo",
-                            bodyText = body,
-                            fileNamePrefix = "debt_proof_$docNo"
-                        )
-                        ShareManager.shareFileViaFileProvider(
-                            context = context,
-                            file = pdfFile,
-                            mimeType = "application/pdf",
-                            captionText = "سند إقرار دين وكشف حساب رسمي — $docNo"
-                        )
+                        if (isExportingPdf) return@FilledTonalButton
+                        isExportingPdf = true
+                        scope.launch {
+                            try {
+                                val body = withContext(Dispatchers.Default) {
+                                    DebtLegalProofEngine.buildDebtStatementPdfBody(
+                                        debt = debt,
+                                        payments = payments,
+                                        userFullName = debtState.userFullName,
+                                        userNationalId = debtState.userNationalId,
+                                        useArabicDigits = debtState.useArabicDigits
+                                    )
+                                }
+                                val pdfTitle = if (isLent) "سند إقرار بدين وكشف حساب (لي)" else "سند إقرار بدين وكشف حساب (عليّ)"
+                                val pdfFile = ArabicPdfGenerator.generateReportPdfAsync(
+                                    context = context,
+                                    title = pdfTitle,
+                                    subtitle = "${debt.counterpartyName} | رقم السند: $docNo",
+                                    bodyText = body,
+                                    fileNamePrefix = "debt_proof_$docNo"
+                                )
+                                ShareManager.shareFileViaFileProvider(
+                                    context = context,
+                                    file = pdfFile,
+                                    mimeType = "application/pdf",
+                                    captionText = "سند إقرار دين وكشف حساب رسمي — $docNo"
+                                )
+                            } finally {
+                                isExportingPdf = false
+                            }
+                        }
                     },
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.weight(1f).height(44.dp).testTag("export_debt_pdf_btn")
@@ -1619,25 +1643,31 @@ private fun DebtLegalProofSheet(
                     modifier = Modifier.padding(12.dp)
                 )
             }
+                }
+            }
 
             // Payment History & Individual Legal Receipts
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("سجل الدفعات وإيصالات السداد (${payments.size})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                if (debt.status != DebtStatus.PAID) {
-                    TextButton(onClick = onRequestPayment) {
-                        Text(if (isLent) "+ استرداد دفعة" else "+ سداد دفعة", color = accent, fontWeight = FontWeight.Bold)
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("سجل الدفعات وإيصالات السداد (${payments.size})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                    if (debt.status != DebtStatus.PAID) {
+                        TextButton(onClick = onRequestPayment) {
+                            Text(if (isLent) "+ استرداد دفعة" else "+ سداد دفعة", color = accent, fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }
 
             if (payments.isEmpty()) {
-                Text("لم تُسجّل أي دفعات سداد على هذا الدين بعد.", style = MaterialTheme.typography.bodySmall, color = semantic.textSecondary)
+                item {
+                    Text("لم تُسجّل أي دفعات سداد على هذا الدين بعد.", style = MaterialTheme.typography.bodySmall, color = semantic.textSecondary)
+                }
             } else {
-                payments.forEach { payment ->
+                items(payments, key = { it.id }) { payment ->
                     HesabatiCard {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -1647,7 +1677,7 @@ private fun DebtLegalProofSheet(
                             Column(modifier = Modifier.weight(1f)) {
                                 CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                                     Text(
-                                        text = MoneyFormatter.format(payment.principalPaid, payment.currencyCode, uiState.prefs.useArabicDigits, false),
+                                        text = MoneyFormatter.format(payment.principalPaid, payment.currencyCode, debtState.useArabicDigits, false),
                                         style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.Bold,
                                         color = semantic.income
@@ -1665,8 +1695,8 @@ private fun DebtLegalProofSheet(
                                     val receiptMsg = DebtLegalProofEngine.buildPaymentReceiptLegalMessage(
                                         debt = debt,
                                         payment = payment,
-                                        userFullName = uiState.prefs.userFullName,
-                                        useArabicDigits = uiState.prefs.useArabicDigits
+                                        userFullName = debtState.userFullName,
+                                        useArabicDigits = debtState.useArabicDigits
                                     )
                                     ShareManager.shareDirectToWhatsAppPhone(context, debt.counterpartyPhone, receiptMsg)
                                 },
@@ -1681,7 +1711,7 @@ private fun DebtLegalProofSheet(
                 }
             }
 
-            Spacer(Modifier.height(16.dp))
+            item { Spacer(Modifier.height(16.dp)) }
         }
     }
 
@@ -1788,19 +1818,26 @@ private fun DebtLegalProofSheet(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AllDebtsReportSheet(
-    uiState: HesabatiUiState,
+    debtState: DebtUiState,
     viewModel: HesabatiViewModel,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val semantic = LocalHesabatiColors.current
-    val reportText = remember(uiState.debts, uiState.debtPayments, uiState.prefs.userFullName, uiState.prefs.useArabicDigits) {
-        DebtLegalProofEngine.buildAllDebtsSummaryReport(
-            debts = uiState.debts,
-            payments = uiState.debtPayments,
-            userFullName = uiState.prefs.userFullName,
-            useArabicDigits = uiState.prefs.useArabicDigits
+    var reportText by remember { mutableStateOf("جاري تحضير التقرير...") }
+    var isExportingPdf by remember { mutableStateOf(false) }
+
+    LaunchedEffect(debtState.debts, debtState.userFullName, debtState.useArabicDigits) {
+        val allPayments = withContext(Dispatchers.IO) {
+            viewModel.repository.db.personalWealthDao().getAllDebtPaymentsOnce()
+        }
+        reportText = DebtLegalProofEngine.buildAllDebtsSummaryReportAsync(
+            debts = debtState.debts,
+            payments = allPayments,
+            userFullName = debtState.userFullName,
+            useArabicDigits = debtState.useArabicDigits
         )
     }
 
@@ -1846,27 +1883,36 @@ private fun AllDebtsReportSheet(
                     Text("نسخ")
                 }
                 FilledTonalButton(
+                    enabled = !isExportingPdf,
                     onClick = {
-                        val file = ArabicPdfGenerator.generateReportPdf(
-                            context = context,
-                            title = "تقرير الديون والذمم الشامل",
-                            subtitle = uiState.prefs.userFullName.ifBlank { "حساباتي — سجل الديون" },
-                            bodyText = reportText.replace("*", ""),
-                            fileNamePrefix = "debts_portfolio_report"
-                        )
-                        ShareManager.shareFileViaFileProvider(
-                            context = context,
-                            file = file,
-                            mimeType = "application/pdf",
-                            captionText = "تقرير الديون والذمم الشامل — حساباتي"
-                        )
+                        if (isExportingPdf) return@FilledTonalButton
+                        isExportingPdf = true
+                        scope.launch {
+                            try {
+                                val file = ArabicPdfGenerator.generateReportPdfAsync(
+                                    context = context,
+                                    title = "تقرير الديون والذمم الشامل",
+                                    subtitle = debtState.userFullName.ifBlank { "حساباتي — سجل الديون" },
+                                    bodyText = reportText.replace("*", ""),
+                                    fileNamePrefix = "debts_portfolio_report"
+                                )
+                                ShareManager.shareFileViaFileProvider(
+                                    context = context,
+                                    file = file,
+                                    mimeType = "application/pdf",
+                                    captionText = "تقرير الديون والذمم الشامل — حساباتي"
+                                )
+                            } finally {
+                                isExportingPdf = false
+                            }
+                        }
                     },
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.weight(1f).height(46.dp)
                 ) {
                     Icon(Icons.Filled.PictureAsPdf, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("PDF")
+                    Text(if (isExportingPdf) "جاري..." else "PDF")
                 }
             }
 

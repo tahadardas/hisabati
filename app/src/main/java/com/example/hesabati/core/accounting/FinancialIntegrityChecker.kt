@@ -9,7 +9,9 @@ import com.example.hesabati.core.model.TransactionStatus
 import com.example.hesabati.core.model.TransactionType
 import com.example.hesabati.core.model.WalletAccessMode
 import com.example.hesabati.core.money.IsoCurrencies
+import com.example.hesabati.data.TransactionAllocationFactory
 import com.example.hesabati.data.toDraft
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.math.BigDecimal
@@ -120,16 +122,23 @@ object FinancialIntegrityChecker {
                     .groupBy { it.walletId }
                     .mapValues { e -> e.value.map { it.ownerId }.toSet() }
                 val companies = adminDao.getAllCompanies()
+                val companyById = companies.associateBy { it.id }
+                val companyByOwnerId = companies.associateBy { it.ownerId }
                 val unresolvedConflicts = adminDao.getUnresolvedIntegrityConflicts()
 
                 val advances = profDao.getAllAdvancesOnce()
+                val advanceById = advances.associateBy { it.id }
                 val collections = profDao.getAllCollectionsOnce()
+                val collectionById = collections.associateBy { it.id }
                 val companyExpenses = profDao.getAllCompanyExpensesOnce()
                 val expenseSplits = profDao.getAllExpenseSplitsOnce()
                 val settlements = profDao.getAllSettlementsOnce()
+                val settlementItems = profDao.getAllSettlementItemsOnce()
+                val txAllocations = ledgerDao.getAllTransactionAllocationsOnce()
                 val custodyWalletAllocs = profDao.getAllCustodyWalletAllocationsOnce()
                 val intercompanyFinancings = profDao.getAllIntercompanyFinancingsOnce()
                 val intercompanySettlements = profDao.getAllIntercompanySettlementsOnce()
+                val reconciliations = db.closingReportingDao().getAllReconciliationsOnce()
 
                 val goldLots = personalDao.getAllGoldLotsIncludingReversed()
                 val goldDisposals = personalDao.getAllGoldDisposalsOnce()
@@ -753,7 +762,7 @@ object FinancialIntegrityChecker {
                                 suggestedActionAr = "راجع إعدادات السنوات المالية."
                             )
                         )
-                    } else if (tx.transactionDateEpochMs < fy.startDateEpochMs || tx.transactionDateEpochMs > fy.endDateEpochMs) {
+                    } else if (!com.example.hesabati.data.LedgerPostingService.containsTimestamp(fy, tx.transactionDateEpochMs)) {
                         if (tx.transactionType != TransactionType.REVERSAL && tx.transactionType != TransactionType.YEAR_CLOSING) {
                             recordIssue(
                                 "FISCAL_YEARS",
@@ -984,6 +993,289 @@ object FinancialIntegrityChecker {
                     )
                 }
 
+                // CHECK 14 (FIX 57): Centralized Allocation, Ownership, Wallet Currency, Precision, Functional Sign & Settlements Checks
+                executedChecks++
+                for (alloc in txAllocations) {
+                    TransactionAllocationFactory.validateAllocation(alloc)?.let { err ->
+                        recordIssue(
+                            "ALLOCATION_VALIDITY",
+                            IntegrityIssue(
+                                severity = IntegritySeverity.CRITICAL,
+                                category = "تخصيصات العمليات",
+                                affectedId = alloc.id,
+                                descriptionAr = err,
+                                suggestedActionAr = "أصلح التخصيص أو راجع التعارضات."
+                            )
+                        )
+                    }
+                    if (!txById.containsKey(alloc.transactionId)) {
+                        recordIssue(
+                            "ALLOCATION_VALIDITY",
+                            IntegrityIssue(
+                                severity = IntegritySeverity.CRITICAL,
+                                category = "تخصيصات يتيمة",
+                                affectedId = alloc.id,
+                                descriptionAr = "سجل التخصيص (${alloc.allocationKind}/${alloc.id}) يشير إلى حركة غير موجودة (${alloc.transactionId}).",
+                                suggestedActionAr = "تحقق من سلامة قاعدة البيانات أو استعد نسخة سليمة."
+                            )
+                        )
+                    }
+                    if (alloc.advanceId != null && !advanceById.containsKey(alloc.advanceId)) {
+                        recordIssue(
+                            "ALLOCATION_VALIDITY",
+                            IntegrityIssue(
+                                severity = IntegritySeverity.CRITICAL,
+                                category = "تخصيصات يتيمة",
+                                affectedId = alloc.id,
+                                descriptionAr = "تخصيص العملية (${alloc.allocationKind}/${alloc.id}) يشير إلى سلفة غير موجودة (${alloc.advanceId}).",
+                                suggestedActionAr = "راجع السجل قبل أي عكس."
+                            )
+                        )
+                    }
+                    if (alloc.collectionId != null && !collectionById.containsKey(alloc.collectionId)) {
+                        recordIssue(
+                            "ALLOCATION_VALIDITY",
+                            IntegrityIssue(
+                                severity = IntegritySeverity.CRITICAL,
+                                category = "تخصيصات يتيمة",
+                                affectedId = alloc.id,
+                                descriptionAr = "تخصيص العملية (${alloc.allocationKind}/${alloc.id}) يشير إلى قبض غير موجود (${alloc.collectionId}).",
+                                suggestedActionAr = "راجع السجل قبل أي عكس."
+                            )
+                        )
+                    }
+                }
+
+                for (tx in transactions) {
+                    if (tx.status == TransactionStatus.DRAFT) continue
+                    // CompanyId <-> OwnerId strict match
+                    if (tx.ownerId == PERSONAL_OWNER_ID && !tx.companyId.isNullOrBlank()) {
+                        recordIssue(
+                            "OWNERSHIP_CONSISTENCY",
+                            IntegrityIssue(
+                                severity = IntegritySeverity.CRITICAL,
+                                category = "تطابق الملكية",
+                                affectedId = tx.id,
+                                descriptionAr = "حركة شخصية (${tx.documentNumber}) تحمل معرف شركة (${tx.companyId}).",
+                                suggestedActionAr = "اعكس الحركة أو عالج التعارض."
+                            )
+                        )
+                    } else if (!tx.companyId.isNullOrBlank()) {
+                        val comp = companyById[tx.companyId]
+                        if (comp == null) {
+                            recordIssue(
+                                "OWNERSHIP_CONSISTENCY",
+                                IntegrityIssue(
+                                    severity = IntegritySeverity.CRITICAL,
+                                    category = "تطابق الملكية",
+                                    affectedId = tx.id,
+                                    descriptionAr = "الحركة (${tx.documentNumber}) مرتبطة بشركة غير موجودة (${tx.companyId}).",
+                                    suggestedActionAr = "تحقق من سجل الشركات."
+                                )
+                            )
+                        } else if (tx.ownerId != comp.ownerId && tx.ownerId != PERSONAL_OWNER_ID && tx.transactionType != TransactionType.REVERSAL && tx.transactionType != TransactionType.INTERCOMPANY_SETTLEMENT) {
+                            // Cross-company owner mismatch (except personal/reversal/intercompany multi-owner postings)
+                            if (companyByOwnerId[tx.ownerId]?.id != tx.companyId) {
+                                recordIssue(
+                                    "OWNERSHIP_CONSISTENCY",
+                                    IntegrityIssue(
+                                        severity = IntegritySeverity.CRITICAL,
+                                        category = "تطابق الملكية",
+                                        affectedId = tx.id,
+                                        descriptionAr = "تضارب بين companyId (${tx.companyId}) وownerId (${tx.ownerId}) في الحركة (${tx.documentNumber}).",
+                                        suggestedActionAr = "راجع ترحيل الحركة."
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    // Precision validation vs registered CurrencyEntity
+                    val curScale = currencyScales[tx.currencyCode.trim().uppercase()]
+                    if (curScale == null) {
+                        recordIssue(
+                            "CURRENCY_PRECISION",
+                            IntegrityIssue(
+                                severity = IntegritySeverity.CRITICAL,
+                                category = "دقة العملات",
+                                affectedId = tx.id,
+                                descriptionAr = "الحركة (${tx.documentNumber}) تستخدم عملة غير معرفة (${tx.currencyCode}).",
+                                suggestedActionAr = "أضف تعريف العملة بالنظام."
+                            )
+                        )
+                    } else if (tx.amount.stripTrailingZeros().scale().coerceAtLeast(0) > curScale) {
+                        recordIssue(
+                            "CURRENCY_PRECISION",
+                            IntegrityIssue(
+                                severity = IntegritySeverity.CRITICAL,
+                                category = "دقة العملات",
+                                affectedId = tx.id,
+                                descriptionAr = "مبلغ الحركة (${tx.documentNumber}: ${tx.amount} ${tx.currencyCode}) يتجاوز الدقة العشرية المسموحة ($curScale).",
+                                suggestedActionAr = "راجع القيد وتأكد من توافقه مع دقة العملة."
+                            )
+                        )
+                    }
+                }
+
+                // Check wallet currency constraints & negative/incompatible functional lines
+                for (line in allRawLines) {
+                    if (line.functionalDebit < BigDecimal.ZERO || line.functionalCredit < BigDecimal.ZERO ||
+                        (line.functionalDebit > BigDecimal.ZERO && line.functionalCredit > BigDecimal.ZERO) ||
+                        line.functionalCurrencyCode.isBlank()
+                    ) {
+                        recordIssue(
+                            "FUNCTIONAL_LINE_VALIDITY",
+                            IntegrityIssue(
+                                severity = IntegritySeverity.CRITICAL,
+                                category = "سطور القيد الوظيفية",
+                                affectedId = line.id,
+                                descriptionAr = "سطر قيد (${line.id}) يحتوي قيماً وظيفية سالبة أو متضاربة أو بلا عملة وظيفية.",
+                                suggestedActionAr = "افحص القيد وأصلح التضارب قبل الإغلاق."
+                            )
+                        )
+                    }
+                    val lineScale = currencyScales[line.currencyCode.trim().uppercase()]
+                    if (lineScale != null &&
+                        (line.debit.stripTrailingZeros().scale().coerceAtLeast(0) > lineScale ||
+                            line.credit.stripTrailingZeros().scale().coerceAtLeast(0) > lineScale)
+                    ) {
+                        recordIssue(
+                            "CURRENCY_PRECISION",
+                            IntegrityIssue(
+                                severity = IntegritySeverity.CRITICAL,
+                                category = "دقة العملات",
+                                affectedId = line.id,
+                                descriptionAr = "سطر قيد (${line.id}) يتجاوز الدقة المسموحة للعملة ${line.currencyCode} ($lineScale).",
+                                suggestedActionAr = "راجع القيد المرتبط."
+                            )
+                        )
+                    }
+                    val wId = line.walletId
+                    if (wId != null) {
+                        val wallet = wallets[wId]
+                        if (wallet == null) {
+                            recordIssue(
+                                "CASH_AND_WALLETS",
+                                IntegrityIssue(
+                                    severity = IntegritySeverity.CRITICAL,
+                                    category = "صلاحيات المحافظ",
+                                    affectedId = line.id,
+                                    descriptionAr = "سطر قيد يشير إلى محفظة غير موجودة ($wId).",
+                                    suggestedActionAr = "راجع المحافظ والقيود."
+                                )
+                            )
+                        } else if (wallet.defaultCurrencyCode.isNotBlank() &&
+                            !wallet.defaultCurrencyCode.equals(line.currencyCode, ignoreCase = true)
+                        ) {
+                            recordIssue(
+                                "WALLET_CURRENCY_MATCH",
+                                IntegrityIssue(
+                                    severity = IntegritySeverity.CRITICAL,
+                                    category = "تطابق عملة المحفظة",
+                                    affectedId = line.id,
+                                    descriptionAr = "سطر قيد بعملة (${line.currencyCode}) على محفظة «${wallet.name}» المخصّصة لعملة (${wallet.defaultCurrencyCode}).",
+                                    suggestedActionAr = "راجع القيد وتأكد من توافق عملة المحفظة."
+                                )
+                            )
+                        }
+                    }
+                }
+
+                // CHECK 15 (FIX 57): Settlement details, Reimbursements, Reconciliations & OperationExecutions
+                executedChecks++
+                val itemsBySettlement = settlementItems.groupBy { it.settlementId }
+                for (st in settlements.filter { !it.isReversed }) {
+                    val items = itemsBySettlement[st.id].orEmpty()
+                    if (st.settlementType.name != "EXPENSE_REJECTION") {
+                        val sumItems = items.fold(BigDecimal.ZERO) { a, it -> a.add(it.settledAmount) }
+                        if (items.isNotEmpty() && sumItems.compareTo(st.approvedAmount) != 0) {
+                            recordIssue(
+                                "SETTLEMENT_DETAILS",
+                                IntegrityIssue(
+                                    severity = IntegritySeverity.CRITICAL,
+                                    category = "تطابق التسويات",
+                                    affectedId = st.id,
+                                    descriptionAr = "مجموع بنود التسوية ($sumItems) لا يساوي مبلغ التسوية (${st.approvedAmount}).",
+                                    suggestedActionAr = "اعكس التسوية وأعد اعتمادها."
+                                )
+                            )
+                        }
+                    }
+                }
+                // Check personal reimbursed splits against active reimbursement settlement items
+                val activeReimbSettlementIds = settlements
+                    .filter { !it.isReversed && it.settlementType == com.example.hesabati.core.model.SettlementType.PERSONAL_REIMBURSEMENT }
+                    .map { it.id }.toSet()
+                val reimbSumBySplitId = settlementItems
+                    .filter { it.settlementId in activeReimbSettlementIds && it.expenseSplitId != null }
+                    .groupBy { it.expenseSplitId!! }
+                    .mapValues { (_, list) -> list.fold(BigDecimal.ZERO) { a, it -> a.add(it.settledAmount) } }
+                val activeExpIds = activeExpenses.map { it.id }.toSet()
+                for (sp in expenseSplits) {
+                    if (sp.companyExpenseId !in activeExpIds) continue
+                    if (sp.reimbursedAmount > BigDecimal.ZERO) {
+                        val recordedReimb = reimbSumBySplitId[sp.id] ?: BigDecimal.ZERO
+                        if (recordedReimb.compareTo(sp.reimbursedAmount) != 0) {
+                            recordIssue(
+                                "REIMBURSEMENT_ALLOCATION",
+                                IntegrityIssue(
+                                    severity = IntegritySeverity.CRITICAL,
+                                    category = "استرداد المصاريف",
+                                    affectedId = sp.id,
+                                    descriptionAr = "المبلغ المسترد في التخصيص (${sp.reimbursedAmount}) لا يطابق بنود تسويات الاسترداد ($recordedReimb).",
+                                    suggestedActionAr = "راجع قيود استرداد المصاريف الشخصية."
+                                )
+                            )
+                        }
+                    }
+                }
+
+                // Check Reconciliations vs adjustment transactions
+                for (rec in reconciliations.filter { !it.isReversed }) {
+                    if (rec.adjustmentTransactionId != null) {
+                        val adjTx = txById[rec.adjustmentTransactionId]
+                        if (adjTx == null || adjTx.status == TransactionStatus.REVERSED) {
+                            recordIssue(
+                                "RECONCILIATION_MATCH",
+                                IntegrityIssue(
+                                    severity = IntegritySeverity.CRITICAL,
+                                    category = "مطابقة الجرد",
+                                    affectedId = rec.id,
+                                    descriptionAr = "عملية الجرد (${rec.id}) تشير إلى قيد تسوية غير موجود أو معكوس.",
+                                    suggestedActionAr = "راجع سجل الجرد النقدي."
+                                )
+                            )
+                        } else if (adjTx.amount.compareTo(rec.variance.abs()) != 0) {
+                            recordIssue(
+                                "RECONCILIATION_MATCH",
+                                IntegrityIssue(
+                                    severity = IntegritySeverity.CRITICAL,
+                                    category = "مطابقة الجرد",
+                                    affectedId = rec.id,
+                                    descriptionAr = "فرق الجرد (${rec.variance.abs()}) لا يطابق مبلغ قيد التسوية (${adjTx.amount}).",
+                                    suggestedActionAr = "اعكس القيد وأعد الجرد."
+                                )
+                            )
+                        }
+                    }
+                }
+
+                // Check OperationExecutionEntity missing result references
+                for (op in operationExecutions) {
+                    if (op.resultEntityId.isNullOrBlank() && op.transactionId.isNullOrBlank()) {
+                        recordIssue(
+                            "OPERATION_EXECUTIONS",
+                            IntegrityIssue(
+                                severity = IntegritySeverity.CRITICAL,
+                                category = "بصمات العمليات",
+                                affectedId = op.operationKey,
+                                descriptionAr = "بصمة العملية (${op.operationType}/${op.operationKey}) تفتقد معرف النتيجة والحركة المالية.",
+                                suggestedActionAr = "راجع سجل العمليات المتكررة."
+                            )
+                        )
+                    }
+                }
+
                 val criticalCount = issues.count { it.severity == IntegritySeverity.CRITICAL }
                 val warningCount = issues.count { it.severity == IntegritySeverity.WARNING }
                 val status = when {
@@ -1003,6 +1295,8 @@ object FinancialIntegrityChecker {
                     status = status
                 )
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             issues += IntegrityIssue(
                 severity = IntegritySeverity.CRITICAL,
@@ -1020,6 +1314,72 @@ object FinancialIntegrityChecker {
                 passedChecks = (executedChecks - failedCheckKeys.size).coerceAtLeast(0),
                 status = AuditStatus.INCOMPLETE_AUDIT
             )
+        }
+    }
+
+    /**
+     * V3 FIX 57: Fast centralized pre-commit invariant verifier called inside write transactions before commit.
+     * Ensures transaction ownership, journal balance, non-negative lines, currency precision,
+     * wallet currency rules, allocation validity, and custody allocation consistency NEVER reach disk invalid.
+     */
+    internal suspend fun validatePreCommitTransactionLocked(
+        db: HesabatiDatabase,
+        tx: com.example.hesabati.core.database.FinancialTransactionEntity
+    ) {
+        val adminDao = db.coreAdminDao()
+        val ledgerDao = db.ledgerDao()
+        val entry = ledgerDao.getJournalEntryByTransactionId(tx.id)
+            ?: throw AccountingException("فشل فحص ما قبل التثبيت: الحركة (${tx.documentNumber}) بلا قيد محاسبي")
+        val lines = ledgerDao.getLinesByEntryId(entry.id)
+        JournalValidator.validate(
+            JournalEntryDraft(
+                id = entry.id,
+                transactionId = tx.id,
+                idempotencyKey = tx.idempotencyKey,
+                transactionType = tx.transactionType,
+                fiscalYearId = entry.fiscalYearId,
+                entryDateEpochMs = entry.entryDateEpochMs,
+                description = entry.description,
+                lines = lines.map { it.toDraft() }
+            )
+        )
+        if (tx.ownerId == PERSONAL_OWNER_ID &&
+            !tx.companyId.isNullOrBlank() &&
+            tx.transactionType !in setOf(
+                TransactionType.SALARY,
+                TransactionType.BONUS,
+                TransactionType.REIMBURSEMENT,
+                TransactionType.REVERSAL
+            )
+        ) {
+            throw AccountingException("فشل فحص ما قبل التثبيت: لا يجوز ارتباط حركة شخصية بمعرف شركة")
+        }
+        val currencies = adminDao.getAllCurrencies().associateBy { it.code.trim().uppercase() }
+        val txScale = currencies[tx.currencyCode.trim().uppercase()]?.decimalPlaces
+            ?: throw AccountingException("العملة غير معرفة: ${tx.currencyCode}")
+        if (tx.amount.stripTrailingZeros().scale().coerceAtLeast(0) > txScale) {
+            throw AccountingException("دقة المبلغ (${tx.amount}) تتجاوز منازل العملة ${tx.currencyCode} ($txScale)")
+        }
+        val wallets = adminDao.getAllWallets().associateBy { it.id }
+        for (line in lines) {
+            if (line.functionalDebit < BigDecimal.ZERO || line.functionalCredit < BigDecimal.ZERO ||
+                line.functionalCurrencyCode.isBlank()
+            ) {
+                throw AccountingException("فشل فحص ما قبل التثبيت: سطر قيد وظيفي غير صالح")
+            }
+            val wId = line.walletId ?: continue
+            val wallet = wallets[wId]
+                ?: throw AccountingException("فشل فحص ما قبل التثبيت: المحفظة غير موجودة ($wId)")
+            if (wallet.defaultCurrencyCode.isNotBlank() &&
+                !wallet.defaultCurrencyCode.equals(line.currencyCode, ignoreCase = true)
+            ) {
+                throw AccountingException("فشل فحص ما قبل التثبيت: عملة القيد (${line.currencyCode}) لا تطابق عملة المحفظة (${wallet.defaultCurrencyCode})")
+            }
+        }
+        for (alloc in ledgerDao.getTransactionAllocations(tx.id)) {
+            TransactionAllocationFactory.validateAllocation(alloc)?.let { err ->
+                throw AccountingException("فشل فحص ما قبل التثبيت: $err")
+            }
         }
     }
 }

@@ -574,13 +574,28 @@ class BackupEngine(
     }
 
     /**
-     * Verifies an encrypted backup archive end-to-end (decryption, GCM tag, manifest, checksums, Room open, PRAGMA integrity_check)
-     * without touching the live database. Used by Year Closing (FIX 32) under the already-held lock.
+     * Strongly-typed proof that a backup archive passed full decryption, GCM tag verification,
+     * manifest/checksum checks, and Room + SQLite integrity verification (V3 FIX 23).
+     */
+    data class VerifiedBackup(
+        val history: BackupHistoryEntity,
+        val formatVersion: Int,
+        val schemaVersion: Int,
+        val dbChecksumSha256: String,
+        val verifiedAtEpochMs: Long = System.currentTimeMillis()
+    )
+
+    /**
+     * Verifies an encrypted backup archive end-to-end (decryption, GCM tag, manifest, checksums, Room open,
+     * PRAGMA integrity_check, PRAGMA foreign_key_check) without touching the live database.
+     * Used by Year Closing (FIX 23 / 32) under the already-held maintenance lock.
      */
     internal suspend fun verifyBackupArchiveLocked(
         backupFile: File,
-        recoveryPassphrase: String
-    ) = withContext(Dispatchers.IO) {
+        recoveryPassphrase: String,
+        history: BackupHistoryEntity? = null,
+        expectedLiveDbChecksum: String? = null
+    ): VerifiedBackup = withContext(Dispatchers.IO) {
         if (!backupFile.exists() || backupFile.length() == 0L) {
             throw BackupException("ملف النسخة الاحتياطية غير موجود للتحقق")
         }
@@ -597,8 +612,26 @@ class BackupEngine(
             val extracted = extractZipFileSafely(tempZip, tempExtractDir)
             val parsed = parseAndVerifyExtractedBackup(decrypted.formatVersion, extracted)
             embeddedKey = parsed.embeddedKeyBytes
+            if (!expectedLiveDbChecksum.isNullOrBlank() &&
+                !parsed.manifest.dbChecksumSha256.equals(expectedLiveDbChecksum, ignoreCase = true)
+            ) {
+                throw BackupException("النسخة الاحتياطية لا تطابق الحالة الحالية لقاعدة البيانات")
+            }
             val keyToValidate = embeddedKey ?: securityManager?.getExistingDatabasePassphraseOrNull()
             validateStagedDatabase(parsed.dbFile, keyToValidate, parsed.manifest.isPlainTestDb)
+            VerifiedBackup(
+                history = history ?: BackupHistoryEntity(
+                    fileName = backupFile.name,
+                    filePath = backupFile.absolutePath,
+                    sizeBytes = backupFile.length(),
+                    checksumSha256 = BackupCrypto.sha256Hex(backupFile),
+                    tier = parsed.manifest.tier,
+                    destination = "LOCAL"
+                ),
+                formatVersion = decrypted.formatVersion,
+                schemaVersion = parsed.manifest.schemaVersion,
+                dbChecksumSha256 = parsed.manifest.dbChecksumSha256
+            )
         } finally {
             embeddedKey?.fill(0)
             secureDeleteTempFile(tempZip)
@@ -609,7 +642,6 @@ class BackupEngine(
     /**
      * Exports an encrypted backup file to a SAF folder Tree URI (`OpenDocumentTree`), creating a brand-new unique
      * file per backup instead of overwriting a single file (FIX 16), and verifying the written document (FIX 17).
-     * Falls back cleanly if a single-document URI was selected by the user manually.
      */
     suspend fun exportBackupToTreeUri(
         backupFile: File,
@@ -662,7 +694,6 @@ class BackupEngine(
                 throw BackupException("لم يكتمل كتابة ملف النسخة الاحتياطية بالكامل ($totalWritten / ${backupFile.length()})")
             }
 
-            // Verify created SAF document metadata when supported by the provider (FIX 17)
             val verifiedSize = querySafDocumentSize(targetDocUri)
             if (verifiedSize != null && verifiedSize != backupFile.length()) {
                 throw BackupException("حجم الملف المُصدّر عبر المزود ($verifiedSize) لا يطابق حجم النسخة المحلية (${backupFile.length()})")
@@ -672,9 +703,6 @@ class BackupEngine(
         }
     }
 
-    /**
-     * Backward-compatible manual single-file SAF export.
-     */
     suspend fun exportBackupToUri(backupFile: File, targetUri: Uri): Result<Long> = withContext(Dispatchers.IO) {
         runCatching {
             exportBackupToTreeUri(backupFile, targetUri, backupFile.name).getOrThrow()
@@ -682,9 +710,6 @@ class BackupEngine(
         }
     }
 
-    /**
-     * Reads an encrypted backup safely from a Content Uri via streaming temp file (never full RAM buffer) before restoring.
-     */
     suspend fun restoreFromUri(
         sourceUri: Uri,
         recoveryPassphrase: String
@@ -703,9 +728,6 @@ class BackupEngine(
         }
     }
 
-    /**
-     * Backward-compatible ByteArray restore entry point delegating to streaming file pipeline.
-     */
     suspend fun restoreFromEncryptedBytes(
         encryptedBytes: ByteArray,
         recoveryPassphrase: String,
@@ -727,7 +749,7 @@ class BackupEngine(
     }
 
     /**
-     * Crash-Safe, Streaming, Atomic Restore Pipeline (FIX 09, 10, 11, 14, 15).
+     * Crash-Safe, Streaming, Atomic Restore Pipeline (V3 FIX 03, 04, 05, 06, 07).
      */
     suspend fun restoreFromEncryptedFile(
         encryptedFile: File,
@@ -794,9 +816,13 @@ class BackupEngine(
         val dbDir = liveDbFile.parentFile ?: context.filesDir
         dbDir.mkdirs()
 
-        // Same-filesystem staging & rollback files (FIX 10)
+        // Same-filesystem staging & rollback files + versioned attachments & preferences snapshots (V3 FIX 04)
         val sameFsStagingFile = File(dbDir, ".hesabati_staging_${opId}.db")
         val rollbackFile = File(dbDir, ".hesabati_rollback_${opId}.db")
+        val attStagingDir = File(context.filesDir, ".attachments_staging_${opId}")
+        val attRollbackDir = File(context.filesDir, ".attachments_rollback_${opId}")
+        val prevPrefsFile = File(context.filesDir, ".prefs_rollback_${opId}.json")
+        val newPrefsFile = File(context.filesDir, ".prefs_staging_${opId}.json")
         val coordinator = recoveryCoordinator
 
         val previousKey: ByteArray? = securityManager?.let {
@@ -816,65 +842,107 @@ class BackupEngine(
             liveDatabasePath = liveDbFile.absolutePath,
             stagingDatabasePath = sameFsStagingFile.absolutePath,
             rollbackDatabasePath = rollbackFile.absolutePath,
-            wrappedPreviousKeyReference = null,
-            wrappedNewKeyReference = null,
+            wrappedPreviousKeyReference = wrappedPrevKeyRef,
+            wrappedNewKeyReference = wrappedNewKeyRef,
             databaseChecksum = parsed.manifest.dbChecksumSha256,
+            attachmentsLiveDirPath = attachmentsDir.absolutePath,
+            attachmentsStagingDirPath = attStagingDir.absolutePath,
+            attachmentsRollbackDirPath = attRollbackDir.absolutePath,
+            previousPreferencesPath = prevPrefsFile.absolutePath,
+            newPreferencesPath = if (parsed.preferencesSnapshot != null) newPrefsFile.absolutePath else null,
+            hadOriginalDatabase = liveDbFile.exists() && liveDbFile.length() > 0L,
             createdAtEpochMs = System.currentTimeMillis(),
             isPlainTestDb = parsed.manifest.isPlainTestDb || isRobolectric()
         )
 
+        // Track exact failure boundary (V3 FIX 03)
+        var failureCategory = RestoreFailureCategory.FailureBeforeDatabaseClose
+        var candidateDb: HesabatiDatabase? = null
+
         try {
-            // Prepare same-filesystem staging DB with fsync
+            // Prepare same-filesystem staging DB + versioned staging attachments + preferences snapshots BEFORE closing live DB
             if (coordinator != null) {
                 coordinator.copyWithSync(parsed.dbFile, sameFsStagingFile)
+                val attStageHash = stageAttachmentsIntoVersionedDir(parsed.extractedAttachments, attStagingDir, coordinator)
+                val prevPrefsHash = securityManager?.exportFinancialPreferences()?.let { snap ->
+                    coordinator.writeTextAtomicallyVerified(prevPrefsFile, json.encodeToString(snap))
+                }
+                val newPrefsHash = parsed.preferencesSnapshot?.let { snap ->
+                    coordinator.writeTextAtomicallyVerified(newPrefsFile, json.encodeToString(snap))
+                }
+                journal = journal.copy(
+                    attachmentsChecksum = attStageHash,
+                    previousPreferencesChecksum = prevPrefsHash,
+                    newPreferencesChecksum = newPrefsHash
+                )
                 coordinator.writeJournalAtomically(journal)
             } else {
                 parsed.dbFile.copyTo(sameFsStagingFile, overwrite = true)
+                stageAttachmentsIntoVersionedDir(parsed.extractedAttachments, attStagingDir, null)
             }
 
-            // Flush WAL cleanly before capturing rollback copy
+            if (failureInjectionPoint == RestoreFailureInjectionPoint.BEFORE_CHECKPOINT) {
+                throw BackupException("INJECTED_FAILURE: BEFORE_CHECKPOINT")
+            }
+
+            // Flush WAL cleanly BEFORE closing DB (V3 FIX 03: failure here MUST NOT delete WAL/SHM or invoke rollback!)
+            if (failureInjectionPoint == RestoreFailureInjectionPoint.DURING_CHECKPOINT_FAILURE) {
+                throw BackupException("تعذر إتمام WAL Checkpoint قبل حفظ نسخة التراجع — قاعدة البيانات مشغولة (INJECTED)")
+            }
             var ckpt = currentDb.checkpointWal()
             if (!ckpt.isClean) ckpt = currentDb.checkpointWal()
             if (!ckpt.isClean) {
                 throw BackupException("تعذر إتمام WAL Checkpoint قبل حفظ نسخة التراجع — قاعدة البيانات مشغولة")
             }
 
-            // Close active Room handles BEFORE touching live DB / WAL / SHM files (FIX 10)
-            maintenanceCoordinator?.closeActiveDatabaseLocked() ?: run {
+            // Close active Room handles BEFORE touching live DB / WAL / SHM files
+            failureCategory = RestoreFailureCategory.FailureBeforeSwap
+            maintenanceCoordinator?.closeActiveDatabaseLocked(skipCheckpoint = true) ?: run {
                 if (currentDb.isOpen) currentDb.close()
             }
 
-            // Remove WAL/SHM after Room is closed and WAL is checkpointed
+            // Remove WAL/SHM only AFTER clean checkpoint AND Room close
             File("${liveDbFile.absolutePath}-wal").delete()
             File("${liveDbFile.absolutePath}-shm").delete()
             File("${liveDbFile.absolutePath}-journal").delete()
 
-            // Save rollback DB on same filesystem
-            if (liveDbFile.exists()) {
-                if (coordinator != null) {
+            // Save full OLD STATE: rollback DB + rollback attachments + wrapped keys (V3 FIX 04)
+            var rollbackDbHash: String? = null
+            if (liveDbFile.exists() && liveDbFile.length() > 0L) {
+                rollbackDbHash = if (coordinator != null) {
                     coordinator.copyWithSync(liveDbFile, rollbackFile)
                 } else {
                     liveDbFile.copyTo(rollbackFile, overwrite = true)
+                    BackupCrypto.sha256Hex(rollbackFile)
                 }
             }
-            journal = journal.copy(stage = RestoreStage.OLD_DATABASE_SAVED)
-            coordinator?.writeJournalAtomically(journal)
+            if (coordinator != null) {
+                coordinator.copyDirectoryWithSync(attachmentsDir, attRollbackDir)
+            } else if (attachmentsDir.exists()) {
+                attachmentsDir.copyRecursively(attRollbackDir, overwrite = true)
+            }
 
-            // Save Keystore-wrapped previous & new key references in journal (NEVER raw keys!)
             journal = journal.copy(
-                stage = RestoreStage.OLD_KEY_SAVED,
-                wrappedPreviousKeyReference = wrappedPrevKeyRef,
-                wrappedNewKeyReference = wrappedNewKeyRef
+                stage = RestoreStage.OLD_STATE_SAVED,
+                rollbackDatabaseChecksum = rollbackDbHash
             )
             coordinator?.writeJournalAtomically(journal)
 
+            if (failureInjectionPoint == RestoreFailureInjectionPoint.AFTER_OLD_STATE_SAVED_BEFORE_SWAP) {
+                throw BackupException("INJECTED_FAILURE: AFTER_OLD_STATE_SAVED_BEFORE_SWAP")
+            }
+
+            // Record DATABASE_SWAP_PENDING immediately before atomic rename (V3 FIX 04)
+            journal = journal.copy(stage = RestoreStage.DATABASE_SWAP_PENDING)
+            coordinator?.writeJournalAtomically(journal)
+
             // Atomic same-filesystem swap of live DB
+            failureCategory = RestoreFailureCategory.FailureAfterDatabaseSwap
             if (coordinator != null) {
-                coordinator.atomicMoveOrJournaledReplace(sameFsStagingFile, liveDbFile)
+                coordinator.atomicMoveSameFilesystem(sameFsStagingFile, liveDbFile)
             } else {
                 if (!sameFsStagingFile.renameTo(liveDbFile)) {
-                    sameFsStagingFile.copyTo(liveDbFile, overwrite = true)
-                    sameFsStagingFile.delete()
+                    throw BackupException("فشل الاستبدال الذري لملف قاعدة البيانات")
                 }
             }
             journal = journal.copy(stage = RestoreStage.DATABASE_SWAPPED)
@@ -885,6 +953,7 @@ class BackupEngine(
             }
 
             // Swap Keystore-wrapped SQLCipher DB key
+            failureCategory = RestoreFailureCategory.FailureAfterKeySwap
             if (embeddedKeyBytes != null && securityManager != null) {
                 securityManager.replaceDatabasePassphrase(embeddedKeyBytes)
             }
@@ -895,7 +964,31 @@ class BackupEngine(
                 throw BackupException("INJECTED_FAILURE: AFTER_KEY_SWAP_BEFORE_VERIFY")
             }
 
-            // Reopen database & verify live integrity + core tables (FIX 10 & 11)
+            // Swap versioned attachments directory atomically (V3 FIX 04 — NO copyTo overwrite!)
+            if (failureInjectionPoint == RestoreFailureInjectionPoint.DURING_ATTACHMENTS_SWAP) {
+                throw BackupException("INJECTED_FAILURE: DURING_ATTACHMENTS_SWAP")
+            }
+            if (coordinator != null) {
+                coordinator.swapDirectoryAtomically(attStagingDir, attachmentsDir, attRollbackDir)
+            } else {
+                if (attachmentsDir.exists()) attachmentsDir.deleteRecursively()
+                if (attStagingDir.exists()) attStagingDir.copyRecursively(attachmentsDir, overwrite = true)
+            }
+            journal = journal.copy(stage = RestoreStage.ATTACHMENTS_SWAPPED)
+            coordinator?.writeJournalAtomically(journal)
+
+            // Swap financial preferences atomically (V3 FIX 04 & FIX 07)
+            if (failureInjectionPoint == RestoreFailureInjectionPoint.DURING_PREFERENCES_SWAP) {
+                throw BackupException("INJECTED_FAILURE: DURING_PREFERENCES_SWAP")
+            }
+            parsed.preferencesSnapshot?.let { snapshot ->
+                securityManager?.importFinancialPreferences(snapshot, fullRestore = true)
+            }
+            journal = journal.copy(stage = RestoreStage.PREFERENCES_SWAPPED)
+            coordinator?.writeJournalAtomically(journal)
+
+            // Phase VERIFYING (V3 FIX 05): Open CANDIDATE database WITHOUT publishing generation yet!
+            failureCategory = RestoreFailureCategory.FailureDuringVerification
             journal = journal.copy(stage = RestoreStage.VERIFYING)
             coordinator?.writeJournalAtomically(journal)
 
@@ -903,53 +996,140 @@ class BackupEngine(
                 throw BackupException("INJECTED_FAILURE: DURING_VERIFY_OPEN")
             }
 
-            val reopenedDb = if (maintenanceCoordinator != null) {
-                maintenanceCoordinator.reopenDatabaseLocked()
+            val verificationDb = if (maintenanceCoordinator != null) {
+                maintenanceCoordinator.openCandidateDatabaseLocked().also { candidateDb = it }
             } else {
                 currentDb
             }
-            verifyLiveDatabaseReadable(reopenedDb)
 
-            // Restore Format V3 financial preferences & app-managed attachments (FIX 15)
-            parsed.preferencesSnapshot?.let { snapshot ->
-                securityManager?.importFinancialPreferences(snapshot)
+            // 1. SQLite integrity_check + foreign_key_check + Room core tables
+            verifyLiveDatabaseReadable(verificationDb)
+
+            // 2. Rebind attachment paths inside candidate DB
+            val reboundCount = rebindAttachmentPathsInDb(verificationDb, parsed.extractedAttachments)
+
+            // 3. Run FinancialIntegrityChecker on candidate DB BEFORE publishing (V3 FIX 05)
+            val auditReport = com.example.hesabati.core.accounting.FinancialIntegrityChecker
+                .runFullAuditLocked(verificationDb)
+            val hasHistoricalOnlyConflicts = auditReport.issues.isNotEmpty() && auditReport.issues.all {
+                it.category.contains("LEGACY") || it.category.contains("CONFLICT") || it.category.contains("MIGDUP")
             }
-            val reboundCount = restoreAndRebindAttachments(reopenedDb, parsed.extractedAttachments)
+            if (auditReport.status == com.example.hesabati.core.accounting.FinancialIntegrityChecker.AuditStatus.INCOMPLETE_AUDIT) {
+                throw BackupException("تعذر إتمام فحص السلامة المحاسبية على قاعدة البيانات المستعادة")
+            }
 
-            // ONLY after everything is verified: mark COMMITTED and clean up rollback/journal!
+            // Phase COMMITTED: ONLY now publish verified candidate generation and clean up artifacts (V3 FIX 05 & 06)
+            failureCategory = RestoreFailureCategory.FailureDuringCommit
+            if (failureInjectionPoint == RestoreFailureInjectionPoint.DURING_COMMIT) {
+                throw BackupException("INJECTED_FAILURE: DURING_COMMIT")
+            }
+
+            if (maintenanceCoordinator != null && candidateDb != null) {
+                maintenanceCoordinator.publishVerifiedDatabaseLocked(candidateDb!!)
+                candidateDb = null
+            }
+
             journal = journal.copy(stage = RestoreStage.COMMITTED)
             coordinator?.writeJournalAtomically(journal)
             coordinator?.clearJournalAndArtifacts(journal) ?: run {
                 rollbackFile.delete()
                 sameFsStagingFile.delete()
+                attStagingDir.deleteRecursively()
+                attRollbackDir.deleteRecursively()
+                prevPrefsFile.delete()
+                newPrefsFile.delete()
             }
 
             val incompleteWarning = if (!parsed.manifest.isComplete && parsed.manifest.unrecoverableExternalAttachmentUris.isNotEmpty()) {
                 " تنبيه: توجد ${parsed.manifest.unrecoverableExternalAttachmentUris.size} مرفقات خارجية لم تكن قابلة للاستعادة."
             } else ""
             val attachmentInfo = if (reboundCount > 0) " وتمت استعادة $reboundCount مرفق." else ""
-            return "تم التحقق الكامل من التشفير وChecksum وسلامة قاعدة البيانات واستعادتها بنجاح (${parsed.manifest.dbSizeBytes / 1024} KB).$attachmentInfo$incompleteWarning"
+            val auditNote = when {
+                auditReport.status == com.example.hesabati.core.accounting.FinancialIntegrityChecker.AuditStatus.CRITICAL_ERRORS && hasHistoricalOnlyConflicts ->
+                    " تنبيه: النسخة المستعادة تحتوي تعارضات تاريخية مثبتة (${auditReport.issues.size}) — يرجى مراجعتها من شاشة السلامة المالية."
+                auditReport.status == com.example.hesabati.core.accounting.FinancialIntegrityChecker.AuditStatus.CRITICAL_ERRORS ->
+                    " تنبيه: تم رصد ${auditReport.issues.size} ملاحظات سلامة مالية في النسخة المستعادة — يرجى مراجعة فحص السلامة."
+                auditReport.status == com.example.hesabati.core.accounting.FinancialIntegrityChecker.AuditStatus.HEALTHY_WITH_WARNINGS ->
+                    " ملاحظة: توجد ${auditReport.issues.size} تحذيرات محاسبية للمراجعة."
+                else -> ""
+            }
+            return "تم التحقق الكامل من التشفير وChecksum وسلامة قاعدة البيانات واستعادتها بنجاح (${parsed.manifest.dbSizeBytes / 1024} KB).$attachmentInfo$incompleteWarning$auditNote"
         } catch (originalError: Exception) {
-            // Verified Rollback Sequence (FIX 11)
-            journal = journal.copy(stage = RestoreStage.ROLLING_BACK)
+            // Always close unpublished candidate DB first (V3 FIX 05)
+            maintenanceCoordinator?.closeCandidateDatabaseLocked(candidateDb)
+            candidateDb = null
+
+            // V3 FIX 03: Handle pre-close failures cleanly WITHOUT deleting WAL/SHM or touching nonexistent rollback!
+            if (failureCategory == RestoreFailureCategory.FailureBeforeDatabaseClose) {
+                coordinator?.clearJournalAndArtifacts(journal) ?: run {
+                    sameFsStagingFile.delete()
+                    attStagingDir.deleteRecursively()
+                    prevPrefsFile.delete()
+                    newPrefsFile.delete()
+                }
+                throw BackupException(
+                    "فشلت الاستعادة قبل إغلاق قاعدة البيانات (${originalError.message}). بقيت قاعدة البيانات الأصلية سليمة ومفتوحة دون أي تغيير."
+                )
+            }
+
+            // V3 FIX 03: Failure AFTER close, BEFORE swap — original live DB was NEVER overwritten!
+            if (failureCategory == RestoreFailureCategory.FailureBeforeSwap) {
+                val reopenOriginalResult = runCatching {
+                    val reopened = maintenanceCoordinator?.openCandidateDatabaseLocked()
+                    if (reopened != null) {
+                        verifyLiveDatabaseReadable(reopened)
+                        maintenanceCoordinator.publishVerifiedDatabaseLocked(reopened)
+                    } else {
+                        validateStagedDatabase(liveDbFile, previousKey, journal.isPlainTestDb)
+                    }
+                    coordinator?.clearJournalAndArtifacts(journal) ?: run {
+                        sameFsStagingFile.delete()
+                        rollbackFile.delete()
+                        attStagingDir.deleteRecursively()
+                        attRollbackDir.deleteRecursively()
+                        prevPrefsFile.delete()
+                        newPrefsFile.delete()
+                    }
+                }
+                if (reopenOriginalResult.isSuccess) {
+                    throw BackupException(
+                        "فشلت الاستعادة قبل استبدال الملفات (${originalError.message}) وتمت إعادة فتح قاعدة البيانات الأصلية والتحقق من سلامتها بنجاح."
+                    )
+                }
+                val recoveryReason =
+                    "فشلت الاستعادة قبل الاستبدال وتعذر إعادة فتح القاعدة الأصلية (${reopenOriginalResult.exceptionOrNull()?.message}). تم حفظ ملفات التعافي بأمان."
+                onRecoveryRequired?.invoke(recoveryReason)
+                throw BackupRecoveryRequiredException(recoveryReason)
+            }
+
+            // V3 FIX 03 & 04: Failure AFTER swap — full verified rollback of DB + Key + Attachments + Preferences
+            journal = journal.copy(
+                stage = RestoreStage.ROLLING_BACK,
+                lastFailureCategory = failureCategory
+            )
             runCatching { coordinator?.writeJournalAtomically(journal) }
 
             val rollbackResult = runCatching {
-                // 1. Close any partially reopened DB handle
-                maintenanceCoordinator?.closeActiveDatabaseLocked()
+                maintenanceCoordinator?.closeActiveDatabaseLocked(skipCheckpoint = true)
 
                 if (failureInjectionPoint == RestoreFailureInjectionPoint.DURING_ROLLBACK) {
                     throw BackupException("INJECTED_FAILURE: DURING_ROLLBACK")
                 }
 
-                // 2. Clean WAL/SHM companions of failed live DB
+                // 1. Clean WAL/SHM companions of failed live DB
                 File("${liveDbFile.absolutePath}-wal").delete()
                 File("${liveDbFile.absolutePath}-shm").delete()
                 File("${liveDbFile.absolutePath}-journal").delete()
 
-                // 3. Restore previous DB file from rollback copy
+                // 2. Verify & restore previous DB file from rollback copy
                 if (!rollbackFile.exists() || rollbackFile.length() == 0L) {
                     throw BackupException("ملف نسخة التراجع غير موجود")
+                }
+                if (!journal.rollbackDatabaseChecksum.isNullOrBlank()) {
+                    val actualRollbackHash = BackupCrypto.sha256Hex(rollbackFile)
+                    if (!actualRollbackHash.equals(journal.rollbackDatabaseChecksum, ignoreCase = true)) {
+                        throw BackupException("فشل التحقق من SHA-256 لملف نسخة التراجع")
+                    }
                 }
                 if (coordinator != null) {
                     coordinator.copyWithSync(rollbackFile, liveDbFile)
@@ -957,15 +1137,33 @@ class BackupEngine(
                     rollbackFile.copyTo(liveDbFile, overwrite = true)
                 }
 
-                // 4. Restore previous SQLCipher DB key
+                // 3. Restore previous SQLCipher DB key
                 if (previousKey != null && securityManager != null) {
                     securityManager.replaceDatabasePassphrase(previousKey)
                 }
 
-                // 5. Reopen previous DB & verify integrity + core table read
-                val restoredPrevDb = maintenanceCoordinator?.reopenDatabaseLocked()
-                if (restoredPrevDb != null) {
-                    verifyLiveDatabaseReadable(restoredPrevDb)
+                // 4. Restore previous versioned attachments & financial preferences
+                if (coordinator != null) {
+                    coordinator.restoreDirectoryFromRollback(attRollbackDir, attachmentsDir)
+                } else if (attRollbackDir.exists()) {
+                    if (attachmentsDir.exists()) attachmentsDir.deleteRecursively()
+                    attRollbackDir.copyRecursively(attachmentsDir, overwrite = true)
+                }
+                if (prevPrefsFile.exists() && securityManager != null) {
+                    val prevSnap = json.decodeFromString<FinancialPreferencesSnapshot>(prevPrefsFile.readText(Charsets.UTF_8))
+                    securityManager.importFinancialPreferences(prevSnap, fullRestore = true)
+                }
+
+                // 5. Open previous DB as CANDIDATE, verify integrity + core table reads, ONLY then publish!
+                if (maintenanceCoordinator != null) {
+                    val restoredCandidate = maintenanceCoordinator.openCandidateDatabaseLocked()
+                    try {
+                        verifyLiveDatabaseReadable(restoredCandidate)
+                        maintenanceCoordinator.publishVerifiedDatabaseLocked(restoredCandidate)
+                    } catch (e: Exception) {
+                        maintenanceCoordinator.closeCandidateDatabaseLocked(restoredCandidate)
+                        throw e
+                    }
                 } else {
                     validateStagedDatabase(liveDbFile, previousKey, journal.isPlainTestDb)
                 }
@@ -974,15 +1172,18 @@ class BackupEngine(
                 coordinator?.clearJournalAndArtifacts(journal) ?: run {
                     rollbackFile.delete()
                     sameFsStagingFile.delete()
+                    attStagingDir.deleteRecursively()
+                    attRollbackDir.deleteRecursively()
+                    prevPrefsFile.delete()
+                    newPrefsFile.delete()
                 }
             }
 
             if (rollbackResult.isSuccess) {
                 throw BackupException(
-                    "فشلت الاستعادة (${originalError.message}) وتم التراجع الفعلي والتحقق من سلامة قاعدة البيانات السابقة بنجاح."
+                    "فشلت الاستعادة (${originalError.message}) وتم التراجع الفعلي والتحقق من سلامة قاعدة البيانات والمرفقات والإعدادات السابقة بنجاح."
                 )
             } else {
-                // CRITICAL (FIX 11): Preserve journal & rollback file, NEVER claim success, trigger Recovery Required!
                 val recoveryReason =
                     "فشلت الاستعادة (${originalError.message}) وتعذر إتمام التراجع التلقائي (${rollbackResult.exceptionOrNull()?.message}). تم حفظ ملفات التعافي بأمان — يلزم تنفيذ الاستعادة/التعافي قبل استخدام التطبيق."
                 onRecoveryRequired?.invoke(recoveryReason)
@@ -999,11 +1200,20 @@ class BackupEngine(
             val ok = c.moveToFirst() && c.getString(0).equals("ok", ignoreCase = true)
             if (!ok) throw BackupException("فشل فحص سلامة قاعدة البيانات (PRAGMA integrity_check)")
         }
+        readable.query("PRAGMA foreign_key_check").use { c ->
+            if (c.moveToFirst()) {
+                val table = runCatching { c.getString(0) }.getOrDefault("unknown")
+                throw BackupException("فشل فحص العلاقات المرجعية في قاعدة البيانات (foreign_key_check: $table)")
+            }
+        }
         readable.query("SELECT COUNT(*) FROM financial_transactions").use { c ->
             if (!c.moveToFirst()) throw BackupException("تعذر قراءة جدول الحركات المالية بعد إعادة الفتح")
         }
         readable.query("SELECT COUNT(*) FROM wallets").use { c ->
             if (!c.moveToFirst()) throw BackupException("تعذر قراءة جدول المحافظ بعد إعادة الفتح")
+        }
+        readable.query("SELECT COUNT(*) FROM currencies").use { c ->
+            if (!c.moveToFirst()) throw BackupException("تعذر قراءة جدول العملات بعد إعادة الفتح")
         }
     }
 
@@ -1012,7 +1222,13 @@ class BackupEngine(
         keyBytes: ByteArray?,
         isPlainTestDb: Boolean
     ) {
-        val stagingDb = if (isRobolectric() || isPlainTestDb) {
+        // V3 FIX 07: NEVER allow plain unencrypted SQLite in production builds!
+        if (isPlainTestDb && !isRobolectric()) {
+            throw BackupException("مرفوض أمنياً: لا يُسمح باستعادة قاعدة بيانات غير مشفرة (isPlainTestDb) في نسخة الإنتاج")
+        }
+        val stagingDb = if (isRobolectric() && isPlainTestDb) {
+            HesabatiDatabase.openStagingPlainForTestValidation(context, stagingFile)
+        } else if (isRobolectric()) {
             HesabatiDatabase.openStagingPlainForTestValidation(context, stagingFile)
         } else {
             val key = keyBytes ?: throw BackupException("مفتاح فك تشفير قاعدة البيانات غير متوفر")
@@ -1023,6 +1239,65 @@ class BackupEngine(
         } finally {
             stagingDb.close()
         }
+    }
+
+    private fun stageAttachmentsIntoVersionedDir(
+        extractedAttachments: List<Pair<BackupAttachmentManifestEntry, File>>,
+        stagingDir: File,
+        coordinator: RestoreRecoveryCoordinator?
+    ): String {
+        if (stagingDir.exists()) stagingDir.deleteRecursively()
+        stagingDir.mkdirs()
+        for ((meta, extractedFile) in extractedAttachments) {
+            val safeRel = meta.relativePath.replace("\\", "/").trimStart('/')
+            if (safeRel.contains("..") || safeRel.isBlank()) continue
+            val destFile = File(stagingDir, safeRel)
+            if (coordinator != null) {
+                coordinator.copyWithSync(extractedFile, destFile)
+            } else {
+                destFile.parentFile?.mkdirs()
+                extractedFile.copyTo(destFile, overwrite = true)
+            }
+        }
+        return coordinator?.computeDirectoryChecksum(stagingDir) ?: BackupCrypto.sha256Hex(ByteArray(0))
+    }
+
+    private fun rebindAttachmentPathsInDb(
+        db: HesabatiDatabase,
+        extractedAttachments: List<Pair<BackupAttachmentManifestEntry, File>>
+    ): Int {
+        if (extractedAttachments.isEmpty()) return 0
+        val pathMap = linkedMapOf<String, String>()
+        val destRoot = attachmentsDir
+        for ((meta, _) in extractedAttachments) {
+            val safeRel = meta.relativePath.replace("\\", "/").trimStart('/')
+            if (safeRel.contains("..") || safeRel.isBlank()) continue
+            val destFile = File(destRoot, safeRel)
+            pathMap[meta.originalPath] = destFile.absolutePath
+            pathMap["file://${meta.originalPath}"] = destFile.absolutePath
+        }
+
+        if (pathMap.isNotEmpty()) {
+            val attachmentTables = listOf(
+                "financial_transactions",
+                "advances",
+                "collections",
+                "company_expenses",
+                "gold_lots"
+            )
+            val writable = db.openHelper.writableDatabase
+            pathMap.forEach { (oldPath, newPath) ->
+                if (oldPath != newPath) {
+                    for (table in attachmentTables) {
+                        writable.execSQL(
+                            "UPDATE `$table` SET attachmentUri = ? WHERE attachmentUri = ?",
+                            arrayOf<Any>(newPath, oldPath)
+                        )
+                    }
+                }
+            }
+        }
+        return extractedAttachments.size
     }
 
     private data class CollectedAttachments(
@@ -1055,7 +1330,6 @@ class BackupEngine(
             filesToZip += entry to file
         }
 
-        // 1. Scan app-managed attachments directory
         val rootAttDir = attachmentsDir
         if (rootAttDir.exists()) {
             rootAttDir.walkTopDown().filter { it.isFile }.forEach { f ->
@@ -1064,7 +1338,6 @@ class BackupEngine(
             }
         }
 
-        // 2. Inspect attachmentUri references across all 5 attachment-bearing tables
         val attachmentTables = listOf(
             "financial_transactions",
             "advances",
@@ -1110,49 +1383,7 @@ class BackupEngine(
         return CollectedAttachments(entries, filesToZip, unrecoverable.toList())
     }
 
-    private suspend fun restoreAndRebindAttachments(
-        db: HesabatiDatabase,
-        extractedAttachments: List<Pair<BackupAttachmentManifestEntry, File>>
-    ): Int {
-        if (extractedAttachments.isEmpty()) return 0
-        val pathMap = linkedMapOf<String, String>()
-        val destRoot = attachmentsDir
-        destRoot.mkdirs()
-
-        for ((meta, extractedFile) in extractedAttachments) {
-            val safeRel = meta.relativePath.replace("\\", "/").trimStart('/')
-            if (safeRel.contains("..") || safeRel.isBlank()) continue
-            val destFile = File(destRoot, safeRel)
-            destFile.parentFile?.mkdirs()
-            extractedFile.copyTo(destFile, overwrite = true)
-            pathMap[meta.originalPath] = destFile.absolutePath
-            pathMap["file://${meta.originalPath}"] = destFile.absolutePath
-        }
-
-        if (pathMap.isNotEmpty()) {
-            val attachmentTables = listOf(
-                "financial_transactions",
-                "advances",
-                "collections",
-                "company_expenses",
-                "gold_lots"
-            )
-            val writable = db.openHelper.writableDatabase
-            pathMap.forEach { (oldPath, newPath) ->
-                if (oldPath != newPath) {
-                    for (table in attachmentTables) {
-                        writable.execSQL(
-                            "UPDATE `$table` SET attachmentUri = ? WHERE attachmentUri = ?",
-                            arrayOf<Any>(newPath, oldPath)
-                        )
-                    }
-                }
-            }
-        }
-        return extractedAttachments.size
-    }
-
-    private data class ParsedBackupContent(
+    internal data class ParsedBackupContent(
         val manifest: BackupManifest,
         val dbFile: File,
         val embeddedKeyBytes: ByteArray?,
@@ -1160,7 +1391,7 @@ class BackupEngine(
         val extractedAttachments: List<Pair<BackupAttachmentManifestEntry, File>>
     )
 
-    private fun parseAndVerifyExtractedBackup(
+    internal fun parseAndVerifyExtractedBackup(
         formatVersion: Int,
         extractedFiles: Map<String, File>
     ): ParsedBackupContent {
@@ -1179,6 +1410,20 @@ class BackupEngine(
 
         if (manifest.app != "HESABATI") {
             throw BackupException("ملف النسخة الاحتياطية لا يخص تطبيق حساباتي")
+        }
+        // V3 FIX 07: Verify header Format Version matches Manifest Format Version (allowing legacy V1/V2 manifests that omitted formatVersion)
+        if (formatVersion >= BackupCrypto.FORMAT_VERSION_V3.toInt() && manifest.formatVersion != formatVersion) {
+            throw BackupException("تضارب في إصدار حاوية النسخة الاحتياطية بين الترويسة ($formatVersion) وManifest (${manifest.formatVersion})")
+        }
+        if (formatVersion == BackupCrypto.FORMAT_VERSION_V2.toInt() &&
+            manifest.formatVersion != BackupCrypto.FORMAT_VERSION_V2.toInt() &&
+            manifest.formatVersion != BackupCrypto.FORMAT_VERSION_V3.toInt()
+        ) {
+            throw BackupException("إصدار Manifest (${manifest.formatVersion}) غير متوافق مع ترويسة V2")
+        }
+        // V3 FIX 07: Reject plain unencrypted test DB in production builds!
+        if (manifest.isPlainTestDb && !isRobolectric()) {
+            throw BackupException("مرفوض أمنياً: النسخة الاحتياطية تحتوي قاعدة بيانات اختبار غير مشفرة ولا يمكن استعادتها في نسخة الإنتاج")
         }
         if (manifest.schemaVersion < 1 || manifest.schemaVersion > HesabatiDatabase.SCHEMA_VERSION) {
             throw BackupException(
@@ -1214,14 +1459,19 @@ class BackupEngine(
             null
         }
 
-        val prefsSnapshot: FinancialPreferencesSnapshot? = if (manifest.includesFinancialPreferences && prefsFile != null) {
-            val expectedPrefsHash = manifest.preferencesChecksumSha256
-            if (!expectedPrefsHash.isNullOrBlank() && !expectedPrefsHash.equals(BackupCrypto.sha256Hex(prefsFile), ignoreCase = true)) {
+        // V3 FIX 07: Reject missing preferences file whenever Manifest declares includesFinancialPreferences = true!
+        val prefsSnapshot: FinancialPreferencesSnapshot? = if (manifest.includesFinancialPreferences) {
+            val pFile = prefsFile ?: run {
                 embeddedKeyBytes?.fill(0)
-                throw BackupException("فشل التحقق من سلامة ملف الإعدادات المالية المضمن")
+                throw BackupException("ملف الإعدادات المالية مفقود رغم إعلان Manifest عن وجوده — النسخة ناقصة أو تالفة")
+            }
+            val expectedPrefsHash = manifest.preferencesChecksumSha256
+            if (expectedPrefsHash.isNullOrBlank() || !expectedPrefsHash.equals(BackupCrypto.sha256Hex(pFile), ignoreCase = true)) {
+                embeddedKeyBytes?.fill(0)
+                throw BackupException("فشل التحقق من SHA-256 لملف الإعدادات المالية المضمن")
             }
             runCatching {
-                json.decodeFromString<FinancialPreferencesSnapshot>(prefsFile.readText(Charsets.UTF_8))
+                json.decodeFromString<FinancialPreferencesSnapshot>(pFile.readText(Charsets.UTF_8))
             }.getOrElse {
                 embeddedKeyBytes?.fill(0)
                 throw BackupException("ملف الإعدادات المالية المضمن تالف")
@@ -1232,8 +1482,10 @@ class BackupEngine(
 
         val extractedAttachments = mutableListOf<Pair<BackupAttachmentManifestEntry, File>>()
         for (attMeta in manifest.attachments) {
-            val file = extractedFiles[attMeta.archivePath]
-                ?: throw BackupException("المرفق المضمن مفقود من الأرشيف: ${attMeta.relativePath}")
+            val file = extractedFiles[attMeta.archivePath] ?: run {
+                embeddedKeyBytes?.fill(0)
+                throw BackupException("المرفق المضمن مفقود من الأرشيف: ${attMeta.relativePath}")
+            }
             if (file.length() != attMeta.sizeBytes || !BackupCrypto.sha256Hex(file).equals(attMeta.sha256, ignoreCase = true)) {
                 embeddedKeyBytes?.fill(0)
                 throw BackupException("فشل التحقق من سلامة المرفق المضمن: ${attMeta.relativePath}")
@@ -1250,7 +1502,7 @@ class BackupEngine(
         )
     }
 
-    private fun extractZipFileSafely(zipFile: File, destDir: File): Map<String, File> {
+    internal fun extractZipFileSafely(zipFile: File, destDir: File): Map<String, File> {
         val result = linkedMapOf<String, File>()
         var entryCount = 0
         var totalUncompressed = 0L
@@ -1348,33 +1600,21 @@ class BackupEngine(
         return context.getDatabasePath(HesabatiDatabase.DB_NAME)
     }
 
-    /**
-     * Multi-tier Retention Policy (FIX 18):
-     * - Keeps latest 7 DAILY, 4 WEEKLY, and 12 MONTHLY backups simultaneously via multi-tag classification.
-     * - A single physical file on Sunday or the 1st of the month carries multiple tags (e.g., "DAILY,WEEKLY,MONTHLY")
-     *   so weekly/monthly backups NEVER eliminate the daily backup slot for that date.
-     * - NEVER deletes MANUAL, PRE_CLOSING, CLOUD_PENDING, or the last remaining healthy local backup.
-     * - NEVER removes a BackupHistoryEntity row if deleting the physical file failed.
-     */
     internal suspend fun enforceRetentionPolicy(db: HesabatiDatabase = activeDb()) {
         val all = db.closingReportingDao().getAllBackupHistory()
             .sortedByDescending { it.createdAtEpochMs }
         if (all.isEmpty()) return
 
         val protectedIds = linkedSetOf<String>()
-
-        // Always protect MANUAL, PRE_CLOSING, and pending cloud exports
         all.filter {
             it.tier == "MANUAL" ||
                 it.tier == "PRE_CLOSING" ||
                 it.cloudExportStatus == CLOUD_STATUS_PENDING
         }.forEach { protectedIds += it.id }
 
-        // Always protect at least the most recent existing healthy local backup
         all.firstOrNull { File(it.filePath).exists() && File(it.filePath).length() > 0L }
             ?.let { protectedIds += it.id }
 
-        // Evaluate independent retention quotas per tag (7 DAILY, 4 WEEKLY, 12 MONTHLY)
         val quotas = mapOf("DAILY" to 7, "WEEKLY" to 4, "MONTHLY" to 12)
         for ((tag, maxKeep) in quotas) {
             all.filter { backup ->
@@ -1387,7 +1627,6 @@ class BackupEngine(
             }.take(maxKeep).forEach { protectedIds += it.id }
         }
 
-        // Delete only unprotected automatic backups
         for (candidate in all) {
             if (candidate.id in protectedIds) continue
             val file = File(candidate.filePath)
@@ -1415,6 +1654,355 @@ class BackupEngine(
         const val MAX_ENCRYPTED_BYTES = 250L * 1024 * 1024
         const val MAX_UNCOMPRESSED_BYTES = 300L * 1024 * 1024
         const val MAX_ZIP_ENTRIES = 500
+
+        /**
+         * V3 FIX 02: Standalone Emergency Restore without an active/open Room database!
+         * NEVER uses `createInMemoryForTest()`.
+         * Performs bounded read -> AES-GCM decrypt -> safe ZIP extract -> SQLCipher key check ->
+         * real staged DB open (running migrations + integrity_check + foreign_key_check) -> close ->
+         * rollback backup of existing live file if present -> atomic journaled swap of DB + Key +
+         * Attachments + Financial Preferences -> real live DB verification!
+         */
+        suspend fun restoreWithoutActiveDatabase(
+            context: Context,
+            securityManager: SecurityManager,
+            recoveryCoordinator: RestoreRecoveryCoordinator,
+            encryptedFile: File,
+            recoveryPassphrase: String,
+            targetLiveDbFile: File = context.getDatabasePath(HesabatiDatabase.DB_NAME),
+            failureInjectionPoint: RestoreFailureInjectionPoint? = null
+        ): Result<String> = withContext(Dispatchers.IO) {
+            val isRobo = Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
+            val jsonParser = Json { ignoreUnknownKeys = true; encodeDefaults = true; prettyPrint = true }
+            val opId = UUID.randomUUID().toString().take(8)
+            val privateTmp = File(context.cacheDir, "hesabati_emergency_tmp").apply { mkdirs() }
+            val tempZipFile = File(privateTmp, "emergency_zip_${opId}.zip")
+            val tempExtractDir = File(privateTmp, "emergency_extract_${opId}").apply { mkdirs() }
+            var embeddedKeyBytes: ByteArray? = null
+            var previousKey: ByteArray? = null
+            var keepTempForRecovery = false
+
+            try {
+                runCatching {
+                    // 1. Bounded read + AES-256-GCM decryption & authentication
+                    val decrypted = BackupCrypto.decryptFileWithVersion(
+                        encryptedInFile = encryptedFile,
+                        plainZipOutFile = tempZipFile,
+                        recoveryPassphrase = recoveryPassphrase
+                    )
+
+                    // 2. Bounded safe ZIP extraction (anti-traversal, anti-dup, size budget)
+                    val extracted = linkedMapOf<String, File>()
+                    var entryCount = 0
+                    var totalUncompressed = 0L
+                    val canonicalRoot = tempExtractDir.canonicalPath
+                    ZipInputStream(BufferedInputStream(FileInputStream(tempZipFile), IO_BUFFER_SIZE)).use { zis ->
+                        var entry = zis.nextEntry
+                        while (entry != null) {
+                            entryCount++
+                            if (entryCount > MAX_ZIP_ENTRIES) throw BackupException("ملف النسخة الاحتياطية يحتوي على عدد مريب من الملفات")
+                            val name = entry.name
+                            if (name.contains("..") || name.startsWith("/") || name.startsWith("\\") || name.contains("\\")) {
+                                throw BackupException("مسار ملف غير آمن داخل النسخة الاحتياطية: $name")
+                            }
+                            if (extracted.containsKey(name)) throw BackupException("ملف مكرر داخل النسخة الاحتياطية: $name")
+                            if (!entry.isDirectory) {
+                                val outFile = File(tempExtractDir, name)
+                                if (!outFile.canonicalPath.startsWith(canonicalRoot + File.separator)) {
+                                    throw BackupException("محاولة تخطي المسار داخل النسخة الاحتياطية: $name")
+                                }
+                                outFile.parentFile?.mkdirs()
+                                var entryTotal = 0L
+                                val budget = (MAX_UNCOMPRESSED_BYTES - totalUncompressed).coerceAtLeast(0L)
+                                BufferedOutputStream(FileOutputStream(outFile), IO_BUFFER_SIZE).use { bos ->
+                                    val buf = ByteArray(IO_BUFFER_SIZE)
+                                    while (true) {
+                                        val r = zis.read(buf)
+                                        if (r <= 0) break
+                                        entryTotal += r
+                                        if (entryTotal > budget) throw BackupException("حجم البيانات يتجاوز الحد الآمن المسموح به")
+                                        bos.write(buf, 0, r)
+                                    }
+                                    bos.flush()
+                                }
+                                totalUncompressed += entryTotal
+                                extracted[name] = outFile
+                            }
+                            zis.closeEntry()
+                            entry = zis.nextEntry
+                        }
+                    }
+
+                    // 3. Manifest, formatVersion, production plain-DB guard & mandatory checksums
+                    val manifestFile = extracted[ENTRY_MANIFEST]
+                        ?: throw BackupException("النسخة الاحتياطية لا تحتوي على ملف Manifest صالح")
+                    val stagedDbSource = extracted[ENTRY_DATABASE]
+                        ?: throw BackupException("النسخة الاحتياطية لا تحتوي على ملف قاعدة البيانات")
+                    val manifest = jsonParser.decodeFromString<BackupManifest>(manifestFile.readText(Charsets.UTF_8))
+                    if (manifest.app != "HESABATI") throw BackupException("ملف النسخة الاحتياطية لا يخص تطبيق حساباتي")
+                    if (decrypted.formatVersion >= BackupCrypto.FORMAT_VERSION_V3.toInt() && manifest.formatVersion != decrypted.formatVersion) {
+                        throw BackupException("تضارب إصدار النسخة الاحتياطية بين الترويسة وManifest")
+                    }
+                    if (manifest.isPlainTestDb && !isRobo) {
+                        throw BackupException("مرفوض أمنياً: لا يُسمح باستعادة قاعدة بيانات غير مشفرة في نسخة الإنتاج")
+                    }
+                    if (manifest.schemaVersion < 1 || manifest.schemaVersion > HesabatiDatabase.SCHEMA_VERSION) {
+                        throw BackupException("إصدار قاعدة البيانات (${manifest.schemaVersion}) أحدث من إصدار التطبيق الحالي")
+                    }
+                    if (manifest.dbSizeBytes != stagedDbSource.length() ||
+                        !manifest.dbChecksumSha256.equals(BackupCrypto.sha256Hex(stagedDbSource), ignoreCase = true)
+                    ) {
+                        throw BackupException("فشل التحقق من SHA-256 لقاعدة البيانات داخل النسخة")
+                    }
+
+                    embeddedKeyBytes = if (manifest.includesDatabaseKey) {
+                        val kf = extracted[ENTRY_SQLCIPHER_KEY] ?: throw BackupException("مفتاح التشفير المضمن مفقود")
+                        val key = kf.readBytes()
+                        if (key.size != 32 || manifest.keyChecksumSha256.isNullOrBlank() ||
+                            !manifest.keyChecksumSha256.equals(BackupCrypto.sha256Hex(key), ignoreCase = true)
+                        ) {
+                            key.fill(0)
+                            throw BackupException("فشل التحقق من مفتاح SQLCipher المضمن")
+                        }
+                        key
+                    } else null
+
+                    val prefsSnapshot = if (manifest.includesFinancialPreferences) {
+                        val pf = extracted[ENTRY_FINANCIAL_PREFS]
+                            ?: throw BackupException("ملف الإعدادات المالية مفقود رغم إعلان Manifest عن وجوده")
+                        if (manifest.preferencesChecksumSha256.isNullOrBlank() ||
+                            !manifest.preferencesChecksumSha256.equals(BackupCrypto.sha256Hex(pf), ignoreCase = true)
+                        ) {
+                            throw BackupException("فشل التحقق من SHA-256 لملف الإعدادات المالية")
+                        }
+                        jsonParser.decodeFromString<FinancialPreferencesSnapshot>(pf.readText(Charsets.UTF_8))
+                    } else null
+
+                    val extractedAttachments = mutableListOf<Pair<BackupAttachmentManifestEntry, File>>()
+                    for (att in manifest.attachments) {
+                        val f = extracted[att.archivePath] ?: throw BackupException("المرفق المضمن مفقود: ${att.relativePath}")
+                        if (f.length() != att.sizeBytes || !BackupCrypto.sha256Hex(f).equals(att.sha256, ignoreCase = true)) {
+                            throw BackupException("فشل التحقق من سلامة المرفق: ${att.relativePath}")
+                        }
+                        extractedAttachments += att to f
+                    }
+
+                    // 4. Open REAL staged database (runs Room Migrations + PRAGMA integrity_check + foreign_key_check) & close
+                    val effectiveNewKey = embeddedKeyBytes ?: securityManager.getExistingDatabasePassphraseOrNull()
+                    fun openAndVerifyFile(file: File, keyBytes: ByteArray?, plainFlag: Boolean) {
+                        val db = if (isRobo || plainFlag) {
+                            HesabatiDatabase.openStagingPlainForTestValidation(context, file)
+                        } else {
+                            val k = keyBytes ?: throw BackupException("مفتاح فك تشفير قاعدة البيانات غير متوفر")
+                            HesabatiDatabase.openStagingEncryptedForValidation(context, file, k)
+                        }
+                        try {
+                            val readable = db.openHelper.readableDatabase
+                            readable.query("PRAGMA integrity_check").use { c ->
+                                if (!c.moveToFirst() || !c.getString(0).equals("ok", ignoreCase = true)) {
+                                    throw BackupException("فشل فحص سلامة قاعدة البيانات المرحلية")
+                                }
+                            }
+                            readable.query("PRAGMA foreign_key_check").use { c ->
+                                if (c.moveToFirst()) throw BackupException("فشل فحص العلاقات المرجعية في قاعدة البيانات المرحلية")
+                            }
+                            readable.query("SELECT COUNT(*) FROM financial_transactions").use { c ->
+                                if (!c.moveToFirst()) throw BackupException("تعذر قراءة الحركات المالية من قاعدة البيانات المرحلية")
+                            }
+                            db.checkpointWal()
+                        } finally {
+                            db.close()
+                        }
+                    }
+
+                    openAndVerifyFile(stagedDbSource, effectiveNewKey, manifest.isPlainTestDb)
+
+                    // 5. Journaled atomic swap on same filesystem with NonCancellable protection
+                    withContext(NonCancellable) {
+                        val dbDir = targetLiveDbFile.parentFile ?: context.filesDir
+                        dbDir.mkdirs()
+                        val sameFsStaging = File(dbDir, ".hesabati_emergency_stage_${opId}.db")
+                        val rollbackFile = File(dbDir, ".hesabati_emergency_rollback_${opId}.db")
+                        val attLiveDir = File(context.filesDir, "attachments").apply { mkdirs() }
+                        val attStageDir = File(context.filesDir, ".attachments_emergency_stage_${opId}")
+                        val attRollbackDir = File(context.filesDir, ".attachments_emergency_rollback_${opId}")
+                        val prevPrefsFile = File(context.filesDir, ".prefs_emergency_rollback_${opId}.json")
+                        val newPrefsFile = File(context.filesDir, ".prefs_emergency_stage_${opId}.json")
+
+                        previousKey = runCatching { securityManager.getExistingDatabasePassphraseOrNull() }.getOrNull()
+                        val hadOriginalDb = targetLiveDbFile.exists() && targetLiveDbFile.length() > 0L
+
+                        val stageHash = recoveryCoordinator.copyWithSync(stagedDbSource, sameFsStaging)
+                        val attHash = run {
+                            if (attStageDir.exists()) attStageDir.deleteRecursively()
+                            attStageDir.mkdirs()
+                            for ((meta, file) in extractedAttachments) {
+                                val safeRel = meta.relativePath.replace("\\", "/").trimStart('/')
+                                if (safeRel.contains("..") || safeRel.isBlank()) continue
+                                recoveryCoordinator.copyWithSync(file, File(attStageDir, safeRel))
+                            }
+                            recoveryCoordinator.computeDirectoryChecksum(attStageDir)
+                        }
+                        val prevPrefsHash = runCatching { securityManager.exportFinancialPreferences() }.getOrNull()?.let { snap ->
+                            recoveryCoordinator.writeTextAtomicallyVerified(prevPrefsFile, jsonParser.encodeToString(snap))
+                        }
+                        val newPrefsHash = prefsSnapshot?.let { snap ->
+                            recoveryCoordinator.writeTextAtomicallyVerified(newPrefsFile, jsonParser.encodeToString(snap))
+                        }
+
+                        var journal = RestoreRecoveryJournal(
+                            operationId = opId,
+                            stage = RestoreStage.PREPARED,
+                            liveDatabasePath = targetLiveDbFile.absolutePath,
+                            stagingDatabasePath = sameFsStaging.absolutePath,
+                            rollbackDatabasePath = rollbackFile.absolutePath,
+                            wrappedPreviousKeyReference = previousKey?.let { securityManager.wrapRecoveryKeyMaterial(it) },
+                            wrappedNewKeyReference = embeddedKeyBytes?.let { securityManager.wrapRecoveryKeyMaterial(it) },
+                            databaseChecksum = stageHash,
+                            attachmentsLiveDirPath = attLiveDir.absolutePath,
+                            attachmentsStagingDirPath = attStageDir.absolutePath,
+                            attachmentsRollbackDirPath = attRollbackDir.absolutePath,
+                            attachmentsChecksum = attHash,
+                            previousPreferencesPath = prevPrefsFile.absolutePath,
+                            previousPreferencesChecksum = prevPrefsHash,
+                            newPreferencesPath = if (prefsSnapshot != null) newPrefsFile.absolutePath else null,
+                            newPreferencesChecksum = newPrefsHash,
+                            hadOriginalDatabase = hadOriginalDb,
+                            createdAtEpochMs = System.currentTimeMillis(),
+                            isPlainTestDb = manifest.isPlainTestDb || isRobo
+                        )
+                        recoveryCoordinator.writeJournalAtomically(journal)
+
+                        try {
+                            val rollbackHash = if (hadOriginalDb) {
+                                recoveryCoordinator.copyWithSync(targetLiveDbFile, rollbackFile)
+                            } else null
+                            recoveryCoordinator.copyDirectoryWithSync(attLiveDir, attRollbackDir)
+                            journal = journal.copy(
+                                stage = RestoreStage.OLD_STATE_SAVED,
+                                rollbackDatabaseChecksum = rollbackHash
+                            )
+                            recoveryCoordinator.writeJournalAtomically(journal)
+
+                            // Clean stale companion WAL/SHM before atomic swap
+                            File("${targetLiveDbFile.absolutePath}-wal").delete()
+                            File("${targetLiveDbFile.absolutePath}-shm").delete()
+                            File("${targetLiveDbFile.absolutePath}-journal").delete()
+
+                            journal = journal.copy(stage = RestoreStage.DATABASE_SWAP_PENDING)
+                            recoveryCoordinator.writeJournalAtomically(journal)
+
+                            recoveryCoordinator.atomicMoveSameFilesystem(sameFsStaging, targetLiveDbFile)
+                            journal = journal.copy(stage = RestoreStage.DATABASE_SWAPPED)
+                            recoveryCoordinator.writeJournalAtomically(journal)
+
+                            if (failureInjectionPoint == RestoreFailureInjectionPoint.AFTER_DB_SWAP_BEFORE_KEY_SWAP) {
+                                throw BackupException("INJECTED_FAILURE: AFTER_DB_SWAP_BEFORE_KEY_SWAP")
+                            }
+
+                            if (embeddedKeyBytes != null) {
+                                securityManager.replaceDatabasePassphrase(embeddedKeyBytes!!)
+                            }
+                            journal = journal.copy(stage = RestoreStage.KEY_SWAPPED)
+                            recoveryCoordinator.writeJournalAtomically(journal)
+
+                            recoveryCoordinator.swapDirectoryAtomically(attStageDir, attLiveDir, attRollbackDir)
+                            journal = journal.copy(stage = RestoreStage.ATTACHMENTS_SWAPPED)
+                            recoveryCoordinator.writeJournalAtomically(journal)
+
+                            prefsSnapshot?.let { securityManager.importFinancialPreferences(it, fullRestore = true) }
+                            journal = journal.copy(stage = RestoreStage.PREFERENCES_SWAPPED)
+                            recoveryCoordinator.writeJournalAtomically(journal)
+
+                            journal = journal.copy(stage = RestoreStage.VERIFYING)
+                            recoveryCoordinator.writeJournalAtomically(journal)
+
+                            // Final real-file verification on live target DB
+                            openAndVerifyFile(targetLiveDbFile, effectiveNewKey, manifest.isPlainTestDb)
+
+                            journal = journal.copy(stage = RestoreStage.COMMITTED)
+                            recoveryCoordinator.writeJournalAtomically(journal)
+                            recoveryCoordinator.clearJournalAndArtifacts(journal)
+                        } catch (err: Exception) {
+                            if (hadOriginalDb && rollbackFile.exists()) {
+                                val rbRes = runCatching {
+                                    journal = journal.copy(stage = RestoreStage.ROLLING_BACK)
+                                    recoveryCoordinator.writeJournalAtomically(journal)
+                                    File("${targetLiveDbFile.absolutePath}-wal").delete()
+                                    File("${targetLiveDbFile.absolutePath}-shm").delete()
+                                    File("${targetLiveDbFile.absolutePath}-journal").delete()
+                                    recoveryCoordinator.copyWithSync(rollbackFile, targetLiveDbFile)
+                                    previousKey?.let { securityManager.replaceDatabasePassphrase(it) }
+                                    recoveryCoordinator.restoreDirectoryFromRollback(attRollbackDir, attLiveDir)
+                                    if (prevPrefsFile.exists()) {
+                                        val prevSnap = jsonParser.decodeFromString<FinancialPreferencesSnapshot>(prevPrefsFile.readText(Charsets.UTF_8))
+                                        securityManager.importFinancialPreferences(prevSnap, fullRestore = true)
+                                    }
+                                    recoveryCoordinator.clearJournalAndArtifacts(journal)
+                                }
+                                if (rbRes.isFailure) {
+                                    keepTempForRecovery = true
+                                }
+                            } else {
+                                // V3 FIX 02: No valid original DB to roll back to — preserve recovery files & NEVER create empty DB!
+                                keepTempForRecovery = true
+                            }
+                            throw err
+                        }
+                    }
+
+                    "تمت الاستعادة الطارئة والتحقق الكامل من قاعدة البيانات بنجاح (${manifest.dbSizeBytes / 1024} KB)."
+                }
+            } finally {
+                embeddedKeyBytes?.fill(0)
+                previousKey?.fill(0)
+                if (!keepTempForRecovery) {
+                    runCatching { tempZipFile.delete() }
+                    runCatching { tempExtractDir.deleteRecursively() }
+                }
+            }
+        }
+
+        suspend fun restoreWithoutActiveDatabaseFromUri(
+            context: Context,
+            securityManager: SecurityManager,
+            recoveryCoordinator: RestoreRecoveryCoordinator,
+            sourceUri: Uri,
+            recoveryPassphrase: String
+        ): Result<String> = withContext(Dispatchers.IO) {
+            val opId = UUID.randomUUID().toString().take(8)
+            val tmpDir = File(context.cacheDir, "hesabati_emergency_tmp").apply { mkdirs() }
+            val tempEncrypted = File(tmpDir, "emergency_in_${opId}.hesabati-backup")
+            try {
+                runCatching {
+                    context.contentResolver.openInputStream(sourceUri)?.use { ins ->
+                        var total = 0L
+                        BufferedOutputStream(FileOutputStream(tempEncrypted), IO_BUFFER_SIZE).use { bos ->
+                            val buf = ByteArray(IO_BUFFER_SIZE)
+                            while (true) {
+                                val r = ins.read(buf)
+                                if (r <= 0) break
+                                total += r
+                                if (total > MAX_ENCRYPTED_BYTES) {
+                                    throw BackupException("حجم ملف النسخة الاحتياطية يتجاوز الحد المسموح (${MAX_ENCRYPTED_BYTES / (1024 * 1024)}MB)")
+                                }
+                                bos.write(buf, 0, r)
+                            }
+                            bos.flush()
+                        }
+                    } ?: throw BackupException("تعذر قراءة ملف النسخة الاحتياطية من المصدر المحدد")
+                    restoreWithoutActiveDatabase(
+                        context = context,
+                        securityManager = securityManager,
+                        recoveryCoordinator = recoveryCoordinator,
+                        encryptedFile = tempEncrypted,
+                        recoveryPassphrase = recoveryPassphrase
+                    ).getOrThrow()
+                }
+            } finally {
+                runCatching { tempEncrypted.delete() }
+            }
+        }
 
         fun buildUniqueCloudBackupFileName(date: LocalDate = LocalDate.now()): String {
             val uid = UUID.randomUUID().toString().replace("-", "").take(8)
@@ -1447,13 +2035,10 @@ class BackupEngine(
 class BackupPermissionRevokedException(message: String) : BackupException(message)
 
 /**
- * Real Scheduled Daily Backup Worker (FIX 16, 17, 18):
- * - Honors `dailyBackupEnabled` preference.
- * - Retries pending cloud exports using existing local files & original BackupHistoryEntity IDs (never creates duplicates).
- * - Uses multi-tier retention tags (`DAILY,WEEKLY,MONTHLY`) so weekly/monthly never removes the daily slot.
- * - Creates a unique file inside the SAF `OpenDocumentTree` folder and verifies document size.
- * - Records honest `LOCAL_ONLY`, `CLOUD_PENDING`, `CLOUD_EXPORTED`, or `CLOUD_FAILED` status.
- * - Handles revoked SAF URI permission gracefully by prompting re-selection.
+ * Real Scheduled Daily Backup Worker (V3 FIX 56):
+ * - Coordinates EVERY database read/write with `DatabaseMaintenanceCoordinator` and active generation checks.
+ * - NEVER retains a stale DAO reference across a restore generation boundary.
+ * - Releases the maintenance lock during external SAF uploads, then re-verifies the DB generation before updating BackupHistory.
  */
 class DailyBackupWorker(
     appContext: Context,
@@ -1462,24 +2047,29 @@ class DailyBackupWorker(
 
     override suspend fun doWork(): Result {
         val app = applicationContext as? HesabatiApplication ?: return Result.failure()
-        if (app.recoveryErrorState.value != null) {
-            return Result.failure()
+        if (!app.isDatabaseReady || app.recoveryErrorState.value != null) {
+            return Result.retry()
         }
-        val prefs = app.securityManager.preferencesFlow.first()
+        val coordinator = app.getMaintenanceCoordinatorOrNull() ?: return Result.retry()
+        val engine = app.getBackupEngineOrNull() ?: return Result.retry()
+
+        val prefs = app.securityManager.backupPreferencesFlow.first()
         if (!prefs.dailyBackupEnabled) {
             return Result.success()
         }
         val autoPassphrase = app.securityManager.getAutoBackupPassphraseOrNull()
         if (autoPassphrase.isNullOrBlank()) {
             runCatching {
-                app.database.coreAdminDao().insertAuditLog(
-                    AuditLogEntity(
-                        action = "AUTO_BACKUP_SKIPPED",
-                        entityType = "BACKUP",
-                        entityId = "DAILY_WORKER",
-                        summary = "لم يُنفّذ النسخ الاحتياطي التلقائي لعدم إعداد مفتاح الاستعادة التلقائي"
+                coordinator.withExclusiveMaintenanceAndGeneration { db, _ ->
+                    db.coreAdminDao().insertAuditLog(
+                        AuditLogEntity(
+                            action = "AUTO_BACKUP_SKIPPED",
+                            entityType = "BACKUP",
+                            entityId = "DAILY_WORKER",
+                            summary = "لم يُنفّذ النسخ الاحتياطي التلقائي لعدم إعداد مفتاح الاستعادة التلقائي"
+                        )
                     )
-                )
+                }
             }
             return Result.failure()
         }
@@ -1487,107 +2077,135 @@ class DailyBackupWorker(
         val today = LocalDate.now()
         val (primaryTier, retentionTags) = BackupEngine.computeRetentionTagsForDate(today)
         val safUriStr = app.securityManager.getBackupSafUri()
-        val closingDao = app.database.closingReportingDao()
 
         return try {
-            // 1. Check if today's automatic local backup already exists (prevents duplicates during cloud retry!)
-            val startOfTodayMs = today.atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
-            val existingTodayAuto = closingDao.getAllBackupHistory().firstOrNull {
-                it.createdAtEpochMs >= startOfTodayMs &&
-                    it.tier in setOf("DAILY", "WEEKLY", "MONTHLY") &&
-                    File(it.filePath).exists() &&
-                    File(it.filePath).length() > 0L
-            }
+            // 1. Inside Maintenance Lock: inspect today's history, create local backup if needed, collect pending cloud items, and capture DB generation!
+            val (capturedGeneration, pendingItems) = coordinator.withExclusiveMaintenanceAndGeneration { db, gen ->
+                val closingDao = db.closingReportingDao()
+                val startOfTodayMs = today.atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+                val existingTodayAuto = closingDao.getAllBackupHistory().firstOrNull {
+                    it.createdAtEpochMs >= startOfTodayMs &&
+                        it.tier in setOf("DAILY", "WEEKLY", "MONTHLY") &&
+                        File(it.filePath).exists() &&
+                        File(it.filePath).length() > 0L
+                }
 
-            val todayBackup = existingTodayAuto ?: app.backupEngine.createLocalBackup(
-                recoveryPassphrase = autoPassphrase,
-                tier = primaryTier,
-                retentionTags = retentionTags
-            )
-
-            // If SAF folder is configured, mark today's newly created backup as CLOUD_PENDING until export verifies
-            if (!safUriStr.isNullOrBlank() && todayBackup.cloudExportStatus == BackupEngine.CLOUD_STATUS_LOCAL_ONLY) {
-                closingDao.updateBackupHistory(
-                    todayBackup.copy(
-                        cloudExportStatus = BackupEngine.CLOUD_STATUS_PENDING,
-                        cloudLastError = null
-                    )
+                val todayBackup = existingTodayAuto ?: engine.createLocalBackupLocked(
+                    db = db,
+                    recoveryPassphrase = autoPassphrase,
+                    tier = primaryTier,
+                    retentionTags = retentionTags
                 )
+
+                if (!safUriStr.isNullOrBlank() && todayBackup.cloudExportStatus == BackupEngine.CLOUD_STATUS_LOCAL_ONLY) {
+                    closingDao.updateBackupHistory(
+                        todayBackup.copy(
+                            cloudExportStatus = BackupEngine.CLOUD_STATUS_PENDING,
+                            cloudLastError = null
+                        )
+                    )
+                }
+
+                val pending = if (!safUriStr.isNullOrBlank()) closingDao.getPendingCloudBackups() else emptyList()
+                gen to pending
             }
 
-            // 2. Export all pending / failed cloud backups using their existing local files & original IDs (FIX 17)
-            if (!safUriStr.isNullOrBlank()) {
+            // 2. Outside Maintenance Lock: perform potentially slow SAF/cloud upload while local file stays protected via CLOUD_PENDING
+            if (!safUriStr.isNullOrBlank() && pendingItems.isNotEmpty()) {
                 val treeUri = Uri.parse(safUriStr)
-                val pending = closingDao.getPendingCloudBackups()
                 var anyTransientCloudError = false
-                for (item in pending) {
+
+                for (item in pendingItems) {
+                    // Abort cleanly if DB was replaced while we were uploading! (V3 FIX 56)
+                    if (coordinator.currentGeneration() != capturedGeneration) {
+                        return Result.retry()
+                    }
+
                     val localFile = File(item.filePath)
                     if (!localFile.exists() || localFile.length() == 0L) {
-                        closingDao.updateBackupHistory(
-                            item.copy(
-                                cloudExportStatus = BackupEngine.CLOUD_STATUS_FAILED,
-                                cloudLastError = "الملف المحلي للنسخة غير موجود لإعادة الرفع"
-                            )
-                        )
+                        runCatching {
+                            coordinator.withExclusiveMaintenanceForGeneration(capturedGeneration) { db ->
+                                db.closingReportingDao().updateBackupHistory(
+                                    item.copy(
+                                        cloudExportStatus = BackupEngine.CLOUD_STATUS_FAILED,
+                                        cloudLastError = "الملف المحلي للنسخة غير موجود لإعادة الرفع"
+                                    )
+                                )
+                            }
+                        }
                         continue
                     }
 
-                    val exportRes = app.backupEngine.exportBackupToTreeUri(
+                    val exportRes = engine.exportBackupToTreeUri(
                         backupFile = localFile,
                         treeOrDocUri = treeUri,
                         uniqueFileName = BackupEngine.buildUniqueCloudBackupFileName(today)
                     )
-                    if (exportRes.isSuccess) {
-                        val exportedUri = exportRes.getOrThrow()
-                        closingDao.updateBackupHistory(
-                            item.copy(
-                                destination = "LOCAL+SAF",
-                                cloudExportStatus = BackupEngine.CLOUD_STATUS_EXPORTED,
-                                cloudTargetUri = exportedUri,
-                                cloudLastError = null
-                            )
-                        )
-                        app.securityManager.setBackupSafLastError(null)
-                    } else {
-                        val err = exportRes.exceptionOrNull()
-                        val msg = err?.message ?: "فشل التصدير إلى المجلد السحابي (SAF)"
-                        if (err is BackupPermissionRevokedException) {
-                            closingDao.updateBackupHistory(
-                                item.copy(
-                                    cloudExportStatus = BackupEngine.CLOUD_STATUS_FAILED,
-                                    cloudLastError = msg
-                                )
-                            )
-                            app.securityManager.setBackupSafLastError(msg)
-                            app.database.coreAdminDao().insertAuditLog(
-                                AuditLogEntity(
-                                    action = "AUTO_BACKUP_SAF_PERMISSION_REVOKED",
-                                    entityType = "BACKUP",
-                                    entityId = item.id,
-                                    summary = msg
-                                )
-                            )
-                            // Permanent until user re-grants folder permission
-                            return Result.failure()
+
+                    // Re-acquire Maintenance Lock & verify generation BEFORE writing result back to DB!
+                    try {
+                        if (exportRes.isSuccess) {
+                            val exportedUri = exportRes.getOrThrow()
+                            coordinator.withExclusiveMaintenanceForGeneration(capturedGeneration) { db ->
+                                val current = db.closingReportingDao().getAllBackupHistory().firstOrNull { it.id == item.id }
+                                if (current != null) {
+                                    db.closingReportingDao().updateBackupHistory(
+                                        current.copy(
+                                            destination = "LOCAL+SAF",
+                                            cloudExportStatus = BackupEngine.CLOUD_STATUS_EXPORTED,
+                                            cloudTargetUri = exportedUri,
+                                            cloudLastError = null
+                                        )
+                                    )
+                                }
+                            }
+                            app.securityManager.setBackupSafLastError(null)
                         } else {
-                            // Transient failure: keep CLOUD_PENDING for retry without recreating local backup
-                            closingDao.updateBackupHistory(
-                                item.copy(
-                                    cloudExportStatus = BackupEngine.CLOUD_STATUS_PENDING,
-                                    cloudLastError = msg
-                                )
-                            )
-                            app.securityManager.setBackupSafLastError(msg)
-                            app.database.coreAdminDao().insertAuditLog(
-                                AuditLogEntity(
-                                    action = "AUTO_BACKUP_SAF_PENDING_RETRY",
-                                    entityType = "BACKUP",
-                                    entityId = item.id,
-                                    summary = "تم حفظ النسخة المحلية وسيتم إعادة محاولة التصدير الخارجي: $msg"
-                                )
-                            )
-                            anyTransientCloudError = true
+                            val err = exportRes.exceptionOrNull()
+                            val msg = err?.message ?: "فشل التصدير إلى المجلد السحابي (SAF)"
+                            if (err is BackupPermissionRevokedException) {
+                                coordinator.withExclusiveMaintenanceForGeneration(capturedGeneration) { db ->
+                                    db.closingReportingDao().updateBackupHistory(
+                                        item.copy(
+                                            cloudExportStatus = BackupEngine.CLOUD_STATUS_FAILED,
+                                            cloudLastError = msg
+                                        )
+                                    )
+                                    db.coreAdminDao().insertAuditLog(
+                                        AuditLogEntity(
+                                            action = "AUTO_BACKUP_SAF_PERMISSION_REVOKED",
+                                            entityType = "BACKUP",
+                                            entityId = item.id,
+                                            summary = msg
+                                        )
+                                    )
+                                }
+                                app.securityManager.setBackupSafLastError(msg)
+                                return Result.failure()
+                            } else {
+                                coordinator.withExclusiveMaintenanceForGeneration(capturedGeneration) { db ->
+                                    db.closingReportingDao().updateBackupHistory(
+                                        item.copy(
+                                            cloudExportStatus = BackupEngine.CLOUD_STATUS_PENDING,
+                                            cloudLastError = msg
+                                        )
+                                    )
+                                    db.coreAdminDao().insertAuditLog(
+                                        AuditLogEntity(
+                                            action = "AUTO_BACKUP_SAF_PENDING_RETRY",
+                                            entityType = "BACKUP",
+                                            entityId = item.id,
+                                            summary = "تم حفظ النسخة المحلية وسيتم إعادة محاولة التصدير الخارجي: $msg"
+                                        )
+                                    )
+                                }
+                                app.securityManager.setBackupSafLastError(msg)
+                                anyTransientCloudError = true
+                            }
                         }
+                    } catch (_: com.example.hesabati.core.database.StaleDatabaseGenerationException) {
+                        // DB generation changed mid-upload — NEVER write stale worker state into the new DB!
+                        return Result.retry()
                     }
                 }
                 if (anyTransientCloudError) {
@@ -1596,11 +2214,13 @@ class DailyBackupWorker(
             }
 
             Result.success()
-        } catch (e: IOException) {
+        } catch (_: com.example.hesabati.core.database.StaleDatabaseGenerationException) {
+            Result.retry()
+        } catch (_: IOException) {
             Result.retry()
         } catch (e: BackupException) {
             if (e.message.contains("مشغولة")) Result.retry() else Result.failure()
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             Result.failure()
         }
     }

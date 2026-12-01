@@ -1,12 +1,11 @@
 package com.example.hesabati.core.designsystem
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -49,7 +48,7 @@ fun SmartLearnedSuggestionsPanel(
     val borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)
     val panelBorder = remember(borderColor) { BorderStroke(1.dp, borderColor) }
 
-    AnimatedVisibility(visible = suggestions.isNotEmpty()) {
+    if (suggestions.isNotEmpty()) {
         if (query.isNotBlank()) {
             Surface(
                 modifier = modifier
@@ -171,13 +170,14 @@ fun SmartLearnedSuggestionsPanel(
                         color = semantic.textSecondary
                     )
                 }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    suggestions.take(6).forEachIndexed { idx, item ->
+                    itemsIndexed(
+                        items = suggestions.take(6),
+                        key = { _, item -> item.text }
+                    ) { idx, item ->
                         AssistChip(
                             onClick = { onSelect(item) },
                             label = {
@@ -197,11 +197,11 @@ fun SmartLearnedSuggestionsPanel(
 }
 
 /**
- * Prominent banner card shown on Dashboard & Transactions when a saved draft exists.
+ * Overload accepting just summary text (V3 FIX 54: keeps Dashboard / AppShell independent of full draft serialization).
  */
 @Composable
 fun SavedDraftResumeCard(
-    draft: TransactionEntryDraft,
+    draftSummary: String,
     onResume: () -> Unit,
     onDiscard: () -> Unit,
     modifier: Modifier = Modifier
@@ -247,7 +247,7 @@ fun SavedDraftResumeCard(
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Text(
-                    text = draft.summaryArabic(),
+                    text = draftSummary,
                     style = MaterialTheme.typography.bodySmall,
                     color = semantic.textSecondary,
                     maxLines = 1,
@@ -276,6 +276,24 @@ fun SavedDraftResumeCard(
             }
         }
     }
+}
+
+/**
+ * Prominent banner card shown on Dashboard & Transactions when a saved draft exists.
+ */
+@Composable
+fun SavedDraftResumeCard(
+    draft: TransactionEntryDraft,
+    onResume: () -> Unit,
+    onDiscard: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    SavedDraftResumeCard(
+        draftSummary = draft.summaryArabic(),
+        onResume = onResume,
+        onDiscard = onDiscard,
+        modifier = modifier
+    )
 }
 
 /**

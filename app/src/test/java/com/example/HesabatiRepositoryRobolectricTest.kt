@@ -26,18 +26,21 @@ import java.math.BigDecimal
  * customer deduplication, and batch posting performance.
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36])
+@Config(sdk = [34])
 class HesabatiRepositoryRobolectricTest {
 
     private lateinit var db: HesabatiDatabase
     private lateinit var repo: HesabatiRepository
+    private var dbFile: java.io.File? = null
 
     private fun bd(s: String) = BigDecimal(s)
 
     @Before
     fun setup() = runTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        db = HesabatiDatabase.createInMemoryForTest(context)
+        val file = java.io.File(context.cacheDir, "repo_test_${java.util.UUID.randomUUID().toString().take(8)}.db")
+        dbFile = file
+        db = HesabatiDatabase.openStagingPlainForTestValidation(context, file)
         repo = HesabatiRepository(db)
         repo.ensureInitialized()
     }
@@ -45,6 +48,7 @@ class HesabatiRepositoryRobolectricTest {
     @After
     fun tearDown() {
         db.close()
+        dbFile?.delete()
     }
 
     @Test
@@ -116,20 +120,16 @@ class HesabatiRepositoryRobolectricTest {
         val splitId = repo.expenseSplits.first().first().id
         val currentFy = db.coreAdminDao().getOpenFiscalYear()!!
 
-        // Close Fiscal Year (FIX 02/32 requires an actual existing non-empty backup file on disk)
-        val preCloseBackup = java.io.File.createTempFile("pre_close_", ".hesabati-backup").apply {
-            writeBytes("HESABATI_TEST_BACKUP_FILE".toByteArray())
-            deleteOnExit()
-        }
-        val preCloseBackup2 = java.io.File.createTempFile("pre_close_2_", ".hesabati-backup").apply {
-            writeBytes("HESABATI_TEST_BACKUP_FILE_2".toByteArray())
-            deleteOnExit()
-        }
-        repo.closeFiscalYear(currentFy.id, preCloseBackup.absolutePath)
+        // Close Fiscal Year with verified encrypted backup
+        val backupEngine = com.example.hesabati.core.backup.BackupEngine(
+            ApplicationProvider.getApplicationContext(),
+            db
+        )
+        repo.closeFiscalYearWithBackup(currentFy.id, "TestPass123!", backupEngine)
 
         // Second closing of SAME fiscal year MUST fail (Idempotency guard!)
         try {
-            repo.closeFiscalYear(currentFy.id, preCloseBackup2.absolutePath)
+            repo.closeFiscalYearWithBackup(currentFy.id, "TestPass123!", backupEngine)
             fail("Expected AccountingException on double fiscal year closing")
         } catch (_: AccountingException) { /* expected */ }
 

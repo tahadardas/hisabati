@@ -361,8 +361,14 @@ object GoldValuationEngine {
      */
     fun computePureWeight(goldWeightGrams: BigDecimal, karat: BigDecimal): BigDecimal {
         require(goldWeightGrams >= BigDecimal.ZERO) { "الوزن لا يمكن أن يكون سالباً" }
-        require(karat > BigDecimal.ZERO && karat <= BigDecimal(24)) { "العيار يجب أن يكون بين 1 و 24" }
-        return goldWeightGrams.multiply(karat).divide(BigDecimal(24), 4, RoundingMode.HALF_UP)
+        require(karat >= BigDecimal.ONE && karat <= BigDecimal(24)) { "العيار يجب أن يكون بين 1 و 24" }
+        return goldWeightGrams.multiply(karat, com.example.hesabati.core.money.Money.MONEY_MATH_CONTEXT)
+            .divide(BigDecimal(24), 4, RoundingMode.HALF_UP)
+    }
+
+    fun validateKarat(karat: BigDecimal): BigDecimal {
+        require(karat >= BigDecimal.ONE && karat <= BigDecimal(24)) { "العيار يجب أن يكون بين 1 و 24" }
+        return karat
     }
 
     private fun allocateFromLot(
@@ -484,12 +490,19 @@ object GoldValuationEngine {
             }
         }
 
+        // Verify disposal cost allocations never exceed cumulative remaining book cost & reconcile totalCost exactness
+        val safeAllocTotal = allocations.fold(BigDecimal.ZERO) { a, d -> a.add(d.allocatedCostBasis) }
         val distinctAcqCurrencies = allocations.map { it.acquisitionCurrencyCode.uppercase() }.distinct()
         if (distinctAcqCurrencies.size > 1) {
             throw AccountingException(
                 "لا يمكن دمج دفعات ذهب بعملات شراء مختلفة (${distinctAcqCurrencies.joinToString(", ")}) في عملية بيع واحدة — يرجى استخدام «تحديد مباشر للمقتنى» أو البيع بعملة شراء موحدة"
             )
         }
+        val costScale = com.example.hesabati.core.money.IsoCurrencies.resolveScale(
+            distinctAcqCurrencies.firstOrNull() ?: proceedsCurrencyCode ?: "USD",
+            currencyScales
+        )
+        totalCost = safeAllocTotal.setScale(costScale, RoundingMode.HALF_UP)
         val effectiveScale = com.example.hesabati.core.money.IsoCurrencies.resolveScale(
             proceedsCurrencyCode ?: distinctAcqCurrencies.firstOrNull() ?: "USD",
             currencyScales

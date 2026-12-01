@@ -1,13 +1,12 @@
 package com.example.hesabati.core.designsystem
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -336,7 +335,7 @@ fun AmountFieldWithCalculator(
                 .testTag(testTag)
         )
 
-        AnimatedVisibility(visible = showCalc) {
+        if (showCalc) {
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -344,6 +343,14 @@ fun AmountFieldWithCalculator(
                 shape = MaterialTheme.shapes.small,
                 color = MaterialTheme.colorScheme.surfaceVariant
             ) {
+                val buttons = remember {
+                    listOf(
+                        listOf("7", "8", "9", "+"),
+                        listOf("4", "5", "6", "-"),
+                        listOf("1", "2", "3", "*"),
+                        listOf("C", "0", ".", "=")
+                    )
+                }
                 Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -359,12 +366,6 @@ fun AmountFieldWithCalculator(
                             )
                         }
                     }
-                    val buttons = listOf(
-                        listOf("7", "8", "9", "+"),
-                        listOf("4", "5", "6", "-"),
-                        listOf("1", "2", "3", "*"),
-                        listOf("C", "0", ".", "=")
-                    )
                     buttons.forEach { row ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -429,18 +430,17 @@ fun ChipSelectorRow(
     onSelect: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState()),
+    val chipShape = remember { RoundedCornerShape(12.dp) }
+    LazyRow(
+        modifier = modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        items.forEach { (key, label) ->
+        items(items, key = { it.first }) { (key, label) ->
             val selected = key == selectedKey
             FilterChip(
                 selected = selected,
                 onClick = { onSelect(key) },
-                shape = RoundedCornerShape(12.dp),
+                shape = chipShape,
                 label = {
                     Text(
                         text = label,
@@ -457,10 +457,18 @@ fun ChipSelectorRow(
 
 // ======================== NATIVE COMPOSE CANVAS CHARTS (ZERO EXTERNAL BLOAT) ========================
 
+@Immutable
 data class DonutSlice(
     val label: String,
     val value: BigDecimal,
     val color: Color
+)
+
+private data class PreparedDonutSlice(
+    val label: String,
+    val color: Color,
+    val sweepAngle: Float,
+    val percentageLabel: String
 )
 
 @Composable
@@ -470,11 +478,27 @@ fun DonutAllocationChart(
     centerValue: String,
     modifier: Modifier = Modifier
 ) {
-    val (positiveSlices, total) = remember(slices) {
+    val prepared = remember(slices) {
         val pos = slices.filter { it.value > BigDecimal.ZERO }
-        pos to pos.fold(BigDecimal.ZERO) { acc, s -> acc.add(s.value) }
+        val total = pos.fold(BigDecimal.ZERO) { acc, s -> acc.add(s.value) }
+        if (total <= BigDecimal.ZERO) {
+            emptyList()
+        } else {
+            val hundred = BigDecimal(100)
+            pos.map { s ->
+                val sweep = s.value.divide(total, 6, RoundingMode.HALF_UP).toFloat() * 360f
+                val pct = s.value.multiply(hundred).divide(total, 1, RoundingMode.HALF_UP)
+                    .stripTrailingZeros().toPlainString()
+                PreparedDonutSlice(
+                    label = s.label,
+                    color = s.color,
+                    sweepAngle = sweep.coerceAtLeast(1.5f),
+                    percentageLabel = "$pct%"
+                )
+            }
+        }
     }
-    if (total <= BigDecimal.ZERO) {
+    if (prepared.isEmpty()) {
         Row(
             modifier = modifier
                 .fillMaxWidth()
@@ -500,18 +524,17 @@ fun DonutAllocationChart(
             Canvas(modifier = Modifier.fillMaxSize().padding(8.dp)) {
                 var startAngle = -90f
                 val stroke = Stroke(width = 22.dp.toPx(), cap = StrokeCap.Butt)
-                positiveSlices.forEach { slice ->
-                    val sweep = slice.value.divide(total, 6, RoundingMode.HALF_UP).toFloat() * 360f
+                prepared.forEach { slice ->
                     drawArc(
                         color = slice.color,
                         startAngle = startAngle,
-                        sweepAngle = sweep.coerceAtLeast(1.5f),
+                        sweepAngle = slice.sweepAngle,
                         useCenter = false,
                         style = stroke,
                         size = Size(size.width, size.height),
                         topLeft = Offset.Zero
                     )
-                    startAngle += sweep
+                    startAngle += slice.sweepAngle
                 }
             }
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -524,8 +547,7 @@ fun DonutAllocationChart(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            positiveSlices.take(5).forEach { slice ->
-                val pct = slice.value.multiply(BigDecimal(100)).divide(total, 1, RoundingMode.HALF_UP)
+            prepared.take(5).forEach { slice ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -535,7 +557,7 @@ fun DonutAllocationChart(
                         Box(modifier = Modifier.size(10.dp).clip(CircleShape).background(slice.color))
                         Text(slice.label, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
-                    Text("${pct.stripTrailingZeros().toPlainString()}%", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                    Text(slice.percentageLabel, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                 }
             }
         }

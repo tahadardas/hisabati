@@ -35,6 +35,8 @@ import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * Strictly isolated Company & Personal Reporting Engine.
@@ -294,6 +296,29 @@ object ReportingEngine {
 
     fun formatDateArabic(epochMs: Long): String =
         SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(epochMs))
+
+    suspend fun buildCompanyDailyWhatsAppTextAsync(
+        data: CompanyDailyReportData,
+        useArabicDigits: Boolean = false
+    ): String = withContext(Dispatchers.Default) {
+        buildCompanyDailyWhatsAppText(data, useArabicDigits)
+    }
+
+    suspend fun buildCompanyTransactionWhatsAppMessageAsync(
+        company: CompanyEntity,
+        transaction: FinancialTransactionEntity,
+        walletName: String = "",
+        customerName: String = "",
+        customerPhone: String = "",
+        handoverRecipient: String = "",
+        fundingSourcesSummary: String = "",
+        useArabicDigits: Boolean = false
+    ): String = withContext(Dispatchers.Default) {
+        buildCompanyTransactionWhatsAppMessage(
+            company, transaction, walletName, customerName, customerPhone,
+            handoverRecipient, fundingSourcesSummary, useArabicDigits
+        )
+    }
 }
 
 /**
@@ -430,6 +455,16 @@ object ArabicPdfGenerator {
         document.close()
         return pdfFile
     }
+
+    suspend fun generateReportPdfAsync(
+        context: Context,
+        title: String,
+        subtitle: String,
+        bodyText: String,
+        fileNamePrefix: String = "hesabati_report"
+    ): File = withContext(Dispatchers.IO) {
+        generateReportPdf(context, title, subtitle, bodyText, fileNamePrefix)
+    }
 }
 
 /**
@@ -514,6 +549,23 @@ object XlsxCsvEngine {
         }
         outputFile.writeText(sb.toString(), Charsets.UTF_8)
         return outputFile
+    }
+
+    suspend fun writeXlsxWorkbookAsync(
+        outputFile: File,
+        sheetName: String,
+        headers: List<String>,
+        rows: List<List<String>>
+    ): File = withContext(Dispatchers.IO) {
+        writeXlsxWorkbook(outputFile, sheetName, headers, rows)
+    }
+
+    suspend fun writeCsvFileAsync(
+        outputFile: File,
+        headers: List<String>,
+        rows: List<List<String>>
+    ): File = withContext(Dispatchers.IO) {
+        writeCsvFile(outputFile, headers, rows)
     }
 
     data class ParsedCustomerRow(

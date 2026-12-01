@@ -44,14 +44,14 @@ import com.example.hesabati.core.designsystem.*
 import com.example.hesabati.core.model.WalletAccessMode
 import com.example.hesabati.core.model.WalletType
 import com.example.hesabati.core.security.SecurityManager
-import com.example.hesabati.viewmodel.HesabatiUiState
+import com.example.hesabati.viewmodel.AppShellUiState
 import com.example.hesabati.viewmodel.HesabatiViewModel
 import kotlinx.coroutines.launch
 import java.math.BigDecimal
 
 @Composable
 fun OnboardingScreen(
-    uiState: HesabatiUiState,
+    shellState: AppShellUiState,
     viewModel: HesabatiViewModel
 ) {
     var step by remember { mutableIntStateOf(0) }
@@ -420,7 +420,7 @@ fun OnboardingScreen(
 
 @Composable
 fun SecurityLockScreen(
-    uiState: HesabatiUiState,
+    shellState: AppShellUiState,
     viewModel: HesabatiViewModel
 ) {
     var enteredPin by remember { mutableStateOf("") }
@@ -452,8 +452,8 @@ fun SecurityLockScreen(
         prompt.authenticate(info)
     }
 
-    LaunchedEffect(uiState.prefs.biometricEnabled) {
-        if (uiState.prefs.biometricEnabled) triggerBiometric()
+    LaunchedEffect(shellState.securityPrefs.biometricEnabled) {
+        if (shellState.securityPrefs.biometricEnabled) triggerBiometric()
     }
 
     Scaffold(
@@ -526,7 +526,7 @@ fun SecurityLockScreen(
                 }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Surface(
-                        onClick = { if (uiState.prefs.biometricEnabled) triggerBiometric() },
+                        onClick = { if (shellState.securityPrefs.biometricEnabled) triggerBiometric() },
                         shape = CircleShape,
                         color = Color.White.copy(alpha = 0.08f),
                         modifier = Modifier.weight(1f).height(62.dp)

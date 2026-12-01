@@ -42,11 +42,14 @@ data class AdvanceEntity(
     val companyVoucherNumber: String = "",
     val description: String = "",
     val receivedAtEpochMs: Long,
-    val attachmentUri: String? = null
+    val attachmentUri: String? = null,
+    val isReversed: Boolean = false,
+    val reversedAtEpochMs: Long? = null,
+    val reversalTransactionId: String? = null
 ) {
-    val remainingCash: BigDecimal get() = amount.subtract(spentAmount).subtract(returnedAmount)
-    val expectedAccountingBalance: BigDecimal get() = amount.subtract(approvedAmount).subtract(returnedAmount)
-    val matchingVariance: BigDecimal? get() = accountantConfirmedBalance?.subtract(expectedAccountingBalance)
+    val remainingCash: BigDecimal get() = if (isReversed) BigDecimal.ZERO else amount.subtract(spentAmount).subtract(returnedAmount)
+    val expectedAccountingBalance: BigDecimal get() = if (isReversed) BigDecimal.ZERO else amount.subtract(approvedAmount).subtract(returnedAmount)
+    val matchingVariance: BigDecimal? get() = if (isReversed) null else accountantConfirmedBalance?.subtract(expectedAccountingBalance)
 }
 
 @Entity(
@@ -79,10 +82,13 @@ data class CollectionEntity(
     val spentFromCollectionAmount: BigDecimal = BigDecimal.ZERO,
     val approvedExpenseAmount: BigDecimal = BigDecimal.ZERO,
     val refundedAmount: BigDecimal = BigDecimal.ZERO,
-    val collectedAtEpochMs: Long
+    val collectedAtEpochMs: Long,
+    val isReversed: Boolean = false,
+    val reversedAtEpochMs: Long? = null,
+    val reversalTransactionId: String? = null
 ) {
     val remainingCash: BigDecimal
-        get() = amount.subtract(handedOverAmount).subtract(spentFromCollectionAmount).subtract(refundedAmount)
+        get() = if (isReversed) BigDecimal.ZERO else amount.subtract(handedOverAmount).subtract(spentFromCollectionAmount).subtract(refundedAmount)
 }
 
 @Entity(
@@ -102,10 +108,13 @@ data class CompanyExpenseEntity(
     val description: String,
     val voucherNumber: String = "",
     val attachmentUri: String? = null,
-    val expenseDateEpochMs: Long
+    val expenseDateEpochMs: Long,
+    val isReversed: Boolean = false,
+    val reversedAtEpochMs: Long? = null,
+    val reversalTransactionId: String? = null
 ) {
     val unapprovedAmount: BigDecimal
-        get() = totalAmount.subtract(approvedAmount).subtract(rejectedAmount).max(BigDecimal.ZERO)
+        get() = if (isReversed) BigDecimal.ZERO else totalAmount.subtract(approvedAmount).subtract(rejectedAmount).max(BigDecimal.ZERO)
 }
 
 @Entity(
@@ -231,7 +240,10 @@ data class HandoverEntity(
     val paymentMethod: PaymentMethod = PaymentMethod.CASH,
     val proofReference: String = "",
     val notes: String = "",
-    val handedOverAtEpochMs: Long
+    val handedOverAtEpochMs: Long,
+    val isReversed: Boolean = false,
+    val reversedAtEpochMs: Long? = null,
+    val reversalTransactionId: String? = null
 )
 
 @Entity(
@@ -554,12 +566,14 @@ data class DebtPaymentEntity(
 
 @Entity(
     tableName = "reconciliations",
-    indices = [Index("walletId"), Index("reconciledAtEpochMs")]
+    indices = [Index("walletId"), Index("reconciledAtEpochMs"), Index("adjustmentTransactionId")]
 )
 data class ReconciliationEntity(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
     val walletId: String,
     val currencyCode: String,
+    val ownerId: String? = null,
+    val fundingSourceType: FundingSourceType? = null,
     val bookBalance: BigDecimal,
     val actualCountedBalance: BigDecimal,
     val variance: BigDecimal,
@@ -568,6 +582,10 @@ data class ReconciliationEntity(
     val notes: String = "",
     val isSettled: Boolean = false,
     val adjustmentTransactionId: String? = null,
+    val idempotencyKey: String? = null,
+    val ledgerRevisionSnapshot: String = "",
+    val isReversed: Boolean = false,
+    val reversedAtEpochMs: Long? = null,
     val reconciledAtEpochMs: Long = System.currentTimeMillis()
 )
 

@@ -100,8 +100,12 @@ data class JournalLineDraft(
 ) {
     init {
         require(debit >= BigDecimal.ZERO && credit >= BigDecimal.ZERO) { "لا يسمح بقيم سالبة في سطور القيد" }
+        require(functionalDebit >= BigDecimal.ZERO && functionalCredit >= BigDecimal.ZERO) { "لا يسمح بقيم وظيفية سالبة في سطور القيد" }
         require(!(debit > BigDecimal.ZERO && credit > BigDecimal.ZERO)) { "لا يمكن أن يكون السطر مديناً ودائناً في آن واحد" }
-        require(debit > BigDecimal.ZERO || credit > BigDecimal.ZERO) { "قيمة السطر المحاسبي يجب أن تكون أكبر من صفر" }
+        require(!(functionalDebit > BigDecimal.ZERO && functionalCredit > BigDecimal.ZERO)) { "لا يمكن أن يكون السطر مديناً ودائناً وظيفياً في آن واحد" }
+        val hasOriginal = debit > BigDecimal.ZERO || credit > BigDecimal.ZERO
+        val hasFunctional = functionalDebit > BigDecimal.ZERO || functionalCredit > BigDecimal.ZERO
+        require(hasOriginal || hasFunctional) { "قيمة السطر المحاسبي يجب أن تكون أكبر من صفر" }
     }
 }
 
@@ -160,7 +164,8 @@ sealed class PostingCommand {
         val currencyCode: String,
         val totalAmount: BigDecimal,
         val splits: List<FundingSplit>,
-        val walletsById: Map<String, WalletDescriptor>
+        val walletsById: Map<String, WalletDescriptor>,
+        val currencyScale: Int = com.example.hesabati.core.money.IsoCurrencies.defaultScale(currencyCode)
     ) : PostingCommand()
 
     data class SettlementApproval(
@@ -339,7 +344,8 @@ sealed class PostingCommand {
         val wallet: WalletDescriptor,
         val varianceAmount: BigDecimal, // positive = surplus, negative = shortage
         val currencyCode: String,
-        val fundingSourceType: FundingSourceType = FundingSourceType.PERSONAL_CASH
+        val fundingSourceType: FundingSourceType = FundingSourceType.PERSONAL_CASH,
+        val currencyScale: Int = com.example.hesabati.core.money.IsoCurrencies.defaultScale(currencyCode)
     ) : PostingCommand()
 
     data class OpeningBalance(
@@ -415,7 +421,7 @@ object AccountingPostingRules {
                 for (split in command.splits) {
                     val wallet = command.walletsById[split.walletId]
                         ?: throw AccountingException("المحفظة المحددة غير موجودة: ${split.walletId}")
-                    val splitMoney = Money(split.amount, command.currencyCode)
+                    val splitMoney = Money(split.amount, command.currencyCode, command.currencyScale)
 
                     when (split.sourceType) {
                         FundingSourceType.COMPANY_ADVANCE -> {
@@ -753,7 +759,7 @@ object AccountingPostingRules {
                         lines += debitLine(AccountRole.DEBT_PAYABLE, PERSONAL_OWNER_ID, null, FundingSourceType.PERSONAL_CASH, command.principal, command.description)
                         lines += creditLine(AccountRole.CASH, PERSONAL_OWNER_ID, command.personalWallet.walletId, FundingSourceType.PERSONAL_CASH, command.principal, command.description)
                         if (command.interestOrFee > BigDecimal.ZERO) {
-                            val feeMoney = Money(command.interestOrFee, command.principal.currencyCode)
+                            val feeMoney = Money(command.interestOrFee, command.principal.currencyCode, command.principal.scale)
                             lines += debitLine(AccountRole.INTEREST_AND_FEES, PERSONAL_OWNER_ID, null, FundingSourceType.PERSONAL_CASH, feeMoney, "رسوم/فوائد سداد دين")
                             lines += creditLine(AccountRole.CASH, PERSONAL_OWNER_ID, command.personalWallet.walletId, FundingSourceType.PERSONAL_CASH, feeMoney, "رسوم/فوائد سداد دين")
                         }
@@ -798,7 +804,7 @@ object AccountingPostingRules {
                     throw AccountingException("لا يوجد فرق جرد لتسجيله")
                 }
                 requireWalletOwner(command.wallet, command.ownerId)
-                val absMoney = Money(command.varianceAmount.abs(), command.currencyCode)
+                val absMoney = Money(command.varianceAmount.abs(), command.currencyCode, command.currencyScale)
                 val lines = if (command.varianceAmount > BigDecimal.ZERO) {
                     // Surplus
                     listOf(

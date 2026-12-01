@@ -231,7 +231,8 @@ data class AccountEntity(
         Index("fiscalYearId"),
         Index(value = ["companyId", "transactionDateEpochMs"]),
         Index(value = ["fiscalYearId", "status", "transactionDateEpochMs"]),
-        Index(value = ["projectId", "status"])
+        Index(value = ["projectId", "status"]),
+        Index(value = ["transactionDateEpochMs", "createdAtEpochMs", "id"])
     ]
 )
 data class FinancialTransactionEntity(
@@ -336,6 +337,7 @@ data class OperationExecutionEntity(
     @PrimaryKey val operationKey: String,
     val operationType: String,
     val requestFingerprint: String,
+    val fingerprintVersion: Int = 2,
     val transactionId: String? = null,
     val resultEntityId: String? = null,
     val resultPayload: String = "",

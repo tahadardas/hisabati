@@ -9,6 +9,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -38,6 +39,7 @@ import com.example.hesabati.feature.personal.PersonalFinanceScreen
 import com.example.hesabati.feature.transactions.QuickTransactionEntrySheet
 import com.example.hesabati.feature.transactions.TransactionDetailSheet
 import com.example.hesabati.feature.transactions.TransactionsScreen
+import com.example.hesabati.viewmodel.AppShellUiState
 import com.example.hesabati.viewmodel.HesabatiViewModel
 import kotlinx.coroutines.launch
 
@@ -84,11 +86,11 @@ class MainActivity : FragmentActivity() {
                     activeViewModel = it
                 }
             }
-            val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+            val shellState by viewModel.appShellState.collectAsStateWithLifecycle()
 
             // Dynamically apply FLAG_SECURE based on user's security preference
-            LaunchedEffect(uiState.prefs.blockScreenshots) {
-                if (uiState.prefs.blockScreenshots) {
+            LaunchedEffect(shellState.securityPrefs.blockScreenshots) {
+                if (shellState.securityPrefs.blockScreenshots) {
                     window.setFlags(
                         WindowManager.LayoutParams.FLAG_SECURE,
                         WindowManager.LayoutParams.FLAG_SECURE
@@ -98,7 +100,7 @@ class MainActivity : FragmentActivity() {
                 }
             }
 
-            HesabatiTheme(darkTheme = uiState.prefs.darkMode) {
+            HesabatiTheme(darkTheme = shellState.appearancePrefs.darkMode) {
                 val snackbarHostState = remember { SnackbarHostState() }
 
                 LaunchedEffect(recoveryBanner) {
@@ -109,8 +111,8 @@ class MainActivity : FragmentActivity() {
                     }
                 }
 
-                LaunchedEffect(uiState.snackbarMessage) {
-                    val msg = uiState.snackbarMessage
+                LaunchedEffect(shellState.snackbarMessage) {
+                    val msg = shellState.snackbarMessage
                     if (!msg.isNullOrBlank()) {
                         snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Short)
                         viewModel.clearSnackbar()
@@ -118,7 +120,7 @@ class MainActivity : FragmentActivity() {
                 }
 
                 when {
-                    !uiState.isLoaded -> {
+                    !shellState.isLoaded -> {
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -138,9 +140,9 @@ class MainActivity : FragmentActivity() {
                         }
                     }
 
-                    !uiState.prefs.onboardingCompleted -> {
+                    !shellState.financialPrefs.onboardingCompleted -> {
                         Box(modifier = Modifier.fillMaxSize()) {
-                            OnboardingScreen(uiState = uiState, viewModel = viewModel)
+                            OnboardingScreen(shellState = shellState, viewModel = viewModel)
                             SnackbarHost(
                                 hostState = snackbarHostState,
                                 modifier = Modifier
@@ -151,9 +153,9 @@ class MainActivity : FragmentActivity() {
                         }
                     }
 
-                    uiState.isLocked -> {
+                    shellState.isLocked -> {
                         Box(modifier = Modifier.fillMaxSize()) {
-                            SecurityLockScreen(uiState = uiState, viewModel = viewModel)
+                            SecurityLockScreen(shellState = shellState, viewModel = viewModel)
                             SnackbarHost(
                                 hostState = snackbarHostState,
                                 modifier = Modifier
@@ -168,7 +170,7 @@ class MainActivity : FragmentActivity() {
                         // FIX 12: Keying shell by dbGeneration resets all open financial forms/sheets on restore!
                         key(dbGeneration) {
                             HesabatiMainShell(
-                                uiState = uiState,
+                                shellState = shellState,
                                 viewModel = viewModel,
                                 snackbarHostState = snackbarHostState
                             )
@@ -187,10 +189,10 @@ class MainActivity : FragmentActivity() {
     override fun onResume() {
         super.onResume()
         val vm = activeViewModel ?: return
-        val state = vm.uiState.value
-        if (state.prefs.pinEnabled && backgroundedAtMs > 0L) {
+        val state = vm.appShellState.value
+        if (state.securityPrefs.pinEnabled && backgroundedAtMs > 0L) {
             val elapsedMs = System.currentTimeMillis() - backgroundedAtMs
-            val thresholdMs = state.prefs.autoLockMinutes * 60_000L
+            val thresholdMs = state.securityPrefs.autoLockMinutes * 60_000L
             if (elapsedMs >= thresholdMs) {
                 vm.lockSession()
             }
@@ -366,7 +368,7 @@ private data class NavTabItem(
 
 @Composable
 private fun HesabatiMainShell(
-    uiState: com.example.hesabati.viewmodel.HesabatiUiState,
+    shellState: AppShellUiState,
     viewModel: HesabatiViewModel,
     snackbarHostState: SnackbarHostState
 ) {
@@ -379,11 +381,16 @@ private fun HesabatiMainShell(
     var selectedTransaction by remember { mutableStateOf<FinancialTransactionEntity?>(null) }
     var editingTransaction by remember { mutableStateOf<FinancialTransactionEntity?>(null) }
 
+    val dashboardListState = rememberLazyListState()
+    val transactionsListState = rememberLazyListState()
+    val companiesListState = rememberLazyListState()
+    val personalListState = rememberLazyListState()
+
     fun openNewEntry(type: TransactionType, resumeSavedDraft: Boolean = false) {
-        val draft = uiState.savedDraft
-        val shouldResume = resumeSavedDraft || (draft != null && draft.toTransactionType() == type)
+        val draftType = shellState.savedDraftType
+        val shouldResume = resumeSavedDraft || (shellState.hasSavedDraft && draftType == type)
         resumeDraftOnOpen = shouldResume
-        activeEntryType = if (shouldResume && draft != null) draft.toTransactionType() else type
+        activeEntryType = if (shouldResume && draftType != null) draftType else type
     }
 
     val navTabs = remember {
@@ -407,56 +414,85 @@ private fun HesabatiMainShell(
                     .imePadding()
             ) {
                 when (currentTab) {
-                    0 -> DashboardScreen(
-                        uiState = uiState,
-                        viewModel = viewModel,
-                        onQuickAction = { openNewEntry(it, resumeSavedDraft = false) },
-                        onResumeDraft = {
-                            val draftType = uiState.savedDraft?.toTransactionType() ?: TransactionType.PERSONAL_EXPENSE
-                            openNewEntry(draftType, resumeSavedDraft = true)
-                        },
-                        onNavigateTab = { currentTab = it },
-                        onNavigateSubRoute = { sub ->
-                            moreInitialSubRoute = sub
-                            currentTab = 4
-                        },
-                        onOpenDebts = { dir ->
-                            personalInitialTab = 4
-                            personalInitialDebtDirection = dir
-                            currentTab = 3
-                        },
-                        onSelectTransaction = { selectedTransaction = it }
-                    )
-                    1 -> TransactionsScreen(
-                        uiState = uiState,
-                        viewModel = viewModel,
-                        onSelectTransaction = { selectedTransaction = it },
-                        onOpenNewEntry = { openNewEntry(it, resumeSavedDraft = false) },
-                        onResumeDraft = {
-                            val draftType = uiState.savedDraft?.toTransactionType() ?: TransactionType.PERSONAL_EXPENSE
-                            openNewEntry(draftType, resumeSavedDraft = true)
-                        }
-                    )
-                    2 -> CompaniesScreen(
-                        uiState = uiState,
-                        viewModel = viewModel,
-                        onQuickAction = { openNewEntry(it, resumeSavedDraft = false) }
-                    )
-                    3 -> PersonalFinanceScreen(
-                        uiState = uiState,
-                        viewModel = viewModel,
-                        onQuickAction = { openNewEntry(it, resumeSavedDraft = false) },
-                        initialTab = personalInitialTab,
-                        onConsumeInitialTab = { personalInitialTab = null },
-                        initialDebtDirection = personalInitialDebtDirection,
-                        onConsumeInitialDebtDirection = { personalInitialDebtDirection = null }
-                    )
-                    4 -> MoreAndToolsScreen(
-                        uiState = uiState,
-                        viewModel = viewModel,
-                        initialSubRoute = moreInitialSubRoute,
-                        onConsumeInitialSubRoute = { moreInitialSubRoute = null }
-                    )
+                    0 -> {
+                        val dashState by viewModel.dashboardState.collectAsStateWithLifecycle()
+                        DashboardScreen(
+                            uiState = dashState,
+                            savedDraftSummary = shellState.savedDraftSummary,
+                            viewModel = viewModel,
+                            listState = dashboardListState,
+                            onQuickAction = { openNewEntry(it, resumeSavedDraft = false) },
+                            onResumeDraft = {
+                                val draftType = shellState.savedDraftType ?: TransactionType.PERSONAL_EXPENSE
+                                openNewEntry(draftType, resumeSavedDraft = true)
+                            },
+                            onNavigateTab = { currentTab = it },
+                            onNavigateSubRoute = { sub ->
+                                moreInitialSubRoute = sub
+                                currentTab = 4
+                            },
+                            onOpenDebts = { dir ->
+                                personalInitialTab = 4
+                                personalInitialDebtDirection = dir
+                                currentTab = 3
+                            },
+                            onSelectTransaction = { selectedTransaction = it }
+                        )
+                    }
+                    1 -> {
+                        val txState by viewModel.transactionsState.collectAsStateWithLifecycle()
+                        TransactionsScreen(
+                            uiState = txState,
+                            savedDraftSummary = shellState.savedDraftSummary,
+                            viewModel = viewModel,
+                            listState = transactionsListState,
+                            onSelectTransaction = { selectedTransaction = it },
+                            onOpenNewEntry = { openNewEntry(it, resumeSavedDraft = false) },
+                            onResumeDraft = {
+                                val draftType = shellState.savedDraftType ?: TransactionType.PERSONAL_EXPENSE
+                                openNewEntry(draftType, resumeSavedDraft = true)
+                            }
+                        )
+                    }
+                    2 -> {
+                        val companyListState by viewModel.companyListState.collectAsStateWithLifecycle()
+                        val companyDetailState by viewModel.companyDetailState.collectAsStateWithLifecycle()
+                        CompaniesScreen(
+                            companyListState = companyListState,
+                            companyDetailState = companyDetailState,
+                            viewModel = viewModel,
+                            listState = companiesListState,
+                            onQuickAction = { openNewEntry(it, resumeSavedDraft = false) }
+                        )
+                    }
+                    3 -> {
+                        val personalState by viewModel.personalFinanceState.collectAsStateWithLifecycle()
+                        val goldState by viewModel.goldPortfolioState.collectAsStateWithLifecycle()
+                        val debtState by viewModel.debtState.collectAsStateWithLifecycle()
+                        val dashState by viewModel.dashboardState.collectAsStateWithLifecycle()
+                        PersonalFinanceScreen(
+                            personalState = personalState,
+                            goldState = goldState,
+                            debtState = debtState,
+                            monthlyExpense = dashState.monthlyExpense,
+                            viewModel = viewModel,
+                            listState = personalListState,
+                            onQuickAction = { openNewEntry(it, resumeSavedDraft = false) },
+                            initialTab = personalInitialTab,
+                            onConsumeInitialTab = { personalInitialTab = null },
+                            initialDebtDirection = personalInitialDebtDirection,
+                            onConsumeInitialDebtDirection = { personalInitialDebtDirection = null }
+                        )
+                    }
+                    4 -> {
+                        val legacyUiState by viewModel.uiState.collectAsStateWithLifecycle()
+                        MoreAndToolsScreen(
+                            uiState = legacyUiState,
+                            viewModel = viewModel,
+                            initialSubRoute = moreInitialSubRoute,
+                            onConsumeInitialSubRoute = { moreInitialSubRoute = null }
+                        )
+                    }
                 }
             }
         }
@@ -467,8 +503,8 @@ private fun HesabatiMainShell(
                     header = {
                         FloatingActionButton(
                             onClick = {
-                                val draft = uiState.savedDraft
-                                if (draft != null) openNewEntry(draft.toTransactionType(), resumeSavedDraft = true)
+                                val draftType = shellState.savedDraftType
+                                if (shellState.hasSavedDraft && draftType != null) openNewEntry(draftType, resumeSavedDraft = true)
                                 else openNewEntry(TransactionType.CUSTOMER_COLLECTION, resumeSavedDraft = false)
                             },
                             containerColor = MaterialTheme.colorScheme.secondary,
@@ -476,8 +512,8 @@ private fun HesabatiMainShell(
                             modifier = Modifier.testTag("fab_add_transaction")
                         ) {
                             Icon(
-                                if (uiState.savedDraft != null) Icons.Filled.Drafts else Icons.Filled.Add,
-                                contentDescription = if (uiState.savedDraft != null) "إكمال المسودة المحفوظة" else "حركة جديدة"
+                                if (shellState.hasSavedDraft) Icons.Filled.Drafts else Icons.Filled.Add,
+                                contentDescription = if (shellState.hasSavedDraft) "إكمال المسودة المحفوظة" else "حركة جديدة"
                             )
                         }
                     }
@@ -502,10 +538,10 @@ private fun HesabatiMainShell(
                 snackbarHost = { SnackbarHost(snackbarHostState) },
                 contentWindowInsets = WindowInsets.systemBars,
                 floatingActionButton = {
-                    val draft = uiState.savedDraft
-                    if (draft != null) {
+                    val draftType = shellState.savedDraftType
+                    if (shellState.hasSavedDraft && draftType != null) {
                         ExtendedFloatingActionButton(
-                            onClick = { openNewEntry(draft.toTransactionType(), resumeSavedDraft = true) },
+                            onClick = { openNewEntry(draftType, resumeSavedDraft = true) },
                             icon = { Icon(Icons.Filled.Drafts, contentDescription = "إكمال المسودة المحفوظة") },
                             text = { Text("إكمال المسودة", fontWeight = FontWeight.Bold) },
                             shape = RoundedCornerShape(18.dp),
@@ -550,9 +586,10 @@ private fun HesabatiMainShell(
 
     // Universal Quick Entry Bottom Sheet
     activeEntryType?.let { type ->
+        val quickEntryState by viewModel.quickEntryState.collectAsStateWithLifecycle()
         QuickTransactionEntrySheet(
             initialType = type,
-            uiState = uiState,
+            entryState = quickEntryState,
             viewModel = viewModel,
             resumeDraft = resumeDraftOnOpen,
             onDismiss = {
@@ -564,9 +601,14 @@ private fun HesabatiMainShell(
 
     // Transaction Double-Entry Detail, Pre-Closing Edit & Reversal Sheet
     selectedTransaction?.let { tx ->
+        val txState by viewModel.transactionsState.collectAsStateWithLifecycle()
         TransactionDetailSheet(
             transaction = tx,
-            uiState = uiState,
+            companies = txState.companies,
+            wallets = txState.wallets,
+            dailyClosings = txState.dailyClosings,
+            fiscalYears = txState.fiscalYears,
+            useArabicDigits = txState.useArabicDigits,
             viewModel = viewModel,
             onEditTransaction = { toEdit ->
                 selectedTransaction = null
@@ -578,9 +620,10 @@ private fun HesabatiMainShell(
 
     // Pre-Daily-Closing Transaction Edit Sheet
     editingTransaction?.let { tx ->
+        val quickEntryState by viewModel.quickEntryState.collectAsStateWithLifecycle()
         QuickTransactionEntrySheet(
             initialType = tx.transactionType,
-            uiState = uiState,
+            entryState = quickEntryState,
             viewModel = viewModel,
             editingTransaction = tx,
             onDismiss = { editingTransaction = null }

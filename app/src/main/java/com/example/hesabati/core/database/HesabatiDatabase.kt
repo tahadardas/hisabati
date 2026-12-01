@@ -182,15 +182,70 @@ abstract class HesabatiDatabase : RoomDatabase() {
 
     companion object {
         const val DB_NAME = "hesabati_encrypted.db"
-        const val SCHEMA_VERSION = 4
+        const val SCHEMA_VERSION = 5
 
         private fun normalizeDecimalStr(value: BigDecimal): String {
             val stripped = value.stripTrailingZeros()
             return if (stripped.compareTo(BigDecimal.ZERO) == 0) "0" else stripped.toPlainString()
         }
 
-        private fun parseDecimal(raw: String?): BigDecimal =
-            raw?.let { runCatching { BigDecimal(it) }.getOrNull() } ?: BigDecimal.ZERO
+        /**
+         * FIX 31: Strict decimal parser for migrations. NEVER silently treats corrupt text as 0.
+         * When a stored numeric value cannot be parsed into BigDecimal:
+         *  - preserves the original text untouched in SQLite,
+         *  - records CORRUPT_DECIMAL_VALUE in integrity_conflicts with table/record/field,
+         *  - returns null so callers skip any backfill that depends on the corrupt value.
+         */
+        private fun parseDecimalStrict(
+            db: SupportSQLiteDatabase,
+            raw: String?,
+            tableName: String,
+            recordId: String,
+            fieldName: String,
+            nullableAllowed: Boolean = false
+        ): BigDecimal? {
+            if (raw == null) {
+                return if (nullableAllowed) BigDecimal.ZERO else {
+                    recordMigrationConflict(
+                        db = db,
+                        id = "corrupt_dec_${tableName}_${recordId}_${fieldName}",
+                        conflictType = "CORRUPT_DECIMAL_VALUE",
+                        tableName = tableName,
+                        recordId = recordId,
+                        relatedId = fieldName,
+                        descriptionAr = "قيمة رقمية فارغة غير صالحة في الجدول ($tableName) السجل ($recordId) الحقل ($fieldName) — تم الحفاظ على القيمة الأصلية دون تصفير"
+                    )
+                    null
+                }
+            }
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) {
+                recordMigrationConflict(
+                    db = db,
+                    id = "corrupt_dec_${tableName}_${recordId}_${fieldName}",
+                    conflictType = "CORRUPT_DECIMAL_VALUE",
+                    tableName = tableName,
+                    recordId = recordId,
+                    relatedId = fieldName,
+                    descriptionAr = "قيمة رقمية نصية فارغة في الجدول ($tableName) السجل ($recordId) الحقل ($fieldName) — تم الحفاظ على القيمة الأصلية دون تصفير"
+                )
+                return null
+            }
+            return try {
+                BigDecimal(trimmed)
+            } catch (_: NumberFormatException) {
+                recordMigrationConflict(
+                    db = db,
+                    id = "corrupt_dec_${tableName}_${recordId}_${fieldName}",
+                    conflictType = "CORRUPT_DECIMAL_VALUE",
+                    tableName = tableName,
+                    recordId = recordId,
+                    relatedId = fieldName,
+                    descriptionAr = "قيمة رقمية تالفة ('$trimmed') في الجدول ($tableName) السجل ($recordId) الحقل ($fieldName) — تم الحفاظ عليها دون تحويلها لصفر ومنع أي استكمال يعتمد عليها"
+                )
+                null
+            }
+        }
 
         private fun ensureIntegrityConflictsTable(db: SupportSQLiteDatabase) {
             db.execSQL(
@@ -493,6 +548,7 @@ abstract class HesabatiDatabase : RoomDatabase() {
                     val isDivisible: Boolean
                 )
                 val legacyLots = mutableMapOf<String, LegacyLot>()
+                val corruptLotIds = mutableSetOf<String>()
                 db.query(
                     """
                     SELECT id, karat, currencyCode, originalGrossWeightGrams, remainingGrossWeightGrams,
@@ -501,16 +557,27 @@ abstract class HesabatiDatabase : RoomDatabase() {
                     """.trimIndent()
                 ).use { cursor ->
                     while (cursor.moveToNext()) {
+                        val lotId = cursor.getString(0)
+                        val origGross = parseDecimalStrict(db, cursor.getString(3), "gold_lots", lotId, "originalGrossWeightGrams")
+                        val remGross = parseDecimalStrict(db, cursor.getString(4), "gold_lots", lotId, "remainingGrossWeightGrams")
+                        val origNonGold = parseDecimalStrict(db, cursor.getString(5), "gold_lots", lotId, "nonGoldWeightGrams")
+                        val purchasePrice = parseDecimalStrict(db, cursor.getString(6), "gold_lots", lotId, "purchasePrice")
+                        val craftingFee = parseDecimalStrict(db, cursor.getString(7), "gold_lots", lotId, "craftingFee")
+                        val commission = parseDecimalStrict(db, cursor.getString(8), "gold_lots", lotId, "commission")
+                        if (origGross == null || remGross == null || origNonGold == null ||
+                            purchasePrice == null || craftingFee == null || commission == null
+                        ) {
+                            corruptLotIds.add(lotId)
+                            continue
+                        }
                         val lot = LegacyLot(
-                            id = cursor.getString(0),
+                            id = lotId,
                             karat = cursor.getString(1) ?: "24",
                             currencyCode = cursor.getString(2) ?: "USD",
-                            origGross = parseDecimal(cursor.getString(3)),
-                            remGross = parseDecimal(cursor.getString(4)),
-                            origNonGold = parseDecimal(cursor.getString(5)),
-                            totalCost = parseDecimal(cursor.getString(6))
-                                .add(parseDecimal(cursor.getString(7)))
-                                .add(parseDecimal(cursor.getString(8))),
+                            origGross = origGross,
+                            remGross = remGross,
+                            origNonGold = origNonGold,
+                            totalCost = purchasePrice.add(craftingFee).add(commission),
                             isDivisible = cursor.getInt(9) != 0
                         )
                         legacyLots[lot.id] = lot
@@ -530,18 +597,26 @@ abstract class HesabatiDatabase : RoomDatabase() {
                     "SELECT id, goldLotId, soldGrossWeightGrams, allocatedCostBasis, currencyCode FROM gold_disposals"
                 ).use { cursor ->
                     while (cursor.moveToNext()) {
+                        val dispId = cursor.getString(0)
+                        val lotId = cursor.getString(1)
+                        val soldGross = parseDecimalStrict(db, cursor.getString(2), "gold_disposals", dispId, "soldGrossWeightGrams")
+                        val allocatedCost = parseDecimalStrict(db, cursor.getString(3), "gold_disposals", dispId, "allocatedCostBasis")
+                        if (soldGross == null || allocatedCost == null) {
+                            corruptLotIds.add(lotId)
+                            continue
+                        }
                         val d = LegacyDisposal(
-                            id = cursor.getString(0),
-                            lotId = cursor.getString(1),
-                            soldGross = parseDecimal(cursor.getString(2)),
-                            allocatedCostBasis = parseDecimal(cursor.getString(3)),
+                            id = dispId,
+                            lotId = lotId,
+                            soldGross = soldGross,
+                            allocatedCostBasis = allocatedCost,
                             currencyCode = cursor.getString(4) ?: "USD"
                         )
                         disposalsByLot.getOrPut(d.lotId) { mutableListOf() }.add(d)
                     }
                 }
 
-                legacyLots.values.forEach { lot ->
+                legacyLots.values.filter { it.id !in corruptLotIds }.forEach { lot ->
                     val lotDisposals = disposalsByLot[lot.id].orEmpty()
                     val disposedCostSum = lotDisposals.fold(BigDecimal.ZERO) { acc, d -> acc.add(d.allocatedCostBasis) }
                     val remBookCost = when {
@@ -755,10 +830,13 @@ abstract class HesabatiDatabase : RoomDatabase() {
                     while (cursor.moveToNext()) {
                         val dispId = cursor.getString(0)
                         val lotId = cursor.getString(1)
-                        val soldGross = parseDecimal(cursor.getString(2))
-                        val soldNonGold = parseDecimal(cursor.getString(3))
-                        val origGross = parseDecimal(cursor.getString(4))
-                        val origNonGold = parseDecimal(cursor.getString(5))
+                        val soldGross = parseDecimalStrict(db, cursor.getString(2), "gold_disposals", dispId, "soldGrossWeightGrams")
+                        val soldNonGold = parseDecimalStrict(db, cursor.getString(3), "gold_disposals", dispId, "soldNonGoldWeightGrams")
+                        val origGross = parseDecimalStrict(db, cursor.getString(4), "gold_lots", lotId, "originalGrossWeightGrams")
+                        val origNonGold = parseDecimalStrict(db, cursor.getString(5), "gold_lots", lotId, "nonGoldWeightGrams")
+                        if (soldGross == null || soldNonGold == null || origGross == null || origNonGold == null) {
+                            continue
+                        }
                         val isDivisible = cursor.getInt(6) != 0
                         val isPartial = origGross > BigDecimal.ZERO && soldGross.compareTo(origGross) != 0
                         if (origNonGold > BigDecimal.ZERO && soldNonGold.compareTo(BigDecimal.ZERO) == 0 && (isPartial || !isDivisible)) {
@@ -817,10 +895,12 @@ abstract class HesabatiDatabase : RoomDatabase() {
                 if (companyOwnerMap.isEmpty()) return
 
                 // Compute ledger cash balance per (ownerId, sourceType, currencyCode, walletId)
+                // FIX 30 & 31: strict decimal parsing; never drop negative balances before comparison!
                 val ledgerCashByOwnerSourceCurWallet = mutableMapOf<Triple<String, String, String>, MutableMap<String, BigDecimal>>()
+                val corruptLedgerGroups = mutableSetOf<Triple<String, String, String>>()
                 db.query(
                     """
-                    SELECT jl.ownerId, jl.fundingSourceType, UPPER(jl.currencyCode), jl.walletId, jl.debit, jl.credit
+                    SELECT jl.id, jl.ownerId, jl.fundingSourceType, UPPER(jl.currencyCode), jl.walletId, jl.debit, jl.credit
                     FROM journal_lines jl
                     INNER JOIN journal_entries je ON jl.journalEntryId = je.id
                     INNER JOIN financial_transactions ft ON je.transactionId = ft.id
@@ -831,18 +911,24 @@ abstract class HesabatiDatabase : RoomDatabase() {
                     """.trimIndent()
                 ).use { cursor ->
                     while (cursor.moveToNext()) {
-                        val ownerId = cursor.getString(0)
-                        val sourceType = cursor.getString(1)
-                        val cur = cursor.getString(2)
-                        val walletId = cursor.getString(3)
-                        val net = parseDecimal(cursor.getString(4)).subtract(parseDecimal(cursor.getString(5)))
+                        val lineId = cursor.getString(0)
+                        val ownerId = cursor.getString(1)
+                        val sourceType = cursor.getString(2)
+                        val cur = cursor.getString(3)
+                        val walletId = cursor.getString(4)
                         val key = Triple(ownerId, sourceType, cur)
+                        val debit = parseDecimalStrict(db, cursor.getString(5), "journal_lines", lineId, "debit")
+                        val credit = parseDecimalStrict(db, cursor.getString(6), "journal_lines", lineId, "credit")
+                        if (debit == null || credit == null) {
+                            corruptLedgerGroups.add(key)
+                            continue
+                        }
+                        val net = debit.subtract(credit)
                         val walletMap = ledgerCashByOwnerSourceCurWallet.getOrPut(key) { mutableMapOf() }
                         walletMap[walletId] = (walletMap[walletId] ?: BigDecimal.ZERO).add(net)
                     }
                 }
 
-                // Helper to backfill a source type (advances or collections)
                 data class ActiveSourceRecord(
                     val id: String,
                     val companyId: String,
@@ -853,24 +939,82 @@ abstract class HesabatiDatabase : RoomDatabase() {
                     val createdAt: Long
                 )
 
-                fun processSourceRecords(sourceType: String, records: List<ActiveSourceRecord>) {
+                fun processSourceRecords(
+                    sourceType: String,
+                    records: List<ActiveSourceRecord>,
+                    corruptGroups: Set<Triple<String, String, String>>
+                ) {
                     val grouped = records.groupBy { Triple(it.ownerId, sourceType, it.currencyCode.uppercase()) }
                     grouped.forEach { (key, groupRecords) ->
-                        val walletBalances = ledgerCashByOwnerSourceCurWallet[key].orEmpty()
-                            .filterValues { it > BigDecimal.ZERO }
-                        val sumByOriginalWallet = groupRecords.groupBy { it.walletId }
-                            .mapValues { (_, list) -> list.fold(BigDecimal.ZERO) { acc, r -> acc.add(r.remaining) } }
-                            .filterValues { it > BigDecimal.ZERO }
+                        if (key in corruptLedgerGroups || key in corruptGroups) {
+                            return@forEach
+                        }
+                        val positiveRecords = groupRecords.filter { it.remaining > BigDecimal.ZERO }
+                        val negativeRecords = groupRecords.filter { it.remaining < BigDecimal.ZERO }
+                        val rawWalletBalances = ledgerCashByOwnerSourceCurWallet[key].orEmpty()
+                            .filterValues { it.compareTo(BigDecimal.ZERO) != 0 }
+                        val negativeLedgerWallets = rawWalletBalances.filterValues { it < BigDecimal.ZERO }
 
-                        val exactWalletMatch = walletBalances.keys == sumByOriginalWallet.keys &&
-                            walletBalances.all { (wId, bal) ->
+                        // FIX 30: Negative balances in ledger or operational records are explicit conflicts — NEVER hidden!
+                        if (negativeRecords.isNotEmpty() || negativeLedgerWallets.isNotEmpty()) {
+                            val companyId = groupRecords.first().companyId
+                            recordMigrationConflict(
+                                db = db,
+                                id = "mig_custody_neg_${key.first}_${key.second}_${key.third}",
+                                conflictType = "LEGACY_NEGATIVE_CUSTODY_BALANCE",
+                                tableName = "custody_source_wallet_allocations",
+                                recordId = companyId,
+                                relatedId = "${key.second}:${key.third}",
+                                descriptionAr = "تعارض رصيد سالب في العهدة (${key.second}/${key.third}) أثناء الترحيل — تم منع إنشاء تخصيصات وهمية"
+                            )
+                            return@forEach
+                        }
+
+                        if (positiveRecords.isEmpty()) {
+                            // No positive operational balance; verify ledger doesn't hold unbacked positive custody cash
+                            if (rawWalletBalances.isNotEmpty()) {
+                                val companyId = groupRecords.first().companyId
+                                recordMigrationConflict(
+                                    db = db,
+                                    id = "mig_custody_orphan_ledger_${key.first}_${key.second}_${key.third}",
+                                    conflictType = "LEGACY_CUSTODY_WALLET_AMBIGUITY",
+                                    tableName = "custody_source_wallet_allocations",
+                                    recordId = companyId,
+                                    relatedId = "${key.second}:${key.third}",
+                                    descriptionAr = "يوجد رصيد نقدي في دفتر الأستاذ للعهدة (${key.second}/${key.third}) دون سجل تشغيلي موجب مطابق"
+                                )
+                            }
+                            return@forEach
+                        }
+
+                        // FIX 30: If operational records have positive balance but ledger has ZERO cash, record conflict!
+                        // Removed `|| walletBalances.isEmpty()` which previously fabricated phantom allocations.
+                        if (rawWalletBalances.isEmpty()) {
+                            val companyId = positiveRecords.first().companyId
+                            recordMigrationConflict(
+                                db = db,
+                                id = "mig_custody_no_ledger_${key.first}_${key.second}_${key.third}",
+                                conflictType = "LEGACY_CUSTODY_MISSING_IN_LEDGER",
+                                tableName = "custody_source_wallet_allocations",
+                                recordId = companyId,
+                                relatedId = "${key.second}:${key.third}",
+                                descriptionAr = "توجد سجلات عهدة تشغيلية موجبة (${key.second}/${key.third}) دون رصيد مطابق في دفتر الأستاذ — تم تسجيل تعارض بدلاً من إنشاء تخصيص مزيف"
+                            )
+                            return@forEach
+                        }
+
+                        val sumByOriginalWallet = positiveRecords.groupBy { it.walletId }
+                            .mapValues { (_, list) -> list.fold(BigDecimal.ZERO) { acc, r -> acc.add(r.remaining) } }
+                            .filterValues { it.compareTo(BigDecimal.ZERO) != 0 }
+
+                        val exactWalletMatch = rawWalletBalances.keys == sumByOriginalWallet.keys &&
+                            rawWalletBalances.all { (wId, bal) ->
                                 (sumByOriginalWallet[wId] ?: BigDecimal.ZERO).compareTo(bal) == 0
                             }
 
                         when {
-                            exactWalletMatch || walletBalances.isEmpty() -> {
-                                // Provable 1-to-1 match with original wallets
-                                groupRecords.filter { it.remaining > BigDecimal.ZERO }.forEach { rec ->
+                            exactWalletMatch -> {
+                                positiveRecords.forEach { rec ->
                                     db.execSQL(
                                         """
                                         INSERT OR IGNORE INTO `custody_source_wallet_allocations`
@@ -892,12 +1036,11 @@ abstract class HesabatiDatabase : RoomDatabase() {
                                     )
                                 }
                             }
-                            groupRecords.count { it.remaining > BigDecimal.ZERO } == 1 -> {
-                                // Single active source record: exact distribution across wallets is provable from ledger
-                                val single = groupRecords.first { it.remaining > BigDecimal.ZERO }
-                                val ledgerTotal = walletBalances.values.fold(BigDecimal.ZERO) { a, b -> a.add(b) }
+                            positiveRecords.size == 1 -> {
+                                val single = positiveRecords.first()
+                                val ledgerTotal = rawWalletBalances.values.fold(BigDecimal.ZERO) { a, b -> a.add(b) }
                                 if (ledgerTotal.compareTo(single.remaining) == 0) {
-                                    walletBalances.forEach { (wId, wBal) ->
+                                    rawWalletBalances.forEach { (wId, wBal) ->
                                         db.execSQL(
                                             """
                                             INSERT OR IGNORE INTO `custody_source_wallet_allocations`
@@ -931,8 +1074,7 @@ abstract class HesabatiDatabase : RoomDatabase() {
                                 }
                             }
                             else -> {
-                                // Multiple active records across transferred wallets: cannot guess without inventing ownership
-                                val companyId = groupRecords.first().companyId
+                                val companyId = positiveRecords.first().companyId
                                 recordMigrationConflict(
                                     db = db,
                                     id = "mig_custody_ambig_${key.first}_${key.second}_${key.third}",
@@ -948,6 +1090,7 @@ abstract class HesabatiDatabase : RoomDatabase() {
                 }
 
                 val activeAdvances = mutableListOf<ActiveSourceRecord>()
+                val corruptAdvanceGroups = mutableSetOf<Triple<String, String, String>>()
                 db.query(
                     """
                     SELECT a.id, a.companyId, a.walletId, a.currencyCode, a.amount, a.spentAmount, a.returnedAmount, a.receivedAtEpochMs
@@ -957,25 +1100,33 @@ abstract class HesabatiDatabase : RoomDatabase() {
                     """.trimIndent()
                 ).use { cursor ->
                     while (cursor.moveToNext()) {
+                        val recId = cursor.getString(0)
                         val compId = cursor.getString(1)
                         val ownerId = companyOwnerMap[compId] ?: continue
-                        val remaining = parseDecimal(cursor.getString(4))
-                            .subtract(parseDecimal(cursor.getString(5)))
-                            .subtract(parseDecimal(cursor.getString(6)))
+                        val cur = cursor.getString(3)
+                        val amt = parseDecimalStrict(db, cursor.getString(4), "advances", recId, "amount")
+                        val spent = parseDecimalStrict(db, cursor.getString(5), "advances", recId, "spentAmount")
+                        val returned = parseDecimalStrict(db, cursor.getString(6), "advances", recId, "returnedAmount")
+                        if (amt == null || spent == null || returned == null) {
+                            corruptAdvanceGroups.add(Triple(ownerId, "COMPANY_ADVANCE", cur.uppercase()))
+                            continue
+                        }
+                        val remaining = amt.subtract(spent).subtract(returned)
                         activeAdvances += ActiveSourceRecord(
-                            id = cursor.getString(0),
+                            id = recId,
                             companyId = compId,
                             ownerId = ownerId,
                             walletId = cursor.getString(2),
-                            currencyCode = cursor.getString(3),
+                            currencyCode = cur,
                             remaining = remaining,
                             createdAt = cursor.getLong(7)
                         )
                     }
                 }
-                processSourceRecords("COMPANY_ADVANCE", activeAdvances)
+                processSourceRecords("COMPANY_ADVANCE", activeAdvances, corruptAdvanceGroups)
 
                 val activeCollections = mutableListOf<ActiveSourceRecord>()
+                val corruptCollectionGroups = mutableSetOf<Triple<String, String, String>>()
                 db.query(
                     """
                     SELECT c.id, c.companyId, c.walletId, c.currencyCode, c.amount, c.handedOverAmount, c.spentFromCollectionAmount, c.refundedAmount, c.collectedAtEpochMs
@@ -985,29 +1136,444 @@ abstract class HesabatiDatabase : RoomDatabase() {
                     """.trimIndent()
                 ).use { cursor ->
                     while (cursor.moveToNext()) {
+                        val recId = cursor.getString(0)
                         val compId = cursor.getString(1)
                         val ownerId = companyOwnerMap[compId] ?: continue
-                        val remaining = parseDecimal(cursor.getString(4))
-                            .subtract(parseDecimal(cursor.getString(5)))
-                            .subtract(parseDecimal(cursor.getString(6)))
-                            .subtract(parseDecimal(cursor.getString(7)))
+                        val cur = cursor.getString(3)
+                        val amt = parseDecimalStrict(db, cursor.getString(4), "collections", recId, "amount")
+                        val handed = parseDecimalStrict(db, cursor.getString(5), "collections", recId, "handedOverAmount")
+                        val spent = parseDecimalStrict(db, cursor.getString(6), "collections", recId, "spentFromCollectionAmount")
+                        val refunded = parseDecimalStrict(db, cursor.getString(7), "collections", recId, "refundedAmount")
+                        if (amt == null || handed == null || spent == null || refunded == null) {
+                            corruptCollectionGroups.add(Triple(ownerId, "CUSTOMER_COLLECTION", cur.uppercase()))
+                            continue
+                        }
+                        val remaining = amt.subtract(handed).subtract(spent).subtract(refunded)
                         activeCollections += ActiveSourceRecord(
-                            id = cursor.getString(0),
+                            id = recId,
                             companyId = compId,
                             ownerId = ownerId,
                             walletId = cursor.getString(2),
-                            currencyCode = cursor.getString(3),
+                            currencyCode = cur,
                             remaining = remaining,
                             createdAt = cursor.getLong(8)
                         )
                     }
                 }
-                processSourceRecords("CUSTOMER_COLLECTION", activeCollections)
+                processSourceRecords("CUSTOMER_COLLECTION", activeCollections, corruptCollectionGroups)
+            }
+        }
+
+        /**
+         * Non-destructive Schema v4 -> v5 migration (FIX 19, 21, 28, 29, 30, 31, 33, 41):
+         * - Adds operation_executions.fingerprintVersion (default 1 for historical rows; new rows use 2).
+         * - Adds composite keyset pagination index on financial_transactions (transactionDateEpochMs, createdAtEpochMs, id).
+         * - Adds isReversed, reversedAtEpochMs, reversalTransactionId to advances, collections, company_expenses, handovers
+         *   and backfills isReversed=1 for any records whose financial_transactions.status = 'REVERSED'.
+         * - Adds ownerId, fundingSourceType, idempotencyKey, ledgerRevisionSnapshot, isReversed, reversedAtEpochMs
+         *   and adjustmentTransactionId index on reconciliations.
+         * - Backfills missing fields on historical transaction_allocations strictly from provable joins (FIX 29).
+         * - Audits V4 custody_source_wallet_allocations against actual ledger cash balances (including negatives) without
+         *   deleting or randomly redistributing historical data (FIX 30).
+         * - Scans core decimal fields strictly and logs CORRUPT_DECIMAL_VALUE conflicts without zeroing (FIX 31).
+         */
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                ensureIntegrityConflictsTable(db)
+
+                // 1. FIX 33: Operation execution fingerprint versioning (legacy rows = v1)
+                db.execSQL("ALTER TABLE `operation_executions` ADD COLUMN `fingerprintVersion` INTEGER NOT NULL DEFAULT 1")
+
+                // 2. FIX 41: Keyset pagination composite index on financial_transactions
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_financial_transactions_transactionDateEpochMs_createdAtEpochMs_id` ON `financial_transactions` (`transactionDateEpochMs`, `createdAtEpochMs`, `id`)")
+
+                // 3. FIX 19: Non-destructive reversal audit fields on operational custody/expense/handover records
+                val reversibleTables = listOf("advances", "collections", "company_expenses", "handovers")
+                reversibleTables.forEach { table ->
+                    db.execSQL("ALTER TABLE `$table` ADD COLUMN `isReversed` INTEGER NOT NULL DEFAULT 0")
+                    db.execSQL("ALTER TABLE `$table` ADD COLUMN `reversedAtEpochMs` INTEGER")
+                    db.execSQL("ALTER TABLE `$table` ADD COLUMN `reversalTransactionId` TEXT")
+                    db.execSQL(
+                        """
+                        UPDATE `$table`
+                        SET `isReversed` = 1,
+                            `reversalTransactionId` = (
+                                SELECT rl.reversalTransactionId FROM `reversal_links` rl
+                                WHERE rl.originalTransactionId = `$table`.transactionId
+                                LIMIT 1
+                            ),
+                            `reversedAtEpochMs` = (
+                                SELECT rl.createdAtEpochMs FROM `reversal_links` rl
+                                WHERE rl.originalTransactionId = `$table`.transactionId
+                                LIMIT 1
+                            )
+                        WHERE transactionId IN (
+                            SELECT id FROM `financial_transactions` WHERE status = 'REVERSED'
+                        )
+                        """.trimIndent()
+                    )
+                }
+
+                // 4. FIX 21: Reconciliation owner/source/idempotency/reversal audit fields
+                db.execSQL("ALTER TABLE `reconciliations` ADD COLUMN `ownerId` TEXT")
+                db.execSQL("ALTER TABLE `reconciliations` ADD COLUMN `fundingSourceType` TEXT")
+                db.execSQL("ALTER TABLE `reconciliations` ADD COLUMN `idempotencyKey` TEXT")
+                db.execSQL("ALTER TABLE `reconciliations` ADD COLUMN `ledgerRevisionSnapshot` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `reconciliations` ADD COLUMN `isReversed` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `reconciliations` ADD COLUMN `reversedAtEpochMs` INTEGER")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_reconciliations_adjustmentTransactionId` ON `reconciliations` (`adjustmentTransactionId`)")
+                db.execSQL(
+                    """
+                    UPDATE `reconciliations`
+                    SET `isReversed` = 1
+                    WHERE adjustmentTransactionId IS NOT NULL
+                      AND adjustmentTransactionId IN (
+                          SELECT id FROM `financial_transactions` WHERE status = 'REVERSED'
+                      )
+                    """.trimIndent()
+                )
+
+                // 5. FIX 31: Strict decimal scan on core monetary tables (never zeroes corrupt strings)
+                auditCorruptDecimalsV5(db)
+
+                // 6. FIX 29: Deterministic backfill of missing historical transaction_allocations metadata
+                backfillHistoricalTransactionAllocationsV5(db)
+
+                // 7. FIX 30: Audit existing V4 custody_source_wallet_allocations vs ledger (including negatives)
+                auditV4CustodyAllocationsAgainstLedger(db)
+
+                // 8. Re-ensure SQLite uniqueness triggers remain installed
+                installUniquenessTriggers(db)
+            }
+
+            private fun auditCorruptDecimalsV5(db: SupportSQLiteDatabase) {
+                val scans = listOf(
+                    Triple("financial_transactions", "id", listOf("amount")),
+                    Triple("journal_lines", "id", listOf("debit", "credit", "functionalDebit", "functionalCredit")),
+                    Triple("advances", "id", listOf("amount", "spentAmount", "approvedAmount", "returnedAmount")),
+                    Triple("collections", "id", listOf("amount", "handedOverAmount", "spentFromCollectionAmount", "approvedExpenseAmount", "refundedAmount")),
+                    Triple("custody_source_wallet_allocations", "id", listOf("remainingAmount")),
+                    Triple("gold_lots", "id", listOf("originalGrossWeightGrams", "remainingGrossWeightGrams", "nonGoldWeightGrams", "remainingNonGoldWeightGrams", "remainingBookCost")),
+                    Triple("debts", "id", listOf("originalAmount", "paidAmount")),
+                    Triple("reconciliations", "id", listOf("bookBalance", "actualCountedBalance", "variance"))
+                )
+                scans.forEach { (table, idCol, cols) ->
+                    val selectCols = (listOf(idCol) + cols).joinToString(", ") { "`$it`" }
+                    db.query("SELECT $selectCols FROM `$table`").use { cursor ->
+                        while (cursor.moveToNext()) {
+                            val recId = cursor.getString(0)
+                            cols.forEachIndexed { idx, col ->
+                                parseDecimalStrict(db, cursor.getString(idx + 1), table, recId, col)
+                            }
+                        }
+                    }
+                }
+            }
+
+            private fun backfillHistoricalTransactionAllocationsV5(db: SupportSQLiteDatabase) {
+                val targetKinds = setOf(
+                    "WALLET_TRANSFER_CUSTODY",
+                    "INTERCOMPANY_LENDER",
+                    "INTERCOMPANY_SETTLE_DEBTOR",
+                    "INTERCOMPANY_SETTLE_CREDITOR",
+                    "CUSTODY_SALARY",
+                    "CUSTOMER_REFUND"
+                )
+                val ownerToCompany = mutableMapOf<String, String>()
+                db.query("SELECT id, ownerId FROM companies").use { c ->
+                    while (c.moveToNext()) ownerToCompany[c.getString(1)] = c.getString(0)
+                }
+
+                data class RawAlloc(
+                    val id: String,
+                    val txId: String,
+                    val kind: String,
+                    val companyId: String?,
+                    val walletId: String?,
+                    val sourceType: String?,
+                    val advanceId: String?,
+                    val collectionId: String?,
+                    val referenceId: String?
+                )
+
+                val incomplete = mutableListOf<RawAlloc>()
+                db.query(
+                    """
+                    SELECT id, transactionId, allocationKind, companyId, walletId, sourceType, advanceId, collectionId, referenceId
+                    FROM transaction_allocations
+                    WHERE companyId IS NULL OR walletId IS NULL OR sourceType IS NULL
+                    """.trimIndent()
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val kind = c.getString(2)
+                        if (kind in targetKinds) {
+                            incomplete += RawAlloc(
+                                id = c.getString(0),
+                                txId = c.getString(1),
+                                kind = kind,
+                                companyId = c.getString(3),
+                                walletId = c.getString(4),
+                                sourceType = c.getString(5),
+                                advanceId = c.getString(6),
+                                collectionId = c.getString(7),
+                                referenceId = c.getString(8)
+                            )
+                        }
+                    }
+                }
+                if (incomplete.isEmpty()) return
+
+                fun querySingleString(sql: String, args: Array<Any?>): String? {
+                    db.query(sql, args).use { c ->
+                        if (!c.moveToFirst()) return null
+                        val first = if (c.isNull(0)) null else c.getString(0)
+                        if (c.moveToNext()) return null // ambiguous multiple rows
+                        return first
+                    }
+                }
+
+                incomplete.forEach { alloc ->
+                    // Mutually exclusive advanceId / collectionId check
+                    if (!alloc.advanceId.isNullOrBlank() && !alloc.collectionId.isNullOrBlank()) {
+                        recordMigrationConflict(
+                            db = db,
+                            id = "v5_alloc_both_sources_${alloc.id}",
+                            conflictType = "LEGACY_INCOMPLETE_ALLOCATION",
+                            tableName = "transaction_allocations",
+                            recordId = alloc.id,
+                            relatedId = alloc.txId,
+                            descriptionAr = "تعارض تخصيص تاريخي (${alloc.kind}): يحتوي على advanceId وcollectionId معاً"
+                        )
+                        return@forEach
+                    }
+
+                    // Determine sourceType strictly from advanceId / collectionId
+                    val derivedSource = when {
+                        !alloc.sourceType.isNullOrBlank() -> alloc.sourceType
+                        !alloc.advanceId.isNullOrBlank() -> "COMPANY_ADVANCE"
+                        !alloc.collectionId.isNullOrBlank() -> "CUSTOMER_COLLECTION"
+                        else -> null
+                    }
+
+                    // Determine companyId strictly from source record or linked financing/transaction
+                    val sourceCompany = when {
+                        !alloc.advanceId.isNullOrBlank() -> querySingleString("SELECT companyId FROM advances WHERE id = ?", arrayOf(alloc.advanceId))
+                        !alloc.collectionId.isNullOrBlank() -> querySingleString("SELECT companyId FROM collections WHERE id = ?", arrayOf(alloc.collectionId))
+                        else -> null
+                    }
+
+                    var resolvedCompany = alloc.companyId ?: sourceCompany
+                    var resolvedWallet = alloc.walletId
+                    var resolvedSource = derivedSource
+                    var conflictReason: String? = null
+
+                    if (alloc.companyId != null && sourceCompany != null && alloc.companyId != sourceCompany) {
+                        conflictReason = "تعارض companyId في التخصيص مع سجل السلفة/المقبوض"
+                    }
+
+                    when (alloc.kind) {
+                        "WALLET_TRANSFER_CUSTODY" -> {
+                            // Original tx walletId is the sender wallet; verify against CASH credit journal line
+                            val txWallet = querySingleString("SELECT walletId FROM financial_transactions WHERE id = ?", arrayOf(alloc.txId))
+                            val txOwner = querySingleString("SELECT ownerId FROM financial_transactions WHERE id = ?", arrayOf(alloc.txId))
+                            val creditWallets = mutableSetOf<String>()
+                            db.query(
+                                """
+                                SELECT DISTINCT jl.walletId FROM journal_lines jl
+                                INNER JOIN journal_entries je ON jl.journalEntryId = je.id
+                                WHERE je.transactionId = ? AND jl.accountRole = 'CASH' AND jl.walletId IS NOT NULL AND jl.credit != '0'
+                                """.trimIndent(),
+                                arrayOf(alloc.txId)
+                            ).use { c -> while (c.moveToNext()) creditWallets.add(c.getString(0)) }
+
+                            if (resolvedCompany == null && txOwner != null) {
+                                resolvedCompany = ownerToCompany[txOwner]
+                            }
+                            if (resolvedWallet == null) {
+                                resolvedWallet = when {
+                                    creditWallets.size == 1 && (txWallet == null || creditWallets.first() == txWallet) -> creditWallets.first()
+                                    creditWallets.isEmpty() && !txWallet.isNullOrBlank() -> txWallet
+                                    else -> {
+                                        conflictReason = "تعذر إثبات محفظة الإرسال لتحويل العهدة التاريخي (${alloc.txId}) بشكل قطعي"
+                                        null
+                                    }
+                                }
+                            }
+                        }
+
+                        "INTERCOMPANY_LENDER" -> {
+                            val financings = mutableListOf<Triple<String, String, String>>()
+                            val sql = if (!alloc.referenceId.isNullOrBlank()) {
+                                "SELECT lenderCompanyId, walletId, sourceType FROM intercompany_financings WHERE id = ?"
+                            } else {
+                                "SELECT lenderCompanyId, walletId, sourceType FROM intercompany_financings WHERE transactionId = ?"
+                            }
+                            val arg = if (!alloc.referenceId.isNullOrBlank()) alloc.referenceId else alloc.txId
+                            db.query(sql, arrayOf(arg)).use { c ->
+                                while (c.moveToNext()) {
+                                    financings += Triple(c.getString(0), c.getString(1), c.getString(2))
+                                }
+                            }
+                            val matching = financings.filter { (lComp, _, lSrc) ->
+                                (resolvedCompany == null || lComp == resolvedCompany) &&
+                                    (resolvedSource == null || lSrc == resolvedSource)
+                            }
+                            if (matching.size == 1) {
+                                val (lComp, lWal, lSrc) = matching.first()
+                                if (resolvedCompany == null) resolvedCompany = lComp
+                                if (resolvedWallet == null) resolvedWallet = lWal
+                                if (resolvedSource == null) resolvedSource = lSrc
+                            } else if (resolvedCompany == null || resolvedWallet == null || resolvedSource == null) {
+                                conflictReason = "تخصيص تمويل بين الشركات (${alloc.id}) يطابق ${matching.size} سجل تمويل ولا يمكن استنتاجه قطعياً"
+                            }
+                        }
+
+                        "INTERCOMPANY_SETTLE_DEBTOR", "INTERCOMPANY_SETTLE_CREDITOR" -> {
+                            val isDebtor = alloc.kind == "INTERCOMPANY_SETTLE_DEBTOR"
+                            val rows = mutableListOf<Triple<String, String, String>>()
+                            db.query(
+                                """
+                                SELECT icf.borrowerCompanyId, icf.lenderCompanyId,
+                                       ics.debtorWalletId, ics.creditorWalletId,
+                                       ics.debtorSourceType, ics.creditorSourceType
+                                FROM intercompany_settlements ics
+                                INNER JOIN intercompany_financings icf ON ics.financingId = icf.id
+                                WHERE ics.settlementTransactionId = ?
+                                """.trimIndent(),
+                                arrayOf(alloc.txId)
+                            ).use { c ->
+                                while (c.moveToNext()) {
+                                    rows += if (isDebtor) {
+                                        Triple(c.getString(0), c.getString(2), c.getString(4))
+                                    } else {
+                                        Triple(c.getString(1), c.getString(3), c.getString(5))
+                                    }
+                                }
+                            }
+                            if (rows.size == 1) {
+                                val (cId, wId, sType) = rows.first()
+                                if (resolvedCompany == null) resolvedCompany = cId
+                                else if (resolvedCompany != cId) conflictReason = "تعارض شركة تخصيص التسوية مع سجل التسوية"
+                                if (resolvedWallet == null) resolvedWallet = wId
+                                if (resolvedSource == null) resolvedSource = sType
+                            } else if (resolvedCompany == null || resolvedWallet == null || resolvedSource == null) {
+                                conflictReason = "تعذر ربط تخصيص تسوية الشركات (${alloc.id}) بسجل تسوية واحد"
+                            }
+                        }
+
+                        "CUSTODY_SALARY", "CUSTOMER_REFUND" -> {
+                            // Strictly prove walletId from referenceId ONLY IF it matches the CASH credit line on the original transaction
+                            val creditWallets = mutableSetOf<String>()
+                            db.query(
+                                """
+                                SELECT DISTINCT jl.walletId FROM journal_lines jl
+                                INNER JOIN journal_entries je ON jl.journalEntryId = je.id
+                                WHERE je.transactionId = ? AND jl.accountRole = 'CASH' AND jl.walletId IS NOT NULL AND jl.credit != '0'
+                                """.trimIndent(),
+                                arrayOf(alloc.txId)
+                            ).use { c -> while (c.moveToNext()) creditWallets.add(c.getString(0)) }
+
+                            if (resolvedWallet == null) {
+                                val refWallet = alloc.referenceId?.takeIf { it.isNotBlank() }
+                                resolvedWallet = when {
+                                    refWallet != null && creditWallets.size == 1 && creditWallets.first() == refWallet -> refWallet
+                                    refWallet == null && creditWallets.size == 1 -> creditWallets.first()
+                                    else -> {
+                                        conflictReason = "تعذر إثبات محفظة الصرف الفعلية للتخصيص (${alloc.kind}/${alloc.id}) — لا يُسمح بالتخمين"
+                                        null
+                                    }
+                                }
+                            }
+                            if (alloc.kind == "CUSTOMER_REFUND" && resolvedSource == null) {
+                                resolvedSource = "CUSTOMER_COLLECTION"
+                            }
+                        }
+                    }
+
+                    if (conflictReason == null && !resolvedCompany.isNullOrBlank() && !resolvedWallet.isNullOrBlank() && !resolvedSource.isNullOrBlank()) {
+                        db.execSQL(
+                            "UPDATE `transaction_allocations` SET `companyId` = ?, `walletId` = ?, `sourceType` = ? WHERE `id` = ?",
+                            arrayOf(resolvedCompany, resolvedWallet, resolvedSource, alloc.id)
+                        )
+                    } else {
+                        recordMigrationConflict(
+                            db = db,
+                            id = "v5_alloc_incomplete_${alloc.id}",
+                            conflictType = "LEGACY_INCOMPLETE_ALLOCATION",
+                            tableName = "transaction_allocations",
+                            recordId = alloc.id,
+                            relatedId = alloc.txId,
+                            descriptionAr = conflictReason ?: "تخصيص تاريخي ناقص (${alloc.kind}) للحركة (${alloc.txId}) — يتطلب مراجعة يدوية قبل العكس"
+                        )
+                    }
+                }
+            }
+
+            private fun auditV4CustodyAllocationsAgainstLedger(db: SupportSQLiteDatabase) {
+                val ledgerMap = mutableMapOf<List<String>, BigDecimal>()
+                db.query(
+                    """
+                    SELECT jl.id, jl.ownerId, jl.fundingSourceType, UPPER(jl.currencyCode), jl.walletId, jl.debit, jl.credit
+                    FROM journal_lines jl
+                    INNER JOIN journal_entries je ON jl.journalEntryId = je.id
+                    INNER JOIN financial_transactions ft ON je.transactionId = ft.id
+                    WHERE ft.status != 'DRAFT'
+                      AND jl.accountRole = 'CASH'
+                      AND jl.walletId IS NOT NULL
+                      AND jl.fundingSourceType IN ('COMPANY_ADVANCE', 'CUSTOMER_COLLECTION')
+                    """.trimIndent()
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val lineId = c.getString(0)
+                        val d = parseDecimalStrict(db, c.getString(5), "journal_lines", lineId, "debit") ?: continue
+                        val cr = parseDecimalStrict(db, c.getString(6), "journal_lines", lineId, "credit") ?: continue
+                        val key = listOf(c.getString(1), c.getString(2), c.getString(3), c.getString(4))
+                        ledgerMap[key] = (ledgerMap[key] ?: BigDecimal.ZERO).add(d).subtract(cr)
+                    }
+                }
+
+                val cwaMap = mutableMapOf<List<String>, BigDecimal>()
+                db.query(
+                    "SELECT id, ownerId, sourceType, UPPER(currencyCode), walletId, remainingAmount FROM custody_source_wallet_allocations"
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val id = c.getString(0)
+                        val rem = parseDecimalStrict(db, c.getString(5), "custody_source_wallet_allocations", id, "remainingAmount") ?: continue
+                        val key = listOf(c.getString(1), c.getString(2), c.getString(3), c.getString(4))
+                        cwaMap[key] = (cwaMap[key] ?: BigDecimal.ZERO).add(rem)
+                    }
+                }
+
+                val allKeys = (ledgerMap.keys + cwaMap.keys).distinct()
+                allKeys.forEach { key ->
+                    val ledgerBal = ledgerMap[key] ?: BigDecimal.ZERO
+                    val cwaBal = cwaMap[key] ?: BigDecimal.ZERO
+                    if (ledgerBal < BigDecimal.ZERO || cwaBal < BigDecimal.ZERO) {
+                        recordMigrationConflict(
+                            db = db,
+                            id = "v5_custody_neg_${key.joinToString("_")}",
+                            conflictType = "LEGACY_NEGATIVE_CUSTODY_BALANCE",
+                            tableName = "custody_source_wallet_allocations",
+                            recordId = key[3],
+                            relatedId = "${key[0]}:${key[1]}:${key[2]}",
+                            descriptionAr = "رُصد رصيد عهدة سالب في قاعدة V4 (الأستاذ=${normalizeDecimalStr(ledgerBal)}، التخصيص=${normalizeDecimalStr(cwaBal)}) للمحفظة (${key[3]}) — تم الحفاظ على السجل للمراجعة"
+                        )
+                    } else if (ledgerBal.compareTo(cwaBal) != 0) {
+                        recordMigrationConflict(
+                            db = db,
+                            id = "v5_custody_mismatch_${key.joinToString("_")}",
+                            conflictType = "LEGACY_CUSTODY_LEDGER_MISMATCH",
+                            tableName = "custody_source_wallet_allocations",
+                            recordId = key[3],
+                            relatedId = "${key[0]}:${key[1]}:${key[2]}",
+                            descriptionAr = "تباين تاريخي في قاعدة V4 بين تخصيص العهدة (${normalizeDecimalStr(cwaBal)}) ورصيد دفتر الأستاذ (${normalizeDecimalStr(ledgerBal)}) للعملة (${key[2]})"
+                        )
+                    }
+                }
             }
         }
 
         fun createEncrypted(context: Context, passphraseBytes: ByteArray): HesabatiDatabase {
-            // Load native SQLCipher library safely
             System.loadLibrary("sqlcipher")
             val factory = SupportOpenHelperFactory(passphraseBytes)
             return Room.databaseBuilder(
@@ -1016,7 +1582,7 @@ abstract class HesabatiDatabase : RoomDatabase() {
                 DB_NAME
             )
                 .openHelperFactory(factory)
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                 .addCallback(integrityTriggersCallback)
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
                 .build()
@@ -1038,7 +1604,7 @@ abstract class HesabatiDatabase : RoomDatabase() {
                 stagingDbFile.absolutePath
             )
                 .openHelperFactory(factory)
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                 .addCallback(integrityTriggersCallback)
                 .build()
         }
@@ -1055,7 +1621,7 @@ abstract class HesabatiDatabase : RoomDatabase() {
                 HesabatiDatabase::class.java,
                 stagingDbFile.absolutePath
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                 .addCallback(integrityTriggersCallback)
                 .allowMainThreadQueries()
                 .build()
@@ -1069,7 +1635,7 @@ abstract class HesabatiDatabase : RoomDatabase() {
                 context.applicationContext,
                 HesabatiDatabase::class.java
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                 .addCallback(integrityTriggersCallback)
                 .allowMainThreadQueries()
                 .build()

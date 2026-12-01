@@ -118,11 +118,17 @@ interface CoreAdminDao {
     @Query("SELECT * FROM audit_logs ORDER BY createdAtEpochMs DESC LIMIT 300")
     fun observeAuditLogs(): Flow<List<AuditLogEntity>>
 
+    @Query("SELECT * FROM currencies WHERE UPPER(code) = UPPER(:code) LIMIT 1")
+    suspend fun getCurrencyByCode(code: String): CurrencyEntity?
+
     @Upsert
     suspend fun upsertIntegrityConflict(conflict: IntegrityConflictEntity)
 
     @Query("SELECT * FROM integrity_conflicts WHERE isResolved = 0 ORDER BY detectedAtEpochMs DESC")
     fun observeUnresolvedIntegrityConflicts(): Flow<List<IntegrityConflictEntity>>
+
+    @Query("SELECT * FROM integrity_conflicts ORDER BY isResolved ASC, detectedAtEpochMs DESC")
+    fun observeAllIntegrityConflicts(): Flow<List<IntegrityConflictEntity>>
 
     @Query("SELECT * FROM integrity_conflicts WHERE isResolved = 0 ORDER BY detectedAtEpochMs DESC")
     suspend fun getUnresolvedIntegrityConflicts(): List<IntegrityConflictEntity>
@@ -130,9 +136,32 @@ interface CoreAdminDao {
     @Query("SELECT * FROM integrity_conflicts ORDER BY detectedAtEpochMs DESC")
     suspend fun getAllIntegrityConflictsOnce(): List<IntegrityConflictEntity>
 
+    @Query("SELECT * FROM integrity_conflicts WHERE id = :id LIMIT 1")
+    suspend fun getIntegrityConflictById(id: String): IntegrityConflictEntity?
+
+    @Query("SELECT COUNT(*) FROM integrity_conflicts WHERE isResolved = 0")
+    suspend fun countUnresolvedIntegrityConflicts(): Int
+
+    @Query("UPDATE integrity_conflicts SET isResolved = 1, resolutionNote = :resolutionNote, resolvedAtEpochMs = :resolvedAtEpochMs WHERE id = :id")
+    suspend fun markIntegrityConflictResolved(id: String, resolutionNote: String, resolvedAtEpochMs: Long)
+
     @Query("SELECT COUNT(*) FROM integrity_conflicts WHERE isResolved = 0 AND tableName = :tableName AND recordId = :recordId")
     suspend fun countUnresolvedConflictsForRecord(tableName: String, recordId: String): Int
 }
+
+data class JournalLineBalanceProjection(
+    val journalEntryId: String,
+    val accountRole: com.example.hesabati.core.accounting.AccountRole,
+    val ownerId: String,
+    val walletId: String?,
+    val fundingSourceType: com.example.hesabati.core.model.FundingSourceType?,
+    val currencyCode: String,
+    val debit: java.math.BigDecimal,
+    val credit: java.math.BigDecimal,
+    val functionalCurrencyCode: String,
+    val functionalDebit: java.math.BigDecimal,
+    val functionalCredit: java.math.BigDecimal
+)
 
 @Dao
 interface LedgerDao {
@@ -145,13 +174,179 @@ interface LedgerDao {
     @Update
     suspend fun updateTransaction(tx: FinancialTransactionEntity)
 
-    @Query("SELECT * FROM financial_transactions ORDER BY transactionDateEpochMs DESC, createdAtEpochMs DESC")
+    @Query("SELECT * FROM financial_transactions ORDER BY transactionDateEpochMs DESC, createdAtEpochMs DESC, id DESC")
     fun observeAllTransactions(): Flow<List<FinancialTransactionEntity>>
+
+    @Query("SELECT * FROM financial_transactions ORDER BY transactionDateEpochMs DESC, createdAtEpochMs DESC, id DESC LIMIT :limit")
+    fun observeRecentTransactions(limit: Int = 10): Flow<List<FinancialTransactionEntity>>
+
+    @Query("SELECT COUNT(*) FROM financial_transactions")
+    fun observeTransactionCount(): Flow<Int>
+
+    @Query("""
+        SELECT COUNT(*) FROM financial_transactions
+        WHERE UPPER(currencyCode) = UPPER(:currencyCode)
+           OR UPPER(COALESCE(secondaryCurrencyCode, '')) = UPPER(:currencyCode)
+    """)
+    suspend fun countTransactionsByCurrency(currencyCode: String): Int
+
+    @Query("""
+        SELECT COUNT(*) FROM journal_lines
+        WHERE UPPER(currencyCode) = UPPER(:currencyCode)
+           OR UPPER(functionalCurrencyCode) = UPPER(:currencyCode)
+    """)
+    suspend fun countJournalLinesByCurrency(currencyCode: String): Int
+
+    @Query("""
+        SELECT * FROM financial_transactions
+        ORDER BY transactionDateEpochMs DESC, createdAtEpochMs DESC, id DESC
+        LIMIT :limit
+    """)
+    suspend fun getTransactionsPage(limit: Int = 50): List<FinancialTransactionEntity>
+
+    @Query("""
+        SELECT * FROM financial_transactions
+        WHERE (transactionDateEpochMs < :lastTxDate)
+           OR (transactionDateEpochMs = :lastTxDate AND createdAtEpochMs < :lastCreatedAt)
+           OR (transactionDateEpochMs = :lastTxDate AND createdAtEpochMs = :lastCreatedAt AND id < :lastId)
+        ORDER BY transactionDateEpochMs DESC, createdAtEpochMs DESC, id DESC
+        LIMIT :limit
+    """)
+    suspend fun getTransactionsPageAfter(
+        lastTxDate: Long,
+        lastCreatedAt: Long,
+        lastId: String,
+        limit: Int = 50
+    ): List<FinancialTransactionEntity>
+
+    @Query("""
+        SELECT * FROM financial_transactions
+        WHERE (:typeFilter IS NULL OR transactionType = :typeFilter)
+          AND (:companyIdFilter IS NULL OR companyId = :companyIdFilter)
+          AND (:fromEpochMs IS NULL OR transactionDateEpochMs >= :fromEpochMs)
+          AND (:toEpochMs IS NULL OR transactionDateEpochMs < :toEpochMs)
+          AND (
+              :scopeFilter IS NULL
+              OR :scopeFilter = 'ALL'
+              OR (:scopeFilter = 'REVERSED' AND (status = 'REVERSED' OR transactionType = 'REVERSAL'))
+              OR (:scopeFilter = 'COMPANY' AND companyId IS NOT NULL)
+              OR (:scopeFilter = 'PERSONAL' AND companyId IS NULL)
+          )
+          AND (
+              :escapedQuery = ''
+              OR description LIKE '%' || :escapedQuery || '%' ESCAPE '\'
+              OR documentNumber LIKE '%' || :escapedQuery || '%' ESCAPE '\'
+              OR transactionType LIKE '%' || :escapedQuery || '%' ESCAPE '\'
+              OR amount LIKE '%' || :escapedQuery || '%' ESCAPE '\'
+              OR currencyCode LIKE '%' || :escapedQuery || '%' ESCAPE '\'
+              OR (:hasMatchedTypes = 1 AND transactionType IN (:matchedTypesByLabel))
+          )
+        ORDER BY transactionDateEpochMs DESC, createdAtEpochMs DESC, id DESC
+        LIMIT :limit
+    """)
+    suspend fun searchTransactionsPage(
+        escapedQuery: String,
+        typeFilter: String? = null,
+        companyIdFilter: String? = null,
+        fromEpochMs: Long? = null,
+        toEpochMs: Long? = null,
+        scopeFilter: String? = null,
+        hasMatchedTypes: Int = 0,
+        matchedTypesByLabel: List<String> = listOf("__NONE__"),
+        limit: Int = 50
+    ): List<FinancialTransactionEntity>
+
+    @Query("""
+        SELECT * FROM financial_transactions
+        WHERE (:typeFilter IS NULL OR transactionType = :typeFilter)
+          AND (:companyIdFilter IS NULL OR companyId = :companyIdFilter)
+          AND (:fromEpochMs IS NULL OR transactionDateEpochMs >= :fromEpochMs)
+          AND (:toEpochMs IS NULL OR transactionDateEpochMs < :toEpochMs)
+          AND (
+              :scopeFilter IS NULL
+              OR :scopeFilter = 'ALL'
+              OR (:scopeFilter = 'REVERSED' AND (status = 'REVERSED' OR transactionType = 'REVERSAL'))
+              OR (:scopeFilter = 'COMPANY' AND companyId IS NOT NULL)
+              OR (:scopeFilter = 'PERSONAL' AND companyId IS NULL)
+          )
+          AND (
+              :escapedQuery = ''
+              OR description LIKE '%' || :escapedQuery || '%' ESCAPE '\'
+              OR documentNumber LIKE '%' || :escapedQuery || '%' ESCAPE '\'
+              OR transactionType LIKE '%' || :escapedQuery || '%' ESCAPE '\'
+              OR amount LIKE '%' || :escapedQuery || '%' ESCAPE '\'
+              OR currencyCode LIKE '%' || :escapedQuery || '%' ESCAPE '\'
+              OR (:hasMatchedTypes = 1 AND transactionType IN (:matchedTypesByLabel))
+          )
+          AND (
+              (transactionDateEpochMs < :lastTxDate)
+              OR (transactionDateEpochMs = :lastTxDate AND createdAtEpochMs < :lastCreatedAt)
+              OR (transactionDateEpochMs = :lastTxDate AND createdAtEpochMs = :lastCreatedAt AND id < :lastId)
+          )
+        ORDER BY transactionDateEpochMs DESC, createdAtEpochMs DESC, id DESC
+        LIMIT :limit
+    """)
+    suspend fun searchTransactionsPageAfter(
+        escapedQuery: String,
+        typeFilter: String? = null,
+        companyIdFilter: String? = null,
+        fromEpochMs: Long? = null,
+        toEpochMs: Long? = null,
+        scopeFilter: String? = null,
+        hasMatchedTypes: Int = 0,
+        matchedTypesByLabel: List<String> = listOf("__NONE__"),
+        lastTxDate: Long,
+        lastCreatedAt: Long,
+        lastId: String,
+        limit: Int = 50
+    ): List<FinancialTransactionEntity>
+
+    @Query("""
+        SELECT * FROM financial_transactions
+        WHERE companyId = :companyId
+        ORDER BY transactionDateEpochMs DESC, createdAtEpochMs DESC, id DESC
+        LIMIT :limit
+    """)
+    suspend fun getCompanyTransactionsPage(companyId: String, limit: Int = 50): List<FinancialTransactionEntity>
+
+    @Query("""
+        SELECT * FROM financial_transactions
+        WHERE companyId = :companyId
+          AND (
+              (transactionDateEpochMs < :lastTxDate)
+              OR (transactionDateEpochMs = :lastTxDate AND createdAtEpochMs < :lastCreatedAt)
+              OR (transactionDateEpochMs = :lastTxDate AND createdAtEpochMs = :lastCreatedAt AND id < :lastId)
+          )
+        ORDER BY transactionDateEpochMs DESC, createdAtEpochMs DESC, id DESC
+        LIMIT :limit
+    """)
+    suspend fun getCompanyTransactionsPageAfter(
+        companyId: String,
+        lastTxDate: Long,
+        lastCreatedAt: Long,
+        lastId: String,
+        limit: Int = 50
+    ): List<FinancialTransactionEntity>
+
+    @Query("""
+        SELECT * FROM financial_transactions
+        WHERE transactionDateEpochMs >= :startInclusive AND transactionDateEpochMs < :endExclusive
+        ORDER BY transactionDateEpochMs DESC, createdAtEpochMs DESC, id DESC
+    """)
+    suspend fun getTransactionsInRange(startInclusive: Long, endExclusive: Long): List<FinancialTransactionEntity>
+
+    @Query("""
+        SELECT * FROM financial_transactions
+        WHERE companyId = :companyId
+          AND transactionDateEpochMs >= :startInclusive AND transactionDateEpochMs < :endExclusive
+        ORDER BY transactionDateEpochMs DESC, createdAtEpochMs DESC, id DESC
+    """)
+    suspend fun getTransactionsForCompanyInRange(companyId: String, startInclusive: Long, endExclusive: Long): List<FinancialTransactionEntity>
 
     @Query("SELECT * FROM financial_transactions WHERE id = :id")
     suspend fun getTransactionById(id: String): FinancialTransactionEntity?
 
-    @Query("SELECT * FROM financial_transactions WHERE companyId = :companyId ORDER BY transactionDateEpochMs DESC")
+    @Query("SELECT * FROM financial_transactions WHERE companyId = :companyId ORDER BY transactionDateEpochMs DESC, createdAtEpochMs DESC, id DESC")
     fun observeCompanyTransactions(companyId: String): Flow<List<FinancialTransactionEntity>>
 
     @Insert(onConflict = OnConflictStrategy.ABORT)
@@ -169,10 +364,37 @@ interface LedgerDao {
     @Query("""
         SELECT jl.* FROM journal_lines jl
         INNER JOIN journal_entries je ON jl.journalEntryId = je.id
+        WHERE je.transactionId = :txId
+    """)
+    suspend fun getPostedJournalLinesForTransaction(txId: String): List<JournalLineEntity>
+
+    @Query("""
+        SELECT jl.* FROM journal_lines jl
+        INNER JOIN journal_entries je ON jl.journalEntryId = je.id
         INNER JOIN financial_transactions ft ON je.transactionId = ft.id
         WHERE ft.status != 'DRAFT'
     """)
     fun observeAllPostedJournalLines(): Flow<List<JournalLineEntity>>
+
+    @Query("""
+        SELECT jl.journalEntryId, jl.accountRole, jl.ownerId, jl.walletId, jl.fundingSourceType,
+               jl.currencyCode, jl.debit, jl.credit, jl.functionalCurrencyCode, jl.functionalDebit, jl.functionalCredit
+        FROM journal_lines jl
+        INNER JOIN journal_entries je ON jl.journalEntryId = je.id
+        INNER JOIN financial_transactions ft ON je.transactionId = ft.id
+        WHERE ft.status != 'DRAFT'
+    """)
+    fun observeAllPostedLineProjections(): Flow<List<JournalLineBalanceProjection>>
+
+    @Query("""
+        SELECT jl.journalEntryId, jl.accountRole, jl.ownerId, jl.walletId, jl.fundingSourceType,
+               jl.currencyCode, jl.debit, jl.credit, jl.functionalCurrencyCode, jl.functionalDebit, jl.functionalCredit
+        FROM journal_lines jl
+        INNER JOIN journal_entries je ON jl.journalEntryId = je.id
+        INNER JOIN financial_transactions ft ON je.transactionId = ft.id
+        WHERE ft.status != 'DRAFT'
+    """)
+    suspend fun getAllPostedLineProjections(): List<JournalLineBalanceProjection>
 
     @Query("""
         SELECT jl.* FROM journal_lines jl
@@ -363,6 +585,37 @@ interface ProfessionalDao {
     @Query("SELECT * FROM customers WHERE id = :id")
     suspend fun getCustomerById(id: String): CustomerEntity?
 
+    @Query("""
+        SELECT c.* FROM customers c
+        INNER JOIN company_customers cc ON c.id = cc.customerId
+        WHERE cc.companyId = :companyId
+          AND c.isActive = 1
+          AND (
+              :escapedNormalizedQuery = ''
+              OR c.normalizedSearchName LIKE '%' || :escapedNormalizedQuery || '%' ESCAPE '\'
+              OR c.shortSearchName LIKE '%' || :escapedNormalizedQuery || '%' ESCAPE '\'
+              OR c.normalizedPrimaryPhone LIKE '%' || :escapedNormalizedQuery || '%' ESCAPE '\'
+          )
+        ORDER BY c.fullName ASC
+        LIMIT :limit OFFSET :offset
+    """)
+    suspend fun searchCustomersForCompany(
+        companyId: String,
+        escapedNormalizedQuery: String,
+        limit: Int = 50,
+        offset: Int = 0
+    ): List<CustomerEntity>
+
+    @Query("""
+        SELECT COUNT(*) FROM customers c
+        INNER JOIN company_customers cc ON c.id = cc.customerId
+        WHERE cc.companyId = :companyId AND c.isActive = 1
+    """)
+    suspend fun countCustomersForCompany(companyId: String): Int
+
+    @Query("SELECT * FROM customers WHERE isActive = 1 AND (normalizedSearchName LIKE '%' || :q || '%' ESCAPE '\\' OR normalizedPrimaryPhone LIKE '%' || :q || '%' ESCAPE '\\') ORDER BY fullName ASC LIMIT :limit")
+    suspend fun searchCustomersOnce(q: String, limit: Int = 20): List<CustomerEntity>
+
     @Query("SELECT * FROM company_customers")
     fun observeCompanyCustomerLinks(): Flow<List<CompanyCustomerLinkEntity>>
 
@@ -375,15 +628,24 @@ interface ProfessionalDao {
     @Query("SELECT * FROM customer_import_batches ORDER BY createdAtEpochMs DESC LIMIT 20")
     fun observeImportBatches(): Flow<List<CustomerImportBatchEntity>>
 
-    // Advances
+    // Advances (FIX 19: active views exclude isReversed = 1; historical rows are never deleted)
     @Upsert
     suspend fun upsertAdvance(advance: AdvanceEntity)
 
-    @Query("SELECT * FROM advances ORDER BY receivedAtEpochMs DESC")
+    @Update
+    suspend fun updateAdvance(advance: AdvanceEntity)
+
+    @Query("SELECT * FROM advances WHERE isReversed = 0 ORDER BY receivedAtEpochMs DESC")
     fun observeAllAdvances(): Flow<List<AdvanceEntity>>
 
-    @Query("SELECT * FROM advances WHERE companyId = :companyId ORDER BY receivedAtEpochMs DESC")
+    @Query("SELECT * FROM advances WHERE companyId = :companyId AND isReversed = 0 ORDER BY receivedAtEpochMs DESC")
     fun observeCompanyAdvances(companyId: String): Flow<List<AdvanceEntity>>
+
+    @Query("SELECT * FROM advances WHERE companyId = :companyId AND isReversed = 0 ORDER BY receivedAtEpochMs DESC LIMIT :limit OFFSET :offset")
+    suspend fun getCompanyAdvancesPage(companyId: String, limit: Int = 50, offset: Int = 0): List<AdvanceEntity>
+
+    @Query("SELECT * FROM advances WHERE companyId = :companyId AND isReversed = 0 ORDER BY receivedAtEpochMs DESC")
+    suspend fun getCompanyAdvances(companyId: String): List<AdvanceEntity>
 
     @Query("SELECT * FROM advances WHERE id = :id")
     suspend fun getAdvanceById(id: String): AdvanceEntity?
@@ -398,6 +660,7 @@ interface ProfessionalDao {
         SELECT a.* FROM advances a
         LEFT JOIN financial_transactions ft ON a.transactionId = ft.id
         WHERE a.companyId = :companyId AND a.currencyCode = :currency
+          AND a.isReversed = 0
           AND (ft.status IS NULL OR ft.status != 'REVERSED')
         ORDER BY a.receivedAtEpochMs ASC
     """)
@@ -407,11 +670,20 @@ interface ProfessionalDao {
     @Upsert
     suspend fun upsertCollection(collection: CollectionEntity)
 
-    @Query("SELECT * FROM collections ORDER BY collectedAtEpochMs DESC")
+    @Update
+    suspend fun updateCollection(collection: CollectionEntity)
+
+    @Query("SELECT * FROM collections WHERE isReversed = 0 ORDER BY collectedAtEpochMs DESC")
     fun observeAllCollections(): Flow<List<CollectionEntity>>
 
-    @Query("SELECT * FROM collections WHERE companyId = :companyId ORDER BY collectedAtEpochMs DESC")
+    @Query("SELECT * FROM collections WHERE companyId = :companyId AND isReversed = 0 ORDER BY collectedAtEpochMs DESC")
     fun observeCompanyCollections(companyId: String): Flow<List<CollectionEntity>>
+
+    @Query("SELECT * FROM collections WHERE companyId = :companyId AND isReversed = 0 ORDER BY collectedAtEpochMs DESC LIMIT :limit OFFSET :offset")
+    suspend fun getCompanyCollectionsPage(companyId: String, limit: Int = 50, offset: Int = 0): List<CollectionEntity>
+
+    @Query("SELECT * FROM collections WHERE companyId = :companyId AND isReversed = 0 ORDER BY collectedAtEpochMs DESC")
+    suspend fun getCompanyCollections(companyId: String): List<CollectionEntity>
 
     @Query("SELECT * FROM collections WHERE id = :id")
     suspend fun getCollectionById(id: String): CollectionEntity?
@@ -426,6 +698,7 @@ interface ProfessionalDao {
         SELECT c.* FROM collections c
         LEFT JOIN financial_transactions ft ON c.transactionId = ft.id
         WHERE c.companyId = :companyId AND c.currencyCode = :currency
+          AND c.isReversed = 0
           AND (ft.status IS NULL OR ft.status != 'REVERSED')
         ORDER BY c.collectedAtEpochMs ASC
     """)
@@ -435,17 +708,26 @@ interface ProfessionalDao {
     @Upsert
     suspend fun upsertCompanyExpense(expense: CompanyExpenseEntity)
 
+    @Update
+    suspend fun updateCompanyExpense(expense: CompanyExpenseEntity)
+
     @Upsert
     suspend fun insertExpenseFundingSplits(splits: List<ExpenseFundingSplitEntity>)
 
     @Update
     suspend fun updateExpenseFundingSplit(split: ExpenseFundingSplitEntity)
 
-    @Query("SELECT * FROM company_expenses ORDER BY expenseDateEpochMs DESC")
+    @Query("SELECT * FROM company_expenses WHERE isReversed = 0 ORDER BY expenseDateEpochMs DESC")
     fun observeAllCompanyExpenses(): Flow<List<CompanyExpenseEntity>>
 
-    @Query("SELECT * FROM company_expenses WHERE companyId = :companyId ORDER BY expenseDateEpochMs DESC")
+    @Query("SELECT * FROM company_expenses WHERE companyId = :companyId AND isReversed = 0 ORDER BY expenseDateEpochMs DESC")
     fun observeCompanyExpenses(companyId: String): Flow<List<CompanyExpenseEntity>>
+
+    @Query("SELECT * FROM company_expenses WHERE companyId = :companyId AND isReversed = 0 ORDER BY expenseDateEpochMs DESC LIMIT :limit OFFSET :offset")
+    suspend fun getCompanyExpensesPage(companyId: String, limit: Int = 50, offset: Int = 0): List<CompanyExpenseEntity>
+
+    @Query("SELECT * FROM company_expenses WHERE companyId = :companyId AND isReversed = 0 ORDER BY expenseDateEpochMs DESC")
+    suspend fun getCompanyExpenses(companyId: String): List<CompanyExpenseEntity>
 
     @Query("SELECT * FROM company_expenses WHERE id = :id")
     suspend fun getCompanyExpenseById(id: String): CompanyExpenseEntity?
@@ -470,6 +752,7 @@ interface ProfessionalDao {
         INNER JOIN company_expenses ce ON efs.companyExpenseId = ce.id
         LEFT JOIN financial_transactions ft ON ce.transactionId = ft.id
         WHERE ce.companyId = :companyId AND ce.currencyCode = :currencyCode
+          AND ce.isReversed = 0
           AND (ft.status IS NULL OR ft.status != 'REVERSED')
         ORDER BY ce.expenseDateEpochMs ASC
     """)
@@ -479,20 +762,32 @@ interface ProfessionalDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertHandover(handover: HandoverEntity)
 
+    @Update
+    suspend fun updateHandover(handover: HandoverEntity)
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertHandoverAllocations(allocations: List<HandoverAllocationEntity>)
 
-    @Query("SELECT * FROM handovers ORDER BY handedOverAtEpochMs DESC")
+    @Query("SELECT * FROM handovers WHERE isReversed = 0 ORDER BY handedOverAtEpochMs DESC")
     fun observeAllHandovers(): Flow<List<HandoverEntity>>
 
-    @Query("SELECT * FROM handovers WHERE companyId = :companyId ORDER BY handedOverAtEpochMs DESC")
+    @Query("SELECT * FROM handovers WHERE companyId = :companyId AND isReversed = 0 ORDER BY handedOverAtEpochMs DESC")
     fun observeCompanyHandovers(companyId: String): Flow<List<HandoverEntity>>
+
+    @Query("SELECT * FROM handovers WHERE companyId = :companyId AND isReversed = 0 ORDER BY handedOverAtEpochMs DESC")
+    suspend fun getCompanyHandovers(companyId: String): List<HandoverEntity>
+
+    @Query("SELECT * FROM handovers")
+    suspend fun getAllHandoversOnce(): List<HandoverEntity>
 
     @Query("SELECT * FROM handovers WHERE transactionId = :txId LIMIT 1")
     suspend fun getHandoverByTransactionId(txId: String): HandoverEntity?
 
     @Query("SELECT * FROM handover_allocations WHERE handoverId = :handoverId")
     suspend fun getHandoverAllocations(handoverId: String): List<HandoverAllocationEntity>
+
+    @Query("SELECT * FROM handover_allocations")
+    suspend fun getAllHandoverAllocationsOnce(): List<HandoverAllocationEntity>
 
     @Query("DELETE FROM handovers WHERE id = :id")
     suspend fun deleteHandoverById(id: String)
@@ -528,10 +823,14 @@ interface ProfessionalDao {
     @Query("SELECT * FROM settlements WHERE companyId = :companyId ORDER BY recordedAtEpochMs DESC")
     fun observeCompanySettlements(companyId: String): Flow<List<SettlementEntity>>
 
+    @Query("SELECT * FROM settlements WHERE companyId = :companyId ORDER BY recordedAtEpochMs DESC LIMIT :limit OFFSET :offset")
+    suspend fun getCompanySettlementsPage(companyId: String, limit: Int = 50, offset: Int = 0): List<SettlementEntity>
+
     @Query("""
         SELECT a.* FROM advances a
         LEFT JOIN financial_transactions ft ON a.transactionId = ft.id
         WHERE a.companyId = :companyId AND a.walletId = :walletId AND UPPER(a.currencyCode) = UPPER(:currency)
+          AND a.isReversed = 0
           AND (ft.status IS NULL OR ft.status != 'REVERSED')
         ORDER BY a.receivedAtEpochMs ASC
     """)
@@ -541,6 +840,7 @@ interface ProfessionalDao {
         SELECT c.* FROM collections c
         LEFT JOIN financial_transactions ft ON c.transactionId = ft.id
         WHERE c.companyId = :companyId AND c.walletId = :walletId AND UPPER(c.currencyCode) = UPPER(:currency)
+          AND c.isReversed = 0
           AND (ft.status IS NULL OR ft.status != 'REVERSED')
         ORDER BY c.collectedAtEpochMs ASC
     """)
@@ -800,6 +1100,21 @@ interface ClosingReportingDao {
 
     @Query("SELECT * FROM reconciliations ORDER BY reconciledAtEpochMs DESC")
     fun observeReconciliations(): Flow<List<ReconciliationEntity>>
+
+    @Query("SELECT * FROM reconciliations WHERE isReversed = 0 ORDER BY reconciledAtEpochMs DESC")
+    fun observeActiveReconciliations(): Flow<List<ReconciliationEntity>>
+
+    @Query("SELECT * FROM reconciliations WHERE id = :id LIMIT 1")
+    suspend fun getReconciliationById(id: String): ReconciliationEntity?
+
+    @Query("SELECT * FROM reconciliations WHERE adjustmentTransactionId = :txId LIMIT 1")
+    suspend fun getReconciliationByAdjustmentTransactionId(txId: String): ReconciliationEntity?
+
+    @Query("SELECT * FROM reconciliations WHERE idempotencyKey = :key LIMIT 1")
+    suspend fun getReconciliationByIdempotencyKey(key: String): ReconciliationEntity?
+
+    @Query("SELECT * FROM reconciliations ORDER BY reconciledAtEpochMs DESC")
+    suspend fun getAllReconciliationsOnce(): List<ReconciliationEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertDailyClosing(closing: DailyClosingEntity)

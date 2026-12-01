@@ -29,6 +29,13 @@ data class TransactionEntryDraft(
     val splitFromAdvance: String = "",
     val splitFromCollection: String = "",
     val splitFromPersonal: String = "",
+    val splitFromOtherCompany: String = "",
+    val advSplitWalletId: String = "",
+    val colSplitWalletId: String = "",
+    val personalSplitWalletId: String = "",
+    val otherCompanySplitWalletId: String = "",
+    val otherCompanyLenderId: String = "",
+    val otherCompanyLenderSource: String = FundingSourceType.COMPANY_ADVANCE.name,
     val handoverSourceName: String = FundingSourceType.CUSTOMER_COLLECTION.name,
     val handoverRecipient: String = "",
     val salaryFromCompanyCustody: Boolean = false,
@@ -45,6 +52,9 @@ data class TransactionEntryDraft(
     fun toSingleFundingSource(): FundingSourceType =
         runCatching { FundingSourceType.valueOf(singleFundingSourceName) }.getOrDefault(FundingSourceType.COMPANY_ADVANCE)
 
+    fun toOtherCompanyLenderSource(): FundingSourceType =
+        runCatching { FundingSourceType.valueOf(otherCompanyLenderSource) }.getOrDefault(FundingSourceType.COMPANY_ADVANCE)
+
     fun toHandoverSource(): FundingSourceType =
         runCatching { FundingSourceType.valueOf(handoverSourceName) }.getOrDefault(FundingSourceType.CUSTOMER_COLLECTION)
 
@@ -58,6 +68,7 @@ data class TransactionEntryDraft(
             splitFromAdvance.isNotBlank() ||
             splitFromCollection.isNotBlank() ||
             splitFromPersonal.isNotBlank() ||
+            splitFromOtherCompany.isNotBlank() ||
             attachmentUri.isNotBlank()
 
     fun summaryArabic(): String {
@@ -90,6 +101,13 @@ data class TransactionEntryDraft(
             "sa" to splitFromAdvance,
             "sc" to splitFromCollection,
             "sp" to splitFromPersonal,
+            "soc" to splitFromOtherCompany,
+            "aw" to advSplitWalletId,
+            "cw" to colSplitWalletId,
+            "pw" to personalSplitWalletId,
+            "ocw" to otherCompanySplitWalletId,
+            "ocl" to otherCompanyLenderId,
+            "ocls" to otherCompanyLenderSource,
             "hs" to handoverSourceName,
             "hr" to handoverRecipient,
             "sfc" to salaryFromCompanyCustody.toString(),
@@ -159,6 +177,13 @@ data class TransactionEntryDraft(
                 splitFromAdvance = map["sa"] ?: "",
                 splitFromCollection = map["sc"] ?: "",
                 splitFromPersonal = map["sp"] ?: "",
+                splitFromOtherCompany = map["soc"] ?: "",
+                advSplitWalletId = map["aw"] ?: "",
+                colSplitWalletId = map["cw"] ?: "",
+                personalSplitWalletId = map["pw"] ?: "",
+                otherCompanySplitWalletId = map["ocw"] ?: "",
+                otherCompanyLenderId = map["ocl"] ?: "",
+                otherCompanyLenderSource = map["ocls"] ?: FundingSourceType.COMPANY_ADVANCE.name,
                 handoverSourceName = map["hs"] ?: FundingSourceType.CUSTOMER_COLLECTION.name,
                 handoverRecipient = map["hr"] ?: "",
                 salaryFromCompanyCustody = map["sfc"]?.toBooleanStrictOrNull() ?: false,
@@ -187,6 +212,104 @@ data class LearnedSuggestion(
     val sameTypeMatch: Boolean = false,
     val matchTier: Int = 0
 )
+
+/**
+ * V3 FIX 48: Pre-indexed candidate store built ONCE on background data change,
+ * allowing sub-millisecond O(distinct_buckets) filtering on keystrokes without re-normalizing/sorting raw history.
+ */
+class PreIndexedDescriptionCorpus(
+    private val items: List<IndexedDescriptionEntry>
+) {
+    data class IndexedDescriptionEntry(
+        val normalizedText: String,
+        val displayText: String,
+        val totalCount: Int,
+        val countByType: Map<TransactionType, Int>,
+        val lastUsedEpochMs: Long,
+        val preferredCategoryId: String?
+    )
+
+    companion object {
+        val EMPTY = PreIndexedDescriptionCorpus(emptyList())
+    }
+
+    fun search(
+        query: String,
+        currentType: TransactionType? = null,
+        maxResults: Int = 6
+    ): List<LearnedSuggestion> {
+        val trimmedQuery = query.trim()
+        val normQuery = ArabicTextUtils.normalizeArabicSearch(trimmedQuery)
+        val safeLimit = maxResults.coerceIn(1, 7)
+        val matched = ArrayList<LearnedSuggestion>(safeLimit * 2)
+
+        for (entry in items) {
+            if (trimmedQuery.isNotBlank() && entry.displayText.trim().equals(trimmedQuery, ignoreCase = true)) {
+                continue
+            }
+            val tier = SmartInputLearningEngine.computeMatchTier(entry.normalizedText, normQuery) ?: continue
+            val sameType = currentType != null && (entry.countByType[currentType] ?: 0) > 0
+            matched += LearnedSuggestion(
+                text = entry.displayText,
+                usageCount = entry.totalCount,
+                lastUsedEpochMs = entry.lastUsedEpochMs,
+                preferredCategoryId = entry.preferredCategoryId,
+                sameTypeMatch = sameType,
+                matchTier = tier
+            )
+        }
+
+        return matched
+            .sortedWith(
+                compareBy<LearnedSuggestion> { it.matchTier }
+                    .thenByDescending { it.sameTypeMatch }
+                    .thenByDescending { it.usageCount }
+                    .thenByDescending { it.lastUsedEpochMs }
+            )
+            .take(safeLimit)
+    }
+}
+
+class PreIndexedTextCorpus(
+    private val items: List<IndexedTextEntry>
+) {
+    data class IndexedTextEntry(
+        val normalizedText: String,
+        val displayText: String,
+        val secondaryInfo: String,
+        val count: Int,
+        val lastEpochMs: Long
+    )
+
+    companion object {
+        val EMPTY = PreIndexedTextCorpus(emptyList())
+    }
+
+    fun search(query: String, maxResults: Int = 6): List<LearnedSuggestion> {
+        val trimmedQuery = query.trim()
+        val normQuery = ArabicTextUtils.normalizeArabicSearch(trimmedQuery)
+        val safeLimit = maxResults.coerceIn(1, 7)
+        val out = ArrayList<LearnedSuggestion>(safeLimit * 2)
+        for (entry in items) {
+            if (trimmedQuery.isNotBlank() && entry.displayText.trim().equals(trimmedQuery, ignoreCase = true)) continue
+            val tier = SmartInputLearningEngine.computeMatchTier(entry.normalizedText, normQuery) ?: continue
+            out += LearnedSuggestion(
+                text = entry.displayText,
+                usageCount = entry.count,
+                lastUsedEpochMs = entry.lastEpochMs,
+                secondaryInfo = entry.secondaryInfo,
+                matchTier = tier
+            )
+        }
+        return out
+            .sortedWith(
+                compareBy<LearnedSuggestion> { it.matchTier }
+                    .thenByDescending { it.usageCount }
+                    .thenByDescending { it.lastUsedEpochMs }
+            )
+            .take(safeLimit)
+    }
+}
 
 /**
  * 100% offline, deterministic Arabic-aware input learning & autocomplete engine.
@@ -244,44 +367,40 @@ object SmartInputLearningEngine {
     private class DescriptionBucket(
         var latestDisplayText: String,
         var totalCount: Int,
+        var sameTypeCountByType: MutableMap<TransactionType, Int> = mutableMapOf(),
         var sameTypeCount: Int,
         var lastUsedEpochMs: Long,
         val categoryCounts: MutableMap<String, Int> = mutableMapOf()
     )
 
-    fun suggestDescriptions(
-        query: String,
-        transactions: List<FinancialTransactionEntity>,
-        currentType: TransactionType? = null,
-        maxResults: Int = 8
-    ): List<LearnedSuggestion> {
-        val buckets = linkedMapOf<String, DescriptionBucket>()
 
+    fun buildDescriptionIndex(transactions: List<FinancialTransactionEntity>): PreIndexedDescriptionCorpus {
+        val buckets = linkedMapOf<String, DescriptionBucket>()
         for (tx in transactions) {
             if (tx.transactionType == TransactionType.REVERSAL) continue
             if (tx.status == TransactionStatus.REVERSED) continue
             val rawDesc = tx.description.trim()
             if (rawDesc.length < 2) continue
-            // Skip synthetic reversal prefixes if any leaked in
             if (rawDesc.startsWith("عكس:") || rawDesc.startsWith("تعديل حركة")) continue
 
             val norm = ArabicTextUtils.normalizeArabicSearch(rawDesc)
             if (norm.isBlank()) continue
 
-            val isSameType = currentType != null && tx.transactionType == currentType
             val bucket = buckets[norm]
             if (bucket == null) {
                 val created = DescriptionBucket(
                     latestDisplayText = rawDesc,
                     totalCount = 1,
-                    sameTypeCount = if (isSameType) 1 else 0,
+                    sameTypeCount = 0,
                     lastUsedEpochMs = tx.transactionDateEpochMs
                 )
+                created.sameTypeCountByType[tx.transactionType] = 1
                 tx.categoryId?.takeIf { it.isNotBlank() }?.let { created.categoryCounts[it] = 1 }
                 buckets[norm] = created
             } else {
                 bucket.totalCount++
-                if (isSameType) bucket.sameTypeCount++
+                bucket.sameTypeCountByType[tx.transactionType] =
+                    (bucket.sameTypeCountByType[tx.transactionType] ?: 0) + 1
                 if (tx.transactionDateEpochMs >= bucket.lastUsedEpochMs) {
                     bucket.lastUsedEpochMs = tx.transactionDateEpochMs
                     bucket.latestDisplayText = rawDesc
@@ -291,53 +410,21 @@ object SmartInputLearningEngine {
                 }
             }
         }
-
-        val trimmedQuery = query.trim()
-        val normQuery = ArabicTextUtils.normalizeArabicSearch(trimmedQuery)
-        val results = mutableListOf<LearnedSuggestion>()
-
-        for ((norm, bucket) in buckets) {
-            if (trimmedQuery.isNotBlank() && bucket.latestDisplayText.trim().equals(trimmedQuery, ignoreCase = true)) {
-                continue
-            }
-            val tier = computeMatchTier(norm, normQuery) ?: continue
-            val bestCategory = bucket.categoryCounts.maxByOrNull { it.value }?.key
-            results += LearnedSuggestion(
-                text = bucket.latestDisplayText,
-                usageCount = bucket.totalCount,
-                lastUsedEpochMs = bucket.lastUsedEpochMs,
-                preferredCategoryId = bestCategory,
-                sameTypeMatch = bucket.sameTypeCount > 0,
-                matchTier = tier
+        val entries = buckets.map { (norm, b) ->
+            PreIndexedDescriptionCorpus.IndexedDescriptionEntry(
+                normalizedText = norm,
+                displayText = b.latestDisplayText,
+                totalCount = b.totalCount,
+                countByType = b.sameTypeCountByType.toMap(),
+                lastUsedEpochMs = b.lastUsedEpochMs,
+                preferredCategoryId = b.categoryCounts.maxByOrNull { it.value }?.key
             )
         }
-
-        return results
-            .sortedWith(
-                compareBy<LearnedSuggestion> { it.matchTier }
-                    .thenByDescending { it.sameTypeMatch }
-                    .thenByDescending { it.usageCount }
-                    .thenByDescending { it.lastUsedEpochMs }
-            )
-            .take(maxResults)
+        return PreIndexedDescriptionCorpus(entries)
     }
 
-    /**
-     * Generic Arabic-aware suggestion engine for customer names, accountant/recipient names,
-     * debt counterparties, and custom notes.
-     */
-    fun suggestTextItems(
-        query: String,
-        candidates: List<Triple<String, String, Long>>, // (text, secondaryInfo, epochMs)
-        maxResults: Int = 6
-    ): List<LearnedSuggestion> {
-        class SimpleBucket(
-            var display: String,
-            var secondary: String,
-            var count: Int,
-            var lastEpochMs: Long
-        )
-
+    fun buildTextIndex(candidates: List<Triple<String, String, Long>>): PreIndexedTextCorpus {
+        class SimpleBucket(var display: String, var secondary: String, var count: Int, var lastEpochMs: Long)
         val buckets = linkedMapOf<String, SimpleBucket>()
         for ((rawText, secondary, ts) in candidates) {
             val cleaned = rawText.trim()
@@ -356,28 +443,36 @@ object SmartInputLearningEngine {
                 }
             }
         }
-
-        val trimmedQuery = query.trim()
-        val normQuery = ArabicTextUtils.normalizeArabicSearch(trimmedQuery)
-        val out = mutableListOf<LearnedSuggestion>()
-        for ((norm, b) in buckets) {
-            if (trimmedQuery.isNotBlank() && b.display.trim().equals(trimmedQuery, ignoreCase = true)) continue
-            val tier = computeMatchTier(norm, normQuery) ?: continue
-            out += LearnedSuggestion(
-                text = b.display,
-                usageCount = b.count,
-                lastUsedEpochMs = b.lastEpochMs,
+        val entries = buckets.map { (norm, b) ->
+            PreIndexedTextCorpus.IndexedTextEntry(
+                normalizedText = norm,
+                displayText = b.display,
                 secondaryInfo = b.secondary,
-                matchTier = tier
+                count = b.count,
+                lastEpochMs = b.lastEpochMs
             )
         }
+        return PreIndexedTextCorpus(entries)
+    }
 
-        return out
-            .sortedWith(
-                compareBy<LearnedSuggestion> { it.matchTier }
-                    .thenByDescending { it.usageCount }
-                    .thenByDescending { it.lastUsedEpochMs }
-            )
-            .take(maxResults)
+    fun suggestDescriptions(
+        query: String,
+        transactions: List<FinancialTransactionEntity>,
+        currentType: TransactionType? = null,
+        maxResults: Int = 6
+    ): List<LearnedSuggestion> {
+        return buildDescriptionIndex(transactions).search(query, currentType, maxResults)
+    }
+
+    /**
+     * Generic Arabic-aware suggestion engine for customer names, accountant/recipient names,
+     * debt counterparties, and custom notes.
+     */
+    fun suggestTextItems(
+        query: String,
+        candidates: List<Triple<String, String, Long>>, // (text, secondaryInfo, epochMs)
+        maxResults: Int = 6
+    ): List<LearnedSuggestion> {
+        return buildTextIndex(candidates).search(query, maxResults)
     }
 }

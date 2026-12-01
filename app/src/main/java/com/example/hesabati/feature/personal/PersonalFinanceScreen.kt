@@ -3,7 +3,9 @@ package com.example.hesabati.feature.personal
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -34,8 +36,10 @@ import com.example.hesabati.core.smart.GoldValuationEngine
 import com.example.hesabati.core.smart.SmartSalaryAllocationEngine
 import com.example.hesabati.data.LedgerPostingService
 import com.example.hesabati.data.OperationRequestIdentity
-import com.example.hesabati.viewmodel.HesabatiUiState
+import com.example.hesabati.viewmodel.DebtUiState
+import com.example.hesabati.viewmodel.GoldPortfolioUiState
 import com.example.hesabati.viewmodel.HesabatiViewModel
+import com.example.hesabati.viewmodel.PersonalFinanceUiState
 import java.math.BigDecimal
 import java.math.RoundingMode
 import java.time.LocalDate
@@ -44,8 +48,12 @@ import java.util.UUID
 
 @Composable
 fun PersonalFinanceScreen(
-    uiState: HesabatiUiState,
+    personalState: PersonalFinanceUiState,
+    goldState: GoldPortfolioUiState,
+    debtState: DebtUiState,
+    monthlyExpense: BigDecimal,
     viewModel: HesabatiViewModel,
+    listState: LazyListState = rememberLazyListState(),
     onQuickAction: (TransactionType) -> Unit,
     initialTab: Int? = null,
     onConsumeInitialTab: () -> Unit = {},
@@ -85,12 +93,14 @@ fun PersonalFinanceScreen(
         }
 
         when (selectedTab) {
-            0 -> HybridWalletsTab(uiState, viewModel, onQuickAction)
-            1 -> SmartSalaryTab(uiState, viewModel)
-            2 -> BudgetsAndSavingsTab(uiState, viewModel)
-            3 -> GoldPortfolioTab(uiState, viewModel)
+            0 -> HybridWalletsTab(personalState, viewModel, listState, onQuickAction)
+            1 -> SmartSalaryTab(personalState, debtState.debts, monthlyExpense, viewModel)
+            2 -> BudgetsAndSavingsTab(personalState, viewModel)
+            3 -> GoldPortfolioTab(goldState, viewModel)
             4 -> DebtsAndProjectsTab(
-                uiState = uiState,
+                debtState = debtState,
+                projects = personalState.projects,
+                projectSpendByCurrency = personalState.projectSpendByCurrency,
                 viewModel = viewModel,
                 initialDebtDirection = initialDebtDirection,
                 onConsumeInitialDebtDirection = onConsumeInitialDebtDirection
@@ -101,16 +111,18 @@ fun PersonalFinanceScreen(
 
 @Composable
 private fun HybridWalletsTab(
-    uiState: HesabatiUiState,
+    uiState: PersonalFinanceUiState,
     viewModel: HesabatiViewModel,
+    listState: LazyListState,
     onQuickAction: (TransactionType) -> Unit
 ) {
     var showAddWallet by remember { mutableStateOf(false) }
     var walletToEditCurrency by remember { mutableStateOf<WalletEntity?>(null) }
     val semantic = LocalHesabatiColors.current
-    fun fmt(v: BigDecimal, cur: String) = MoneyFormatter.format(v, cur, uiState.prefs.useArabicDigits, uiState.prefs.hideBalances)
+    fun fmt(v: BigDecimal, cur: String) = MoneyFormatter.format(v, cur, uiState.useArabicDigits, uiState.hideBalances)
 
     LazyColumn(
+        state = listState,
         contentPadding = PaddingValues(16.dp, 12.dp, 16.dp, 96.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
@@ -300,7 +312,9 @@ private fun HybridWalletsTab(
 
 @Composable
 private fun SmartSalaryTab(
-    uiState: HesabatiUiState,
+    uiState: PersonalFinanceUiState,
+    debts: List<DebtEntity>,
+    monthlyExpense: BigDecimal,
     viewModel: HesabatiViewModel
 ) {
     val cur = uiState.evalCurrency
@@ -314,12 +328,14 @@ private fun SmartSalaryTab(
     var deletingObligation by remember { mutableStateOf<RecurringObligationEntity?>(null) }
 
     val salaryBd = salaryInput.toBigDecimalOrNull()?.takeIf { it > BigDecimal.ZERO } ?: BigDecimal.ONE
-    val dueDebts = uiState.debts
-        .filter { (it.direction == DebtDirection.BORROWED || it.direction == DebtDirection.COMPANY_PAYABLE) && it.status != DebtStatus.PAID && it.currencyCode.equals(cur, true) }
-        .fold(BigDecimal.ZERO) { a, d -> a.add(d.remainingAmount.divide(BigDecimal(d.installmentCount.coerceAtLeast(1)), 2, RoundingMode.HALF_UP)) }
+    val dueDebts = remember(debts, cur) {
+        debts
+            .filter { (it.direction == DebtDirection.BORROWED || it.direction == DebtDirection.COMPANY_PAYABLE) && it.status != DebtStatus.PAID && it.currencyCode.equals(cur, true) }
+            .fold(BigDecimal.ZERO) { a, d -> a.add(d.remainingAmount.divide(BigDecimal(d.installmentCount.coerceAtLeast(1)), 2, RoundingMode.HALF_UP)) }
+    }
 
     val emergencyGoal = uiState.savingGoals.firstOrNull { it.isEmergencyFund }
-    val plan = remember(salaryBd, daysLeft, livingEstimate, strategy, uiState.obligations, dueDebts, uiState.savingGoals) {
+    val plan = remember(salaryBd, daysLeft, livingEstimate, strategy, uiState.obligations, dueDebts, uiState.savingGoals, monthlyExpense) {
         SmartSalaryAllocationEngine.computePlan(
             SmartSalaryAllocationEngine.SalaryAllocationInput(
                 salaryAmount = salaryBd,
@@ -330,7 +346,7 @@ private fun SmartSalaryTab(
                 },
                 dueDebtsTotal = dueDebts,
                 essentialLivingEstimate = livingEstimate.toBigDecimalOrNull() ?: BigDecimal.ZERO,
-                historicalMonthlyAverageSpend = uiState.monthlyExpense,
+                historicalMonthlyAverageSpend = monthlyExpense,
                 emergencyFundTarget = emergencyGoal?.targetAmount ?: salaryBd.multiply(BigDecimal(3)),
                 emergencyFundCurrent = emergencyGoal?.allocatedAmount ?: BigDecimal.ZERO,
                 savingGoals = uiState.savingGoals.filter { !it.isEmergencyFund }.map {
@@ -425,7 +441,7 @@ private fun SmartSalaryTab(
                                 }
                             }
                             Text(
-                                "يوم ${ob.dayOfMonth} من كل شهر • ${MoneyFormatter.format(ob.amount, ob.currencyCode, uiState.prefs.useArabicDigits)}",
+                                "يوم ${ob.dayOfMonth} من كل شهر • ${MoneyFormatter.format(ob.amount, ob.currencyCode, uiState.useArabicDigits)}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = semantic.textSecondary
                             )
@@ -614,7 +630,7 @@ private fun SmartSalaryTab(
 
 @Composable
 private fun BudgetsAndSavingsTab(
-    uiState: HesabatiUiState,
+    uiState: PersonalFinanceUiState,
     viewModel: HesabatiViewModel
 ) {
     val semantic = LocalHesabatiColors.current
@@ -772,7 +788,7 @@ private fun BudgetsAndSavingsTab(
 
 @Composable
 private fun GoldPortfolioTab(
-    uiState: HesabatiUiState,
+    uiState: GoldPortfolioUiState,
     viewModel: HesabatiViewModel
 ) {
     val cur = uiState.evalCurrency
@@ -781,6 +797,10 @@ private fun GoldPortfolioTab(
     var showBuyDialog by remember { mutableStateOf(false) }
     var showSellDialog by remember { mutableStateOf(false) }
     var showPriceDialog by remember { mutableStateOf(false) }
+
+    val activeLots = remember(uiState.goldLots) {
+        uiState.goldLots.filter { it.remainingGrossWeightGrams > BigDecimal.ZERO && !it.isReversed }
+    }
 
     LazyColumn(
         contentPadding = PaddingValues(16.dp, 12.dp, 16.dp, 96.dp),
@@ -804,7 +824,7 @@ private fun GoldPortfolioTab(
                     }
                     Column(horizontalAlignment = Alignment.End) {
                         Text("تكلفة الاقتناء", style = MaterialTheme.typography.labelSmall)
-                        Text(MoneyFormatter.format(summary?.totalCostBasis ?: BigDecimal.ZERO, cur), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                        Text(MoneyFormatter.format(summary?.totalCostBasis ?: BigDecimal.ZERO, cur, uiState.useArabicDigits, uiState.hideBalances), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                     }
                 }
                 Spacer(Modifier.height(8.dp))
@@ -812,13 +832,13 @@ private fun GoldPortfolioTab(
                 Spacer(Modifier.height(6.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     val mkt = summary?.estimatedMarketValue
-                    Text("القيمة السوقية: ${if (mkt != null) MoneyFormatter.format(mkt, cur) else "أدخل سعر الغرام"}", style = MaterialTheme.typography.labelMedium)
+                    Text("القيمة السوقية: ${if (mkt != null) MoneyFormatter.format(mkt, cur, uiState.useArabicDigits, uiState.hideBalances) else "أدخل سعر الغرام"}", style = MaterialTheme.typography.labelMedium)
                     val unreal = summary?.unrealizedProfitLoss
                     if (unreal != null) {
-                        Text("ربح غير محقق: ${MoneyFormatter.format(unreal, cur)}", style = MaterialTheme.typography.labelMedium, color = if (unreal >= BigDecimal.ZERO) semantic.income else semantic.expense)
+                        Text("ربح غير محقق: ${MoneyFormatter.format(unreal, cur, uiState.useArabicDigits, uiState.hideBalances)}", style = MaterialTheme.typography.labelMedium, color = if (unreal >= BigDecimal.ZERO) semantic.income else semantic.expense)
                     }
                 }
-                Text("الأرباح المحققة من البيع: ${MoneyFormatter.format(summary?.realizedProfitLoss ?: BigDecimal.ZERO, cur)}", style = MaterialTheme.typography.labelSmall, color = semantic.textSecondary)
+                Text("الأرباح المحققة من البيع: ${MoneyFormatter.format(summary?.realizedProfitLoss ?: BigDecimal.ZERO, cur, uiState.useArabicDigits, uiState.hideBalances)}", style = MaterialTheme.typography.labelSmall, color = semantic.textSecondary)
             }
         }
 
@@ -829,7 +849,6 @@ private fun GoldPortfolioTab(
             }
         }
 
-        val activeLots = uiState.goldLots.filter { it.remainingGrossWeightGrams > BigDecimal.ZERO && !it.isReversed }
         items(activeLots, key = { it.id }) { lot ->
             val pure = GoldValuationEngine.computePureWeight(lot.remainingNetGoldWeightGrams, lot.karat)
             HesabatiCard {
@@ -851,7 +870,7 @@ private fun GoldPortfolioTab(
                     }
                     Column(horizontalAlignment = Alignment.End) {
                         Text(
-                            MoneyFormatter.format(lot.remainingBookCost, lot.currencyCode, uiState.prefs.useArabicDigits, uiState.prefs.hideBalances),
+                            MoneyFormatter.format(lot.remainingBookCost, lot.currencyCode, uiState.useArabicDigits, uiState.hideBalances),
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold
                         )

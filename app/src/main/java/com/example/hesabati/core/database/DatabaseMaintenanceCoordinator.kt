@@ -20,6 +20,11 @@ class StaleDatabaseGenerationException(
  * WAL-checkpointed backups, atomic restores, fiscal year closings, and integrity audits.
  * Tracks an atomic generation token so any stale repository handle from before a restore
  * fails fast instead of touching a closed or replaced Room instance.
+ *
+ * V3 Hardening (FIX 05 & FIX 56):
+ * - Separates `openCandidateDatabaseLocked()` from `publishVerifiedDatabaseLocked()` so an
+ *   unverified candidate DB is NEVER published to Repository/ViewModel.
+ * - Exposes generation-aware maintenance locking for `DailyBackupWorker`.
  */
 class DatabaseMaintenanceCoordinator(
     initialDatabase: HesabatiDatabase,
@@ -38,6 +43,8 @@ class DatabaseMaintenanceCoordinator(
     fun currentDatabase(): HesabatiDatabase = activeDatabase
 
     fun currentGeneration(): Long = generationCounter.get()
+
+    fun isDatabaseClosed(): Boolean = isActiveDatabaseClosed
 
     /**
      * Verifies inside the maintenance lock that the caller's generation and DB handle are still current.
@@ -58,16 +65,35 @@ class DatabaseMaintenanceCoordinator(
     }
 
     /**
+     * Acquires the exclusive maintenance lock and provides both the active database and its
+     * current generation token (FIX 56).
+     */
+    suspend fun <T> withExclusiveMaintenanceAndGeneration(
+        block: suspend (db: HesabatiDatabase, generation: Long) -> T
+    ): T {
+        return maintenanceMutex.withLock {
+            if (isActiveDatabaseClosed) {
+                throw StaleDatabaseGenerationException(generationCounter.get(), generationCounter.get())
+            }
+            block(activeDatabase, generationCounter.get())
+        }
+    }
+
+    /**
      * Acquires the exclusive maintenance lock and validates that the caller's database generation
-     * is still current before executing [block]. Used by Repository write paths (FIX 12).
+     * is still current before executing [block]. Used by Repository write paths (FIX 12) and
+     * DailyBackupWorker post-export history updates (FIX 56).
      */
     suspend fun <T> withExclusiveMaintenanceForGeneration(
         expectedGeneration: Long,
-        expectedDb: HesabatiDatabase,
+        expectedDb: HesabatiDatabase? = null,
         block: suspend (HesabatiDatabase) -> T
     ): T {
         return maintenanceMutex.withLock {
-            verifyGenerationLocked(expectedGeneration, expectedDb)
+            val currentGen = generationCounter.get()
+            if (currentGen != expectedGeneration || isActiveDatabaseClosed || (expectedDb != null && activeDatabase !== expectedDb)) {
+                throw StaleDatabaseGenerationException(expectedGeneration, currentGen)
+            }
             block(activeDatabase)
         }
     }
@@ -75,26 +101,47 @@ class DatabaseMaintenanceCoordinator(
     /**
      * Closes the active Room database handle safely. Must be called inside [withExclusiveMaintenance].
      */
-    fun closeActiveDatabaseLocked() {
+    fun closeActiveDatabaseLocked(skipCheckpoint: Boolean = false) {
         isActiveDatabaseClosed = true
         if (activeDatabase.isOpen) {
-            runCatching { activeDatabase.checkpointWal() }
+            if (!skipCheckpoint) {
+                runCatching { activeDatabase.checkpointWal() }
+            }
             activeDatabase.close()
         }
     }
 
     /**
-     * Reopens a fresh Room database instance after an atomic file/key swap, increments the
-     * generation token, and notifies subscribers to rebuild Repository & ViewModel cleanly.
-     * Must be called inside [withExclusiveMaintenance].
+     * FIX 05: Opens a candidate Room database handle WITHOUT mutating [activeDatabase],
+     * incrementing the generation token, or notifying subscribers.
+     * Caller MUST verify integrity_check, foreign_key_check, Room schema, core tables,
+     * FinancialIntegrityChecker, attachments, and preferences before calling [publishVerifiedDatabaseLocked].
      */
-    suspend fun reopenDatabaseLocked(): HesabatiDatabase {
-        val reopened = databaseFactory()
+    suspend fun openCandidateDatabaseLocked(): HesabatiDatabase {
+        return databaseFactory()
+    }
+
+    /**
+     * Safely closes an unverified candidate database handle if verification fails.
+     */
+    fun closeCandidateDatabaseLocked(candidate: HesabatiDatabase?) {
+        if (candidate == null) return
+        if (candidate === activeDatabase) return
+        runCatching {
+            if (candidate.isOpen) candidate.close()
+        }
+    }
+
+    /**
+     * FIX 05: Publishes a fully verified candidate database as the new live generation,
+     * incrementing the generation counter and rebuilding Repository & ViewModel.
+     * Must ONLY be called after all verification checks pass while holding [maintenanceMutex].
+     */
+    fun publishVerifiedDatabaseLocked(verifiedCandidate: HesabatiDatabase): HesabatiDatabase {
         val newGeneration = generationCounter.incrementAndGet()
-        activeDatabase = reopened
+        activeDatabase = verifiedCandidate
         isActiveDatabaseClosed = false
-        onDatabaseReplaced?.invoke(reopened, newGeneration)
-        return reopened
+        onDatabaseReplaced?.invoke(verifiedCandidate, newGeneration)
+        return verifiedCandidate
     }
 }
-

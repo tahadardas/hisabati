@@ -11,6 +11,8 @@ import java.security.MessageDigest
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * Arabic Number-to-Words (التفقيط العربي القانوني) for formal debt acknowledgments,
@@ -544,5 +546,34 @@ object DebtLegalProofEngine {
         debt.proofConfirmedAtEpochMs != null -> "موثّق ومؤكد قانونياً ✓"
         debt.proofSentAtEpochMs != null -> "تم إرسال الإثبات (بانتظار التأكيد)"
         else -> "غير موثّق بعد"
+    }
+
+    suspend fun buildDebtProofWhatsAppMessageAsync(
+        debt: DebtEntity,
+        userFullName: String,
+        userNationalId: String = "",
+        payments: List<DebtPaymentEntity> = emptyList(),
+        useArabicDigits: Boolean = false
+    ): String = withContext(Dispatchers.Default) {
+        buildDebtProofWhatsAppMessage(debt, userFullName, userNationalId, payments, useArabicDigits)
+    }
+
+    suspend fun buildAllDebtsSummaryReportAsync(
+        debts: List<DebtEntity>,
+        payments: List<DebtPaymentEntity>,
+        userFullName: String,
+        useArabicDigits: Boolean = false
+    ): String = withContext(Dispatchers.Default) {
+        buildAllDebtsSummaryReport(debts, payments, userFullName, useArabicDigits)
+    }
+
+    suspend fun buildDebtStatementPdfBodyAsync(
+        debt: DebtEntity,
+        payments: List<DebtPaymentEntity>,
+        userFullName: String,
+        userNationalId: String = "",
+        useArabicDigits: Boolean = false
+    ): String = withContext(Dispatchers.Default) {
+        buildDebtStatementPdfBody(debt, payments, userFullName, userNationalId, useArabicDigits)
     }
 }

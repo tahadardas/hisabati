@@ -1,11 +1,12 @@
 package com.example.hesabati.feature.dashboard
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -36,14 +37,16 @@ import com.example.hesabati.core.model.TransactionStatus
 import com.example.hesabati.core.model.TransactionType
 import com.example.hesabati.core.money.MoneyFormatter
 import com.example.hesabati.core.reporting.ReportingEngine
-import com.example.hesabati.viewmodel.HesabatiUiState
+import com.example.hesabati.viewmodel.DashboardUiState
 import com.example.hesabati.viewmodel.HesabatiViewModel
 import java.math.BigDecimal
 
 @Composable
 fun DashboardScreen(
-    uiState: HesabatiUiState,
+    uiState: DashboardUiState,
+    savedDraftSummary: String? = null,
     viewModel: HesabatiViewModel,
+    listState: LazyListState = rememberLazyListState(),
     onQuickAction: (TransactionType) -> Unit,
     onResumeDraft: () -> Unit = {},
     onNavigateTab: (Int) -> Unit,
@@ -53,11 +56,12 @@ fun DashboardScreen(
 ) {
     val semantic = LocalHesabatiColors.current
     val cur = uiState.evalCurrency
-    val arDigits = uiState.prefs.useArabicDigits
-    val hide = uiState.prefs.hideBalances
+    val arDigits = uiState.useArabicDigits
+    val hide = uiState.hideBalances
     fun fmt(v: BigDecimal, c: String = cur) = MoneyFormatter.format(v, c, arDigits, hide)
 
     LazyColumn(
+        state = listState,
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background),
@@ -264,10 +268,10 @@ fun DashboardScreen(
             }
         }
 
-        uiState.savedDraft?.let { draft ->
+        savedDraftSummary?.let { summary ->
             item(key = "saved_draft_banner") {
                 SavedDraftResumeCard(
-                    draft = draft,
+                    draftSummary = summary,
                     onResume = onResumeDraft,
                     onDiscard = { viewModel.clearTransactionDraft(showToast = true) }
                 )
@@ -276,21 +280,19 @@ fun DashboardScreen(
 
         item(key = "quick_actions") {
             SectionHeader(title = "إدخال سريع خلال 5 ثوانٍ")
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
+            LazyRow(
+                modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                QuickActionPill("أقرضتُ (لي)", Icons.Filled.CallMade, semantic.income) { onOpenDebts(DebtDirection.LENT) }
-                QuickActionPill("اقترضتُ (عليّ)", Icons.Filled.Gavel, semantic.expense) { onOpenDebts(DebtDirection.BORROWED) }
-                QuickActionPill("قبض زبون", Icons.Filled.CallReceived, semantic.income) { onQuickAction(TransactionType.CUSTOMER_COLLECTION) }
-                QuickActionPill("مصروف شركة", Icons.Filled.BusinessCenter, semantic.expense) { onQuickAction(TransactionType.COMPANY_EXPENSE) }
-                QuickActionPill("مصروف شخصي", Icons.Filled.ShoppingBag, semantic.warning) { onQuickAction(TransactionType.PERSONAL_EXPENSE) }
-                QuickActionPill("استلام سلفة", Icons.Filled.AccountBalanceWallet, semantic.transfer) { onQuickAction(TransactionType.COMPANY_ADVANCE) }
-                QuickActionPill("تسليم محاسب", Icons.Filled.Handshake, HesabatiPalette.EmeraldDeep) { onQuickAction(TransactionType.CASH_HANDOVER) }
-                QuickActionPill("تحويل محفظة", Icons.Filled.SwapHoriz, semantic.transfer) { onQuickAction(TransactionType.WALLET_TRANSFER) }
-                QuickActionPill("استلام راتب", Icons.Filled.Payments, semantic.income) { onQuickAction(TransactionType.SALARY) }
+                item(key = "qa_lent") { QuickActionPill("أقرضتُ (لي)", Icons.Filled.CallMade, semantic.income) { onOpenDebts(DebtDirection.LENT) } }
+                item(key = "qa_borrowed") { QuickActionPill("اقترضتُ (عليّ)", Icons.Filled.Gavel, semantic.expense) { onOpenDebts(DebtDirection.BORROWED) } }
+                item(key = "qa_col") { QuickActionPill("قبض زبون", Icons.Filled.CallReceived, semantic.income) { onQuickAction(TransactionType.CUSTOMER_COLLECTION) } }
+                item(key = "qa_cexp") { QuickActionPill("مصروف شركة", Icons.Filled.BusinessCenter, semantic.expense) { onQuickAction(TransactionType.COMPANY_EXPENSE) } }
+                item(key = "qa_pexp") { QuickActionPill("مصروف شخصي", Icons.Filled.ShoppingBag, semantic.warning) { onQuickAction(TransactionType.PERSONAL_EXPENSE) } }
+                item(key = "qa_adv") { QuickActionPill("استلام سلفة", Icons.Filled.AccountBalanceWallet, semantic.transfer) { onQuickAction(TransactionType.COMPANY_ADVANCE) } }
+                item(key = "qa_handover") { QuickActionPill("تسليم محاسب", Icons.Filled.Handshake, HesabatiPalette.EmeraldDeep) { onQuickAction(TransactionType.CASH_HANDOVER) } }
+                item(key = "qa_transfer") { QuickActionPill("تحويل محفظة", Icons.Filled.SwapHoriz, semantic.transfer) { onQuickAction(TransactionType.WALLET_TRANSFER) } }
+                item(key = "qa_salary") { QuickActionPill("استلام راتب", Icons.Filled.Payments, semantic.income) { onQuickAction(TransactionType.SALARY) } }
             }
         }
 
@@ -301,13 +303,11 @@ fun DashboardScreen(
                     actionLabel = "إدارة المحافظ",
                     onActionClick = { onNavigateTab(3) }
                 )
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    uiState.wallets.forEach { ws ->
+                    items(uiState.wallets, key = { it.wallet.id }) { ws ->
                         val wCur = ws.wallet.defaultCurrencyCode
                         val wBal = ws.totalsByCurrency[wCur] ?: BigDecimal.ZERO
                         val borderColor = semantic.cardBorder
@@ -425,8 +425,8 @@ fun DashboardScreen(
                 ) {
                     Text("ملخص اليوم", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     StatusBadge(
-                        text = if (uiState.isTrialBalanceBalanced) "ميزان المراجعة متوازن" else "تحقق من الميزان",
-                        color = if (uiState.isTrialBalanceBalanced) semantic.income else semantic.expense
+                        text = if (uiState.unresolvedConflictsCount == 0) "سجل متوازن" else "${uiState.unresolvedConflictsCount} تعارض للمراجعة",
+                        color = if (uiState.unresolvedConflictsCount == 0) semantic.income else semantic.warning
                     )
                 }
                 Spacer(Modifier.height(10.dp))
@@ -555,7 +555,7 @@ fun DashboardScreen(
             SectionHeader(title = "آخر الحركات المالية", actionLabel = "عرض الكل", onActionClick = { onNavigateTab(1) })
         }
 
-        if (uiState.transactions.isEmpty()) {
+        if (uiState.recentTransactions.isEmpty()) {
             item {
                 EmptyStateCard(
                     icon = Icons.Filled.ReceiptLong,
@@ -566,7 +566,7 @@ fun DashboardScreen(
                 )
             }
         } else {
-            items(uiState.transactions.take(6), key = { it.id }) { tx ->
+            items(uiState.recentTransactions.take(6), key = { it.id }) { tx ->
                 TransactionRowCard(
                     tx = tx,
                     useArabicDigits = arDigits,

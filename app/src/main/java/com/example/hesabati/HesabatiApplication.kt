@@ -18,9 +18,22 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+
+/**
+ * V3 FIX 01: Non-blocking asynchronous application startup state machine.
+ * Main thread NEVER blocks on runBlocking(Dispatchers.IO) during Application.onCreate().
+ */
+enum class ApplicationStartupState {
+    INITIALIZING,
+    RECOVERING,
+    OPENING_DATABASE,
+    READY,
+    RECOVERY_REQUIRED
+}
 
 class HesabatiApplication : Application() {
 
@@ -30,23 +43,54 @@ class HesabatiApplication : Application() {
     lateinit var restoreRecoveryCoordinator: RestoreRecoveryCoordinator
         private set
 
-    @Volatile
-    lateinit var database: HesabatiDatabase
-        private set
+    private val startupMutex = Mutex()
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @Volatile
-    var isDatabaseReady: Boolean = false
-        private set
-
-    lateinit var maintenanceCoordinator: DatabaseMaintenanceCoordinator
-        private set
+    private var _database: HesabatiDatabase? = null
 
     @Volatile
-    lateinit var repository: HesabatiRepository
-        private set
+    private var _maintenanceCoordinator: DatabaseMaintenanceCoordinator? = null
 
-    lateinit var backupEngine: BackupEngine
-        private set
+    @Volatile
+    private var _repository: HesabatiRepository? = null
+
+    @Volatile
+    private var _backupEngine: BackupEngine? = null
+
+    private val _startupState = MutableStateFlow(ApplicationStartupState.INITIALIZING)
+    val startupState: StateFlow<ApplicationStartupState> = _startupState.asStateFlow()
+
+    val isDatabaseReady: Boolean
+        get() = _startupState.value == ApplicationStartupState.READY && _repository != null && _backupEngine != null
+
+    val database: HesabatiDatabase
+        get() = _database ?: throw IllegalStateException("قاعدة البيانات غير جاهزة بعد — الحالة الحالية: ${_startupState.value}")
+
+    val maintenanceCoordinator: DatabaseMaintenanceCoordinator
+        get() = _maintenanceCoordinator ?: throw IllegalStateException("منسق الصيانة غير جاهز بعد")
+
+    val repository: HesabatiRepository
+        get() {
+            if (_startupState.value != ApplicationStartupState.READY) {
+                throw IllegalStateException("لا يمكن الوصول إلى المستودع قبل اكتمال تهيئة التطبيق (READY)")
+            }
+            return _repository ?: throw IllegalStateException("المستودع غير مهيأ")
+        }
+
+    val backupEngine: BackupEngine
+        get() {
+            if (_startupState.value != ApplicationStartupState.READY) {
+                throw IllegalStateException("لا يمكن الوصول إلى محرك النسخ الاحتياطي قبل اكتمال التهيئة (READY)")
+            }
+            return _backupEngine ?: throw IllegalStateException("محرك النسخ الاحتياطي غير مهيأ")
+        }
+
+    fun getMaintenanceCoordinatorOrNull(): DatabaseMaintenanceCoordinator? =
+        if (_startupState.value == ApplicationStartupState.READY) _maintenanceCoordinator else null
+
+    fun getBackupEngineOrNull(): BackupEngine? =
+        if (_startupState.value == ApplicationStartupState.READY) _backupEngine else null
 
     private val _databaseGeneration = MutableStateFlow(0L)
     val databaseGeneration: StateFlow<Long> = _databaseGeneration.asStateFlow()
@@ -57,8 +101,6 @@ class HesabatiApplication : Application() {
     private val _recoveryBannerMessage = MutableStateFlow<String?>(null)
     val recoveryBannerMessage: StateFlow<String?> = _recoveryBannerMessage.asStateFlow()
 
-    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-
     private fun isRobolectric(): Boolean = Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
 
     override fun onCreate() {
@@ -66,7 +108,8 @@ class HesabatiApplication : Application() {
         securityManager = SecurityManager(this)
         restoreRecoveryCoordinator = RestoreRecoveryCoordinator(this, securityManager)
 
-        runBlocking(Dispatchers.IO) {
+        // V3 FIX 01: Launch startup & recovery off Main Thread inside Application CoroutineScope!
+        appScope.launch(Dispatchers.IO) {
             bootstrapDatabaseWithRecovery()
         }
     }
@@ -76,7 +119,10 @@ class HesabatiApplication : Application() {
         keyBytes: ByteArray?,
         isPlainTestDb: Boolean
     ) {
-        val stagingDb = if (isRobolectric() || isPlainTestDb) {
+        if (isPlainTestDb && !isRobolectric()) {
+            throw BackupException("لا يُسمح بفتح قاعدة بيانات اختبار غير مشفرة في نسخة الإنتاج")
+        }
+        val stagingDb = if (isRobolectric()) {
             HesabatiDatabase.openStagingPlainForTestValidation(this, dbFile)
         } else {
             val key = keyBytes ?: throw BackupException("مفتاح فك تشفير قاعدة البيانات غير متوفر")
@@ -87,6 +133,9 @@ class HesabatiApplication : Application() {
             readable.query("PRAGMA integrity_check").use { c ->
                 val ok = c.moveToFirst() && c.getString(0).equals("ok", ignoreCase = true)
                 if (!ok) throw BackupException("فشل فحص سلامة قاعدة البيانات")
+            }
+            readable.query("PRAGMA foreign_key_check").use { c ->
+                if (c.moveToFirst()) throw BackupException("فشل فحص العلاقات المرجعية في قاعدة البيانات")
             }
             readable.query("SELECT COUNT(*) FROM financial_transactions").use { c ->
                 if (!c.moveToFirst()) throw BackupException("تعذر قراءة جدول الحركات المالية")
@@ -102,7 +151,7 @@ class HesabatiApplication : Application() {
         } else {
             val dbFile = getDatabasePath(HesabatiDatabase.DB_NAME)
             val dbExists = dbFile.exists() && dbFile.length() > 0L
-            // FIX 09: If DB file already exists on disk but key is missing, NEVER silently create a new key/empty DB!
+            // V3 FIX 01: NEVER create an empty DB if original DB exists on disk and key is missing!
             val passphrase = if (dbExists) {
                 securityManager.getExistingDatabasePassphraseOrNull()
                     ?: throw BackupException("ملف قاعدة البيانات موجود ولكن مفتاح التشفير مفقود — يلزم الاستعادة من نسخة احتياطية")
@@ -124,10 +173,12 @@ class HesabatiApplication : Application() {
     }
 
     /**
-     * Startup crash-recovery & safe DB initialization (FIX 09, 11, 12).
-     * Runs BEFORE Room opens or any new key is generated.
+     * Startup crash-recovery & safe DB initialization serialized by [startupMutex] (V3 FIX 01).
+     * Never publishes READY until recovery, DB open, integrity check, AND `ensureInitialized()` succeed!
      */
-    private suspend fun bootstrapDatabaseWithRecovery(): Boolean {
+    suspend fun bootstrapDatabaseWithRecovery(): Boolean = startupMutex.withLock {
+        _startupState.value = ApplicationStartupState.RECOVERING
+
         val outcome = restoreRecoveryCoordinator.recoverInterruptedRestore { file, key, plain ->
             validateCandidateDbFile(file, key, plain)
         }
@@ -141,74 +192,84 @@ class HesabatiApplication : Application() {
                 _recoveryBannerMessage.value = outcome.messageAr
             }
             is RecoveryOutcome.RecoveryFailed -> {
-                // CRITICAL (FIX 09): Do NOT open an empty DB! Block app into Recovery Error Screen.
-                isDatabaseReady = false
+                _database = null
+                _repository = null
+                _backupEngine = null
                 _recoveryErrorState.value = outcome.reasonAr
-                return false
+                _startupState.value = ApplicationStartupState.RECOVERY_REQUIRED
+                return@withLock false
             }
         }
 
-        return try {
+        _startupState.value = ApplicationStartupState.OPENING_DATABASE
+        return@withLock try {
             val openedDb = openDatabaseInternal()
-            database = openedDb
-            maintenanceCoordinator = DatabaseMaintenanceCoordinator(
+            val coordinator = DatabaseMaintenanceCoordinator(
                 initialDatabase = openedDb,
                 databaseFactory = { openDatabaseInternal() },
                 onDatabaseReplaced = { reopenedDb, newGen ->
-                    database = reopenedDb
-                    repository = HesabatiRepository(
+                    _database = reopenedDb
+                    _repository = HesabatiRepository(
                         db = reopenedDb,
-                        maintenanceCoordinator = maintenanceCoordinator,
+                        maintenanceCoordinator = _maintenanceCoordinator!!,
                         expectedGeneration = newGen
                     )
-                    backupEngine = BackupEngine(
+                    _backupEngine = BackupEngine(
                         context = this,
                         database = reopenedDb,
                         securityManager = securityManager,
-                        maintenanceCoordinator = maintenanceCoordinator,
+                        maintenanceCoordinator = _maintenanceCoordinator,
                         recoveryCoordinator = restoreRecoveryCoordinator,
                         onRecoveryRequired = { reason ->
-                            isDatabaseReady = false
                             _recoveryErrorState.value = reason
+                            _startupState.value = ApplicationStartupState.RECOVERY_REQUIRED
                         }
                     )
-                    isDatabaseReady = true
                     _recoveryErrorState.value = null
                     _databaseGeneration.value = newGen
+                    _startupState.value = ApplicationStartupState.READY
                 }
             )
-            val initialGen = maintenanceCoordinator.currentGeneration()
-            repository = HesabatiRepository(
+            val initialGen = coordinator.currentGeneration()
+            val repo = HesabatiRepository(
                 db = openedDb,
-                maintenanceCoordinator = maintenanceCoordinator,
+                maintenanceCoordinator = coordinator,
                 expectedGeneration = initialGen
             )
-            backupEngine = BackupEngine(
+            val engine = BackupEngine(
                 context = this,
                 database = openedDb,
                 securityManager = securityManager,
-                maintenanceCoordinator = maintenanceCoordinator,
+                maintenanceCoordinator = coordinator,
                 recoveryCoordinator = restoreRecoveryCoordinator,
                 onRecoveryRequired = { reason ->
-                    isDatabaseReady = false
                     _recoveryErrorState.value = reason
+                    _startupState.value = ApplicationStartupState.RECOVERY_REQUIRED
                 }
             )
-            isDatabaseReady = true
+
+            // V3 FIX 01: Ensure seed/reference data (currencies, default fiscal year, categories) BEFORE publishing READY!
+            repo.ensureInitialized()
+
+            _database = openedDb
+            _maintenanceCoordinator = coordinator
+            _repository = repo
+            _backupEngine = engine
             _recoveryErrorState.value = null
             _databaseGeneration.value = initialGen
+            _startupState.value = ApplicationStartupState.READY
 
             if (!isRobolectric()) {
-                appScope.launch {
-                    repository.ensureInitialized()
-                }
                 runCatching { BackupEngine.scheduleDailyBackup(this) }
             }
             true
         } catch (e: Exception) {
-            isDatabaseReady = false
+            _database = null
+            _repository = null
+            _backupEngine = null
             _recoveryErrorState.value =
                 "تعذر فتح قاعدة البيانات بأمان (${e.message ?: "خطأ غير معروف"}). لم يتم إنشاء قاعدة بيانات فارغة لحماية بياناتك — يرجى إعادة المحاولة أو الاستعادة من نسخة احتياطية."
+            _startupState.value = ApplicationStartupState.RECOVERY_REQUIRED
             false
         }
     }
@@ -218,43 +279,33 @@ class HesabatiApplication : Application() {
     }
 
     /**
-     * Allows user on Recovery Error Screen to restore directly from an encrypted `.hesabati-backup` file.
+     * V3 FIX 02: Emergency restore from Recovery Error Screen WITHOUT using `createInMemoryForTest()`!
+     * Uses `BackupEngine.restoreWithoutActiveDatabaseFromUri()` when no active database is open,
+     * then bootstraps and verifies the real live database before publishing READY.
      */
     suspend fun recoverByRestoringBackupUri(sourceUri: Uri, passphrase: String): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
-            val tempEngine = if (::backupEngine.isInitialized && isDatabaseReady) {
-                backupEngine
-            } else {
-                // Direct standalone recovery restore into live DB path when no DB could be opened
-                val standaloneDb = HesabatiDatabase.createInMemoryForTest(this@HesabatiApplication)
-                try {
-                    val tempBackupFile = File(cacheDir, "emergency_restore_${System.currentTimeMillis()}.hesabati-backup")
-                    try {
-                        contentResolver.openInputStream(sourceUri)?.use { ins ->
-                            tempBackupFile.outputStream().use { out -> ins.copyTo(out) }
-                        } ?: throw BackupException("تعذر قراءة ملف النسخة الاحتياطية")
-                        val dummyEngine = BackupEngine(
-                            context = this@HesabatiApplication,
-                            database = standaloneDb,
-                            securityManager = securityManager,
-                            maintenanceCoordinator = null,
-                            recoveryCoordinator = restoreRecoveryCoordinator
-                        )
-                        val res = dummyEngine.restoreFromEncryptedFile(tempBackupFile, passphrase).getOrThrow()
-                        val ok = bootstrapDatabaseWithRecovery()
-                        if (!ok) {
-                            throw BackupException(_recoveryErrorState.value ?: "تعذر إعادة تشغيل قاعدة البيانات بعد الاستعادة")
-                        }
-                        return@runCatching res
-                    } finally {
-                        tempBackupFile.delete()
-                    }
-                } finally {
-                    standaloneDb.close()
-                }
-            }
-            tempEngine.restoreFromUri(sourceUri, passphrase).getOrThrow()
+        val currentEngine = getBackupEngineOrNull()
+        if (currentEngine != null) {
+            return@withContext currentEngine.restoreFromUri(sourceUri, passphrase)
         }
+        val res = BackupEngine.restoreWithoutActiveDatabaseFromUri(
+            context = this@HesabatiApplication,
+            securityManager = securityManager,
+            recoveryCoordinator = restoreRecoveryCoordinator,
+            sourceUri = sourceUri,
+            recoveryPassphrase = passphrase
+        )
+        res.fold(
+            onSuccess = { msg ->
+                val ok = bootstrapDatabaseWithRecovery()
+                if (!ok) {
+                    Result.failure(BackupException(_recoveryErrorState.value ?: "تعذر إعادة فتح قاعدة البيانات بعد الاستعادة"))
+                } else {
+                    Result.success(msg)
+                }
+            },
+            onFailure = { Result.failure(it) }
+        )
     }
 
     fun clearRecoveryBanner() {

@@ -119,15 +119,16 @@ internal class ClosingService(
      */
     suspend fun closeFiscalYear(
         fiscalYearId: String,
-        preClosingBackupPath: String,
+        verifiedBackup: com.example.hesabati.core.backup.BackupEngine.VerifiedBackup,
         commitClosingJournal: suspend (JournalEntryDraft) -> FinancialTransactionEntity
     ): YearClosingEntity {
-        if (preClosingBackupPath.isBlank()) {
-            throw AccountingException("يجب إنشاء نسخة احتياطية مشفرة والتحقق منها قبل إغلاق السنة المالية")
+        val backupPath = verifiedBackup.history.filePath
+        if (backupPath.isBlank() || verifiedBackup.dbChecksumSha256.isBlank()) {
+            throw AccountingException("بيانات التحقق من النسخة الاحتياطية غير مكتملة — تم إيقاف إغلاق السنة المالية")
         }
-        val backupFile = File(preClosingBackupPath)
+        val backupFile = File(backupPath)
         if (!backupFile.exists() || !backupFile.isFile || backupFile.length() <= 0L) {
-            throw AccountingException("ملف النسخة الاحتياطية قبل الإغلاق غير موجود أو فارغ — تم إيقاف إغلاق السنة المالية")
+            throw AccountingException("ملف النسخة الاحتياطية المتحقق منه غير موجود أو فارغ — تم إيقاف إغلاق السنة المالية")
         }
 
         closingDao.getYearClosingByFiscalYear(fiscalYearId)?.let {
@@ -155,7 +156,17 @@ internal class ClosingService(
             throw AccountingException("ميزان المراجعة غير متوازن — يجب معالجة التباين قبل الإغلاق السنوي")
         }
 
-        // FIX 33: Close temporary accounts preserving BOTH original currency AND historical functional currency amounts
+        // Snapshot permanent accounts before closing so post-closing verification guarantees zero mutation of permanent balances
+        data class PermanentKey(val ownerId: String, val role: AccountRole, val origCur: String, val funcCur: String)
+        val prePermanentNet = yearLines.filter { it.accountRole.accountType.isPermanent }
+            .groupBy { PermanentKey(it.ownerId, it.accountRole, it.currencyCode.trim().uppercase(), it.functionalCurrencyCode.trim().uppercase()) }
+            .mapValues { (_, list) ->
+                list.fold(BigDecimal.ZERO) { a, l -> a.add(l.debit).subtract(l.credit) } to
+                    list.fold(BigDecimal.ZERO) { a, l -> a.add(l.functionalDebit).subtract(l.functionalCredit) }
+            }
+
+        // FIX 25: Close temporary accounts preserving BOTH original currency AND historical functional currency amounts.
+        // Handles cases where netOrig == 0 while netFunc != 0 cleanly without violating JournalLineDraft.
         data class TempGroupKey(
             val ownerId: String,
             val role: AccountRole,
@@ -215,7 +226,6 @@ internal class ClosingService(
             val netFunc = retainedFuncAccum[rKey] ?: BigDecimal.ZERO
             if (netOrig.compareTo(BigDecimal.ZERO) == 0 && netFunc.compareTo(BigDecimal.ZERO) == 0) continue
 
-            // Offsetting line to RETAINED_EARNINGS: if temp net was debit (>0), Retained Earnings is debited; else credited
             val origDebit = if (netOrig > BigDecimal.ZERO) netOrig else BigDecimal.ZERO
             val origCredit = if (netOrig < BigDecimal.ZERO) netOrig.abs() else BigDecimal.ZERO
             val funcDebit = if (netFunc > BigDecimal.ZERO) netFunc else BigDecimal.ZERO
@@ -235,12 +245,16 @@ internal class ClosingService(
             )
         }
 
+        val zone = LedgerPostingService.accountingZone()
+        val endDateExclusive = LedgerPostingService.effectiveEndExclusive(fy, zone)
+        val closingEntryTimestamp = (endDateExclusive - 1L).coerceAtLeast(fy.startDateEpochMs)
+
         if (closingJournalLines.size >= 2) {
             val closingDraft = AccountingPostingRules.generateJournal(
                 PostingCommand.YearClosing(
                     idempotencyKey = "YEAR_CLOSE_$fiscalYearId",
                     fiscalYearId = fiscalYearId,
-                    dateEpochMs = fy.endDateEpochMs,
+                    dateEpochMs = closingEntryTimestamp,
                     description = "قيد إقفال الحسابات المؤقتة لنهاية ${fy.label}",
                     closingLines = closingJournalLines
                 )
@@ -248,7 +262,7 @@ internal class ClosingService(
             commitClosingJournal(closingDraft)
         }
 
-        // FIX 33: Post-closing invariant verification inside the transaction
+        // FIX 25: Post-closing invariant verification inside the transaction
         val postYearLines = ledgerDao.getPostedJournalLinesForYear(fiscalYearId).map { it.toDraft() }
         if (!JournalValidator.isTrialBalanceBalanced(postYearLines)) {
             throw AccountingException("فشل التحقق بعد الإغلاق: ميزان المراجعة الوظيفي للسنة المالية غير متوازن")
@@ -272,36 +286,58 @@ internal class ClosingService(
                 )
             }
         }
+        val postPermanentNet = postYearLines
+            .filter { it.accountRole.accountType.isPermanent && it.accountRole != AccountRole.RETAINED_EARNINGS }
+            .groupBy { PermanentKey(it.ownerId, it.accountRole, it.currencyCode.trim().uppercase(), it.functionalCurrencyCode.trim().uppercase()) }
+            .mapValues { (_, list) ->
+                list.fold(BigDecimal.ZERO) { a, l -> a.add(l.debit).subtract(l.credit) } to
+                    list.fold(BigDecimal.ZERO) { a, l -> a.add(l.functionalDebit).subtract(l.functionalCredit) }
+            }
+        for ((k, postVal) in postPermanentNet) {
+            val preVal = prePermanentNet[k] ?: (BigDecimal.ZERO to BigDecimal.ZERO)
+            if (preVal.first.compareTo(postVal.first) != 0 || preVal.second.compareTo(postVal.second) != 0) {
+                throw AccountingException("فشل التحقق بعد الإغلاق: تغيرت أرصدة الحساب الدائم (${k.role.name}/${k.origCur}) أثناء الإقفال")
+            }
+        }
 
         val now = System.currentTimeMillis()
         adminDao.upsertFiscalYear(
             fy.copy(
                 status = FiscalYearStatus.CLOSED,
                 closedAtEpochMs = now,
-                preClosingBackupRef = preClosingBackupPath
+                preClosingBackupRef = backupPath
             )
         )
 
-        val nextYearNum = LocalDate.ofInstant(Instant.ofEpochMilli(fy.endDateEpochMs), ZoneId.systemDefault()).year + 1
-        val nextStart = LocalDate.of(nextYearNum, 1, 1).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
-        val nextEnd = LocalDate.of(nextYearNum, 12, 31).atTime(23, 59, 59).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        // FIX 27: Unified StartInclusive..EndExclusive bounds & NEVER reopen an already CLOSED next fiscal year
+        val closingLocalYear = Instant.ofEpochMilli(closingEntryTimestamp).atZone(zone).toLocalDate().year
+        val nextYearNum = closingLocalYear + 1
+        val (nextStart, nextEndExclusive) = LedgerPostingService.fiscalYearBounds(nextYearNum, zone)
         val nextFyId = "FY-$nextYearNum"
         val existingNext = adminDao.getFiscalYearById(nextFyId)
-        val nextFy = existingNext?.copy(status = FiscalYearStatus.OPEN) ?: FiscalYearEntity(
-            id = nextFyId,
-            label = "السنة المالية $nextYearNum",
-            scopeOwnerId = fy.scopeOwnerId,
-            startDateEpochMs = nextStart,
-            endDateEpochMs = nextEnd,
-            status = FiscalYearStatus.OPEN
-        )
-        adminDao.upsertFiscalYear(nextFy)
+        val nextFy = when {
+            existingNext == null -> FiscalYearEntity(
+                id = nextFyId,
+                label = "السنة المالية $nextYearNum",
+                scopeOwnerId = fy.scopeOwnerId,
+                startDateEpochMs = nextStart,
+                endDateEpochMs = nextEndExclusive,
+                status = FiscalYearStatus.OPEN
+            )
+            existingNext.status == FiscalYearStatus.CLOSED -> {
+                throw AccountingException("السنة المالية التالية ($nextFyId) مغلقة مسبقاً — يمنع تحويل سنة مغلقة إلى مفتوحة تلقائياً")
+            }
+            else -> existingNext
+        }
+        if (existingNext == null) {
+            adminDao.upsertFiscalYear(nextFy)
+        }
 
         val yearClosing = YearClosingEntity(
             fiscalYearId = fiscalYearId,
             nextFiscalYearId = nextFy.id,
             idempotencyKey = "YC_$fiscalYearId",
-            preClosingBackupPath = preClosingBackupPath,
+            preClosingBackupPath = backupPath,
             summaryJson = "{\"closedYear\":\"${fy.label}\",\"openedYear\":\"${nextFy.label}\",\"closedLines\":${closingJournalLines.size}}"
         )
         closingDao.insertYearClosing(yearClosing)

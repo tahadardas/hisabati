@@ -11,6 +11,8 @@ import com.example.hesabati.core.model.FiscalYearStatus
 import com.example.hesabati.core.model.FundingSourceType
 import com.example.hesabati.core.model.NormalBalance
 import com.example.hesabati.core.money.IsoCurrencies
+import com.example.hesabati.core.money.Money
+import com.example.hesabati.core.money.MoneyFactory
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -21,6 +23,7 @@ import java.math.BigDecimal
 import java.math.RoundingMode
 import java.security.MessageDigest
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.UUID
@@ -54,11 +57,39 @@ internal class LedgerPostingService(
 
     companion object {
         const val SAVINGS_PROTECTION_PREFIX = "SAVINGS_PROTECTION:"
+        const val FINGERPRINT_VERSION_CANONICAL_JSON = 2
         private val DATE_KEY_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd")
         private val CANONICAL_JSON = Json { encodeDefaults = true }
 
+        fun accountingZone(): ZoneId = ZoneId.systemDefault()
+
+        fun fiscalYearBounds(year: Int, zone: ZoneId = accountingZone()): Pair<Long, Long> {
+            val startInclusive = LocalDate.of(year, 1, 1).atStartOfDay(zone).toInstant().toEpochMilli()
+            val endExclusive = LocalDate.of(year + 1, 1, 1).atStartOfDay(zone).toInstant().toEpochMilli()
+            return startInclusive to endExclusive
+        }
+
+        /**
+         * FIX 27: Normalizes legacy `23:59:59` inclusive year ends vs V5 `[startInclusive, endExclusive)` bounds
+         * so sub-second timestamps on Dec 31 23:59:59.xxx are never dropped.
+         */
+        fun effectiveEndExclusive(fy: FiscalYearEntity, zone: ZoneId = accountingZone()): Long {
+            val zdt = Instant.ofEpochMilli(fy.endDateEpochMs).atZone(zone)
+            return if (zdt.hour == 23 && zdt.minute == 59 && zdt.second == 59) {
+                zdt.toLocalDate().plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+            } else if (zdt.hour == 0 && zdt.minute == 0 && zdt.second == 0 && zdt.nano == 0) {
+                fy.endDateEpochMs
+            } else {
+                fy.endDateEpochMs + 1L
+            }
+        }
+
+        fun containsTimestamp(fy: FiscalYearEntity, epochMs: Long, zone: ZoneId = accountingZone()): Boolean {
+            return epochMs >= fy.startDateEpochMs && epochMs < effectiveEndExclusive(fy, zone)
+        }
+
         fun dateKey(epochMs: Long): String =
-            Instant.ofEpochMilli(epochMs).atZone(ZoneId.systemDefault()).toLocalDate().format(DATE_KEY_FORMATTER)
+            Instant.ofEpochMilli(epochMs).atZone(accountingZone()).toLocalDate().format(DATE_KEY_FORMATTER)
 
         private fun normalizeBigDecimal(bd: BigDecimal): String {
             val stripped = bd.stripTrailingZeros()
@@ -148,12 +179,23 @@ internal class LedgerPostingService(
     suspend fun findOrValidateIdempotentOperation(
         operationKey: String,
         operationType: String,
-        fingerprint: String
+        fingerprint: String,
+        legacyFingerprint: String? = null
     ): OperationExecutionEntity? {
         val existing = ledgerDao.findOperationByKey(operationKey) ?: return null
-        if (existing.operationType != operationType || existing.requestFingerprint != fingerprint) {
+        if (existing.operationType != operationType) {
             throw AccountingException(
-                "مفتاح العملية (idempotencyKey) مستخدم مسبقاً لعملية مختلفة — تم رفض التكرار لحماية سلامة الدفتر"
+                "مفتاح العملية (idempotencyKey) مستخدم مسبقاً لعملية مختلفة (${existing.operationType}) — تم رفض التكرار لحماية سلامة الدفتر"
+            )
+        }
+        val expectedForVersion = if (existing.fingerprintVersion <= 1 && legacyFingerprint != null) {
+            legacyFingerprint
+        } else {
+            fingerprint
+        }
+        if (existing.requestFingerprint != expectedForVersion && existing.requestFingerprint != fingerprint) {
+            throw AccountingException(
+                "مفتاح العملية (idempotencyKey) مستخدم مسبقاً ببيانات مختلفة — تم رفض التكرار لحماية سلامة الدفتر"
             )
         }
         return existing
@@ -165,14 +207,28 @@ internal class LedgerPostingService(
         fingerprint: String,
         resultEntityId: String,
         transactionId: String?,
-        resultPayload: String = ""
+        resultPayload: String = "",
+        fingerprintVersion: Int = FINGERPRINT_VERSION_CANONICAL_JSON
     ) {
-        if (ledgerDao.findOperationByKey(operationKey) != null) return
+        val existing = ledgerDao.findOperationByKey(operationKey)
+        if (existing != null) {
+            if (existing.operationType != operationType ||
+                existing.requestFingerprint != fingerprint ||
+                existing.resultEntityId != resultEntityId ||
+                existing.transactionId != transactionId
+            ) {
+                throw AccountingException(
+                    "فشل تسجيل بصمة العملية: المفتاح ($operationKey) موجود مسبقاً بنوع أو بصمة أو نتيجة مختلفة"
+                )
+            }
+            return
+        }
         ledgerDao.insertOperationExecution(
             OperationExecutionEntity(
                 operationKey = operationKey,
                 operationType = operationType,
                 requestFingerprint = fingerprint,
+                fingerprintVersion = fingerprintVersion,
                 resultEntityId = resultEntityId,
                 transactionId = transactionId,
                 resultPayload = resultPayload
@@ -215,28 +271,26 @@ internal class LedgerPostingService(
             throw AccountingException("لا توجد سنة مالية مفتوحة حالياً")
         }
 
-        // 1. Explicitly reject if date falls inside ANY closed fiscal year
+        val zone = accountingZone()
+
+        // 1. Explicitly reject if date falls inside ANY closed fiscal year using unified [StartInclusive, EndExclusive)
         val closedMatch = allYears.firstOrNull { fy ->
-            fy.status == FiscalYearStatus.CLOSED &&
-                txDateEpochMs >= fy.startDateEpochMs &&
-                txDateEpochMs <= fy.endDateEpochMs
+            fy.status == FiscalYearStatus.CLOSED && containsTimestamp(fy, txDateEpochMs, zone)
         }
         if (closedMatch != null) {
             throw AccountingException("يمنع الترحيل المباشر داخل سنة مالية مغلقة (${closedMatch.label})")
         }
 
         // Also guard against closed calendar year recorded in year_closings
-        val calendarYear = Instant.ofEpochMilli(txDateEpochMs).atZone(ZoneId.systemDefault()).toLocalDate().year
+        val calendarYear = Instant.ofEpochMilli(txDateEpochMs).atZone(zone).toLocalDate().year
         val closedByRecord = closingDao.getYearClosingByFiscalYear("FY-$calendarYear")
         if (closedByRecord != null) {
             throw AccountingException("يمنع الترحيل المباشر داخل السنة المالية المغلقة (FY-$calendarYear)")
         }
 
-        // 2. Find OPEN fiscal year covering txDateEpochMs
+        // 2. Find OPEN fiscal year covering [startInclusive, endExclusive)
         val openMatches = allYears.filter { fy ->
-            fy.status == FiscalYearStatus.OPEN &&
-                txDateEpochMs >= fy.startDateEpochMs &&
-                txDateEpochMs <= fy.endDateEpochMs
+            fy.status == FiscalYearStatus.OPEN && containsTimestamp(fy, txDateEpochMs, zone)
         }
         val matched = when {
             expectedFiscalYearId != null -> openMatches.firstOrNull { it.id == expectedFiscalYearId }
@@ -245,7 +299,7 @@ internal class LedgerPostingService(
             else -> {
                 val activeOpen = allYears.firstOrNull { it.status == FiscalYearStatus.OPEN }
                     ?: throw AccountingException("لا توجد سنة مالية مفتوحة حالياً")
-                val txDate = Instant.ofEpochMilli(txDateEpochMs).atZone(ZoneId.systemDefault()).toLocalDate()
+                val txDate = Instant.ofEpochMilli(txDateEpochMs).atZone(zone).toLocalDate()
                 throw AccountingException(
                     "التاريخ ($txDate) خارج نطاق السنة المالية المفتوحة (${activeOpen.label}) — يرجى التحقق من التاريخ أو فتح السنة المالية المناسبة"
                 )
@@ -697,14 +751,58 @@ internal class LedgerPostingService(
         }
     }
 
-    // ======================== CURRENCY PRECISION & HISTORICAL FX HELPERS (FIX 35 & 36) ========================
+    // ======================== CURRENCY PRECISION & HISTORICAL FX HELPERS (FIX 08, 35, 36) ========================
+
+    suspend fun getCurrencyMap(): Map<String, CurrencyEntity> =
+        adminDao.getAllCurrencies().associateBy { MoneyFactory.normalizeCurrencyCode(it.code) }
 
     suspend fun getCurrencyScaleMap(): Map<String, Int> =
-        adminDao.getAllCurrencies().associate { it.code.trim().uppercase() to it.decimalPlaces }
+        getCurrencyMap().mapValues { it.value.decimalPlaces }
 
     suspend fun resolveCurrencyScale(currencyCode: String): Int {
-        val scales = getCurrencyScaleMap()
-        return IsoCurrencies.resolveScale(currencyCode, scales)
+        val currencies = getCurrencyMap()
+        return try {
+            MoneyFactory.resolveScale(currencyCode, currencies, requireKnownCurrency = true)
+        } catch (e: IllegalArgumentException) {
+            throw AccountingException(e.message ?: "العملة غير معرفة في النظام: $currencyCode")
+        }
+    }
+
+    suspend fun createValidatedMoney(
+        amount: BigDecimal,
+        currencyCode: String,
+        allowZero: Boolean = false
+    ): Money {
+        val currencies = getCurrencyMap()
+        return try {
+            MoneyFactory.createMoney(
+                amount = amount,
+                currencyCode = currencyCode,
+                currencies = currencies,
+                allowZero = allowZero,
+                allowNegative = false,
+                requireKnownCurrency = true
+            )
+        } catch (e: IllegalArgumentException) {
+            throw AccountingException(e.message ?: "قيمة مالية غير صالحة")
+        }
+    }
+
+    suspend fun validateManualAmount(
+        amount: BigDecimal,
+        currencyCode: String,
+        allowZero: Boolean = false,
+        allowNegative: Boolean = false
+    ): Pair<String, BigDecimal> {
+        val currencies = getCurrencyMap()
+        return try {
+            val clean = MoneyFactory.normalizeCurrencyCode(currencyCode)
+            val scale = MoneyFactory.resolveScale(clean, currencies, requireKnownCurrency = true)
+            val validated = MoneyFactory.validateAmount(amount, clean, scale, allowZero, allowNegative)
+            clean to validated
+        } catch (e: IllegalArgumentException) {
+            throw AccountingException(e.message ?: "دقة أو قيمة المبلغ غير صالحة")
+        }
     }
 
     suspend fun resolveFunctionalAmountOrNull(
@@ -715,7 +813,7 @@ internal class LedgerPostingService(
     ): BigDecimal? {
         val scale = resolveCurrencyScale(functionalCurrency)
         if (fromCurrency.equals(functionalCurrency, ignoreCase = true)) {
-            return amount.setScale(scale, RoundingMode.HALF_UP)
+            return MoneyFactory.roundCalculatedAmount(amount, functionalCurrency, scale)
         }
         val rates = adminDao.getAllExchangeRates()
         val resolved = ExchangeRateResolver.resolveRate(
@@ -724,8 +822,8 @@ internal class LedgerPostingService(
             rates = rates,
             asOfEpochMs = asOfEpochMs
         ) ?: return null
-        return amount.multiply(resolved.rate, com.example.hesabati.core.money.Money.MONEY_MATH_CONTEXT)
-            .setScale(scale, RoundingMode.HALF_UP)
+        val converted = amount.multiply(resolved.rate, Money.MONEY_MATH_CONTEXT)
+        return MoneyFactory.roundCalculatedAmount(converted, functionalCurrency, scale)
     }
 }
 

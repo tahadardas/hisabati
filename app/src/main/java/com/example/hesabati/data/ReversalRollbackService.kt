@@ -29,6 +29,7 @@ internal class ReversalRollbackService(
     private val ledgerDao: LedgerDao,
     private val profDao: ProfessionalDao,
     private val personalDao: PersonalWealthDao,
+    private val closingDao: ClosingReportingDao,
     private val postingService: LedgerPostingService
 ) {
 
@@ -36,7 +37,30 @@ internal class ReversalRollbackService(
         adminDao.getCompanyById(companyId)?.ownerId
             ?: throw AccountingException("الشركة المرتبطة بالحركة ($companyId) غير موجودة")
 
-    suspend fun rollbackOperationalMirrors(origTx: FinancialTransactionEntity) {
+    private fun blockingConflict(
+        id: String,
+        conflictType: String,
+        tableName: String,
+        recordId: String,
+        relatedId: String?,
+        descriptionAr: String,
+        userMessage: String
+    ): IntegrityConflictBlockingException {
+        return IntegrityConflictBlockingException(
+            conflict = IntegrityConflictEntity(
+                id = id,
+                conflictType = conflictType,
+                tableName = tableName,
+                recordId = recordId,
+                relatedId = relatedId,
+                descriptionAr = descriptionAr
+            ),
+            message = userMessage
+        )
+    }
+
+    suspend fun rollbackOperationalMirrors(origTx: FinancialTransactionEntity, reversalTxId: String) {
+        val now = System.currentTimeMillis()
         when (origTx.transactionType) {
             TransactionType.REVERSAL ->
                 throw AccountingException("لا يمكن عكس قيد عكسي")
@@ -46,10 +70,10 @@ internal class ReversalRollbackService(
 
             TransactionType.COMPANY_ADVANCE, TransactionType.OPENING_BALANCE -> {
                 profDao.getAdvanceByTransactionId(origTx.id)?.let { adv ->
+                    if (adv.isReversed) throw AccountingException("هذه السلفة معكوسة مسبقاً")
                     if (adv.spentAmount > BigDecimal.ZERO || adv.approvedAmount > BigDecimal.ZERO || adv.returnedAmount > BigDecimal.ZERO) {
                         throw AccountingException("لا يمكن عكس أو تعديل سلفة تم الصرف أو التسوية أو الرد منها — قم بعكس الحركات التابعة لها أولاً")
                     }
-                    // Verify custody wallet allocations have not been transferred out to another wallet (FIX 22)
                     val allocs = profDao.getCustodyWalletAllocationsForSource(FundingSourceType.COMPANY_ADVANCE, adv.id)
                     val nonOrigWallet = allocs.firstOrNull { it.walletId != adv.walletId && it.remainingAmount > BigDecimal.ZERO }
                     if (nonOrigWallet != null) {
@@ -62,12 +86,20 @@ internal class ReversalRollbackService(
                         currencyCode = adv.currencyCode,
                         delta = adv.amount
                     )
-                    profDao.deleteAdvanceById(adv.id)
+                    // FIX 19: Non-destructive reversal — preserve history instead of deleting
+                    profDao.updateAdvance(
+                        adv.copy(
+                            isReversed = true,
+                            reversedAtEpochMs = now,
+                            reversalTransactionId = reversalTxId
+                        )
+                    )
                 }
             }
 
             TransactionType.CUSTOMER_COLLECTION -> {
                 profDao.getCollectionByTransactionId(origTx.id)?.let { col ->
+                    if (col.isReversed) throw AccountingException("عملية القبض معكوسة مسبقاً")
                     if (col.handedOverAmount > BigDecimal.ZERO || col.spentFromCollectionAmount > BigDecimal.ZERO ||
                         col.approvedExpenseAmount > BigDecimal.ZERO || col.refundedAmount > BigDecimal.ZERO
                     ) {
@@ -85,12 +117,20 @@ internal class ReversalRollbackService(
                         currencyCode = col.currencyCode,
                         delta = col.amount
                     )
-                    profDao.deleteCollectionById(col.id)
+                    // FIX 19: Non-destructive reversal — preserve history instead of deleting
+                    profDao.updateCollection(
+                        col.copy(
+                            isReversed = true,
+                            reversedAtEpochMs = now,
+                            reversalTransactionId = reversalTxId
+                        )
+                    )
                 }
             }
 
             TransactionType.COMPANY_EXPENSE, TransactionType.PERSONAL_FUNDED_EXPENSE -> {
                 profDao.getCompanyExpenseByTransactionId(origTx.id)?.let { exp ->
+                    if (exp.isReversed) throw AccountingException("هذا المصروف معكوس مسبقاً")
                     val splits = profDao.getSplitsForExpense(exp.id)
                     if (exp.approvedAmount > BigDecimal.ZERO || exp.rejectedAmount > BigDecimal.ZERO ||
                         splits.any { it.approvedAmount > BigDecimal.ZERO || it.reimbursedAmount > BigDecimal.ZERO || it.rejectedAmount > BigDecimal.ZERO }
@@ -98,11 +138,56 @@ internal class ReversalRollbackService(
                         throw AccountingException("لا يمكن عكس أو تعديل مصروف تم اعتماده أو استرداده — قم بعكس التسوية أو الاسترداد أولاً")
                     }
 
-                    // Check intercompany financings tied to this expense
+                    // FIX 14: Validate intercompany financings & allocations BEFORE mutating any record (no partial reversal)
                     val intercompanyRows = profDao.getIntercompanyFinancingsByTransactionId(origTx.id)
                         .filter { !it.isReversed }
                     if (intercompanyRows.any { it.settledAmount > BigDecimal.ZERO || it.approvedAmount > BigDecimal.ZERO }) {
                         throw AccountingException("لا يمكن عكس مصروف ممول من شركة أخرى بعد اعتماده أو تسويته — اعكس التسوية بين الشركات أولاً")
+                    }
+                    val icSplits = splits.filter { it.sourceType == FundingSourceType.OTHER_COMPANY_EXCEPTION }
+                    val txAllocs = ledgerDao.getTransactionAllocations(origTx.id)
+                    val lenderAllocs = txAllocs.filter { it.allocationKind == TransactionAllocationFactory.KIND_INTERCOMPANY_LENDER }
+                    if (icSplits.isNotEmpty() || intercompanyRows.isNotEmpty()) {
+                        val expectedIcSum = icSplits.fold(BigDecimal.ZERO) { a, s -> a.add(s.amount) }
+                        val actualLenderSum = lenderAllocs.fold(BigDecimal.ZERO) { a, al -> a.add(al.amount) }
+                        if (lenderAllocs.isEmpty() || actualLenderSum.compareTo(expectedIcSum) != 0) {
+                            throw blockingConflict(
+                                id = "ic_lender_missing_${origTx.id}",
+                                conflictType = "MISSING_INTERCOMPANY_ALLOCATION",
+                                tableName = "financial_transactions",
+                                recordId = origTx.id,
+                                relatedId = origTx.companyId,
+                                descriptionAr = "تخصيص التمويل بين الشركات غير مكتمل أو مفقود للمصروف (${origTx.documentNumber}): المتوقع=$expectedIcSum مقابل المسجل=$actualLenderSum",
+                                userMessage = "تعذر عكس المصروف الممول من شركة أخرى لأن سجل تخصيص الشركة الممولة ناقص أو غير مطابق"
+                            )
+                        }
+                        val finById = intercompanyRows.associateBy { it.id }
+                        for (alloc in lenderAllocs) {
+                            val err = TransactionAllocationFactory.validateAllocation(alloc)
+                            val matchingFin = alloc.referenceId?.let { finById[it] }
+                                ?: intercompanyRows.firstOrNull { fin ->
+                                    fin.lenderCompanyId == alloc.companyId &&
+                                        fin.walletId == alloc.walletId &&
+                                        fin.sourceType == alloc.sourceType &&
+                                        (fin.advanceId == alloc.advanceId && fin.collectionId == alloc.collectionId)
+                                }
+                            if (err != null || matchingFin == null ||
+                                alloc.companyId != matchingFin.lenderCompanyId ||
+                                alloc.walletId != matchingFin.walletId ||
+                                alloc.sourceType != matchingFin.sourceType ||
+                                (alloc.advanceId != matchingFin.advanceId && alloc.collectionId != matchingFin.collectionId)
+                            ) {
+                                throw blockingConflict(
+                                    id = "ic_lender_mismatch_${alloc.id}",
+                                    conflictType = "INVALID_INTERCOMPANY_ALLOCATION",
+                                    tableName = "transaction_allocations",
+                                    recordId = alloc.id,
+                                    relatedId = origTx.id,
+                                    descriptionAr = err ?: "تباين بين تخصيص تمويل الشركة الممولة (${alloc.id}) وسجل التمويل المرتبط",
+                                    userMessage = "تعذر عكس المصروف الممول من شركة أخرى لعدم تطابق بيانات الشركة أو المحفظة أو المصدر أو العهدة"
+                                )
+                            }
+                        }
                     }
 
                     val borrowerOwnerId = ownerIdForCompany(exp.companyId)
@@ -149,14 +234,10 @@ internal class ReversalRollbackService(
                         }
                     }
 
-                    // Restore lender company custody mirrors & wallet allocations, and mark intercompany financings reversed
-                    val txAllocs = ledgerDao.getTransactionAllocations(origTx.id)
-                    for (alloc in txAllocs.filter { it.allocationKind == "INTERCOMPANY_LENDER" }) {
-                        val lenderCompId = alloc.companyId
-                            ?: throw AccountingException("معرف الشركة الممولة مفقود في سجل التمويل بين الشركات")
+                    for (alloc in lenderAllocs) {
+                        val lenderCompId = alloc.companyId!!
                         val lenderOwnerId = ownerIdForCompany(lenderCompId)
-                        val lenderWalletId = alloc.walletId
-                            ?: throw AccountingException("معرف محفظة الشركة الممولة مفقود في سجل التمويل بين الشركات")
+                        val lenderWalletId = alloc.walletId!!
                         if (alloc.advanceId != null) {
                             val adv = profDao.getAdvanceById(alloc.advanceId)
                                 ?: throw AccountingException("سلفة الشركة الممولة غير موجودة")
@@ -194,14 +275,34 @@ internal class ReversalRollbackService(
                         profDao.upsertIntercompanyFinancing(ic.copy(isReversed = true))
                     }
 
-                    profDao.deleteCompanyExpenseById(exp.id)
+                    // FIX 19: Non-destructive reversal — keep expense_funding_splits & attachments intact
+                    profDao.updateCompanyExpense(
+                        exp.copy(
+                            isReversed = true,
+                            reversedAtEpochMs = now,
+                            reversalTransactionId = reversalTxId
+                        )
+                    )
                 }
             }
 
             TransactionType.CASH_HANDOVER, TransactionType.ADVANCE_RETURN -> {
                 profDao.getHandoverByTransactionId(origTx.id)?.let { hnd ->
+                    if (hnd.isReversed) throw AccountingException("عملية التسليم معكوسة مسبقاً")
                     val compOwnerId = ownerIdForCompany(hnd.companyId)
                     val allocs = profDao.getHandoverAllocations(hnd.id)
+                    val allocSum = allocs.fold(BigDecimal.ZERO) { a, al -> a.add(al.allocatedAmount) }
+                    if (allocs.isEmpty() || allocSum.compareTo(hnd.amount) != 0) {
+                        throw blockingConflict(
+                            id = "handover_alloc_missing_${hnd.id}",
+                            conflictType = "MISSING_HANDOVER_ALLOCATION",
+                            tableName = "handovers",
+                            recordId = hnd.id,
+                            relatedId = origTx.id,
+                            descriptionAr = "تخصيصات تسليم/رد العهدة غير مكتملة ($allocSum مقابل ${hnd.amount})",
+                            userMessage = "تعذر عكس عملية التسليم لعدم تطابق تخصيصاتها"
+                        )
+                    }
                     for (alloc in allocs) {
                         if (alloc.collectionId != null) {
                             val col = profDao.getCollectionById(alloc.collectionId)
@@ -236,7 +337,14 @@ internal class ReversalRollbackService(
                             )
                         }
                     }
-                    profDao.deleteHandoverById(hnd.id)
+                    // FIX 19: Non-destructive reversal — preserve handover & allocation history
+                    profDao.updateHandover(
+                        hnd.copy(
+                            isReversed = true,
+                            reversedAtEpochMs = now,
+                            reversalTransactionId = reversalTxId
+                        )
+                    )
                 }
             }
 
@@ -360,13 +468,38 @@ internal class ReversalRollbackService(
 
             TransactionType.CUSTOMER_REFUND -> {
                 val allocs = ledgerDao.getTransactionAllocations(origTx.id)
-                    .filter { it.allocationKind == "CUSTOMER_REFUND" }
-                if (allocs.isEmpty()) {
-                    throw AccountingException("تعذر العثور على رابط عملية القبض الأصلية لعكس رد الزبون — البيانات التاريخية تفتقر للرابط المرجعي")
+                    .filter { it.allocationKind == TransactionAllocationFactory.KIND_CUSTOMER_REFUND }
+                val sumRefundAllocs = allocs.fold(BigDecimal.ZERO) { a, al -> a.add(al.amount) }
+                if (allocs.isEmpty() || sumRefundAllocs.compareTo(origTx.amount) != 0) {
+                    throw blockingConflict(
+                        id = "refund_alloc_missing_${origTx.id}",
+                        conflictType = "MISSING_REFUND_ALLOCATION",
+                        tableName = "financial_transactions",
+                        recordId = origTx.id,
+                        relatedId = origTx.companyId,
+                        descriptionAr = "تخصيص رد الزبون غير موجود أو ناقص للحركة (${origTx.documentNumber}) — تعذر إثبات المحفظة المصروف منها",
+                        userMessage = "تعذر عكس رد الزبون لعدم توفر سجل التخصيص الكامل والمثبت للمحفظة — تم تسجيل تعارض للمراجعة"
+                    )
                 }
                 for (alloc in allocs) {
-                    val colId = alloc.collectionId ?: throw AccountingException("معرّف القبض مفقود في سجل الرد")
+                    val err = TransactionAllocationFactory.validateAllocation(alloc)
+                    val refundWalletId = alloc.walletId
+                    val colId = alloc.collectionId
+                    if (err != null || refundWalletId.isNullOrBlank() || colId.isNullOrBlank()) {
+                        throw blockingConflict(
+                            id = "refund_alloc_invalid_${alloc.id}",
+                            conflictType = "INVALID_REFUND_ALLOCATION",
+                            tableName = "transaction_allocations",
+                            recordId = alloc.id,
+                            relatedId = origTx.id,
+                            descriptionAr = err ?: "سجل تخصيص رد الزبون (${alloc.id}) يفتقد المحفظة أو المقبوض الفعلي",
+                            userMessage = "تعذر عكس رد الزبون لعدم إثبات المحفظة التي رُدّت منها الأموال"
+                        )
+                    }
                     val col = profDao.getCollectionById(colId) ?: throw AccountingException("عملية القبض الأصلية غير موجودة")
+                    if (alloc.companyId != col.companyId) {
+                        throw AccountingException("تضارب معرف الشركة في تخصيص رد الزبون")
+                    }
                     profDao.upsertCollection(
                         col.copy(refundedAmount = safeSubtractMirror(col.refundedAmount, alloc.amount, "المردود للزبون"))
                     )
@@ -374,7 +507,7 @@ internal class ReversalRollbackService(
                     postingService.creditCustodyWalletAllocation(
                         companyId = col.companyId,
                         ownerId = compOwnerId,
-                        walletId = alloc.walletId ?: col.walletId,
+                        walletId = refundWalletId,
                         sourceType = FundingSourceType.CUSTOMER_COLLECTION,
                         sourceRecordId = col.id,
                         currencyCode = col.currencyCode,
@@ -384,7 +517,6 @@ internal class ReversalRollbackService(
             }
 
             TransactionType.SALARY, TransactionType.BONUS -> {
-                // FIX 27: Inspect original journal lines to verify whether this salary was custody-funded
                 val origEntry = ledgerDao.getJournalEntryByTransactionId(origTx.id)
                 val origLines = origEntry?.let { ledgerDao.getLinesByEntryId(it.id) }.orEmpty()
                 val custodyCashCredits = origLines.filter {
@@ -393,29 +525,47 @@ internal class ReversalRollbackService(
                         it.ownerId != PERSONAL_OWNER_ID
                 }
                 val custodyCreditTotal = custodyCashCredits.fold(BigDecimal.ZERO) { acc, l -> acc.add(l.credit) }
+                val custodyWalletIdsInJournal = custodyCashCredits.mapNotNull { it.walletId }.toSet()
 
                 val allocs = ledgerDao.getTransactionAllocations(origTx.id)
-                    .filter { it.allocationKind == "CUSTODY_SALARY" }
+                    .filter { it.allocationKind == TransactionAllocationFactory.KIND_CUSTODY_SALARY }
 
                 if (custodyCreditTotal > BigDecimal.ZERO) {
                     val allocSum = allocs.fold(BigDecimal.ZERO) { acc, a -> acc.add(a.amount) }
                     if (allocs.isEmpty() || allocSum.compareTo(custodyCreditTotal) != 0) {
-                        val conflict = IntegrityConflictEntity(
+                        throw blockingConflict(
                             id = "salary_custody_missing_${origTx.id}",
                             conflictType = "MISSING_SALARY_CUSTODY_ALLOCATION",
                             tableName = "financial_transactions",
                             recordId = origTx.id,
                             relatedId = origTx.companyId,
-                            descriptionAr = "تعذر عكس راتب/مكافأة ممول من عهدة الشركة (${origTx.documentNumber}) لعدم توفر سجل تخصيص دقيق (${allocSum} مقابل ${custodyCreditTotal}) — لم يتم التخمين بـ FIFO"
+                            descriptionAr = "تعذر عكس راتب/مكافأة ممول من عهدة الشركة (${origTx.documentNumber}) لعدم توفر سجل تخصيص دقيق (${allocSum} مقابل ${custodyCreditTotal}) — لم يتم التخمين بـ FIFO",
+                            userMessage = "تعذر عكس الراتب الممول من عهدة الشركة لأن سجل تخصيص مصدر العهدة غير مكتمل أو مفقود. تم تسجيل تعارض للمراجعة بدلاً من التخمين."
                         )
-                        throw IntegrityConflictBlockingException(
-                            conflict = conflict,
-                            message = "تعذر عكس الراتب الممول من عهدة الشركة لأن سجل تخصيص مصدر العهدة غير مكتمل أو مفقود (حركة تاريخية قبل التحديث). تم تسجيل تعارض للمراجعة بدلاً من التخمين."
+                    }
+                }
+
+                // FIX 15: Pre-validate EVERY custody salary allocation strictly (NO `alloc.walletId ?: adv.walletId` guessing!)
+                for (alloc in allocs) {
+                    val err = TransactionAllocationFactory.validateAllocation(alloc)
+                    val provenWalletId = alloc.walletId?.takeIf { it.isNotBlank() }
+                    val walletMatchesJournal = provenWalletId != null &&
+                        (custodyWalletIdsInJournal.isEmpty() || provenWalletId in custodyWalletIdsInJournal)
+                    if (err != null || !walletMatchesJournal) {
+                        throw blockingConflict(
+                            id = "salary_wallet_unproven_${alloc.id}",
+                            conflictType = "UNPROVEN_SALARY_WALLET_ALLOCATION",
+                            tableName = "transaction_allocations",
+                            recordId = alloc.id,
+                            relatedId = origTx.id,
+                            descriptionAr = err ?: "تخصيص راتب العهدة (${alloc.id}) يفتقد محفظة صرف مثبتة تطابق القيد الأصلي — يمنع التخمين بمحفظة استلام السلفة",
+                            userMessage = "تعذر عكس الراتب الممول من العهدة لعدم إثبات محفظة الصرف الفعلية"
                         )
                     }
                 }
 
                 for (alloc in allocs) {
+                    val provenWalletId = alloc.walletId!!
                     if (alloc.advanceId != null) {
                         val adv = profDao.getAdvanceById(alloc.advanceId)
                             ?: throw AccountingException("السلفة المرتبطة بصرف الراتب غير موجودة")
@@ -426,7 +576,7 @@ internal class ReversalRollbackService(
                         postingService.creditCustodyWalletAllocation(
                             companyId = adv.companyId,
                             ownerId = compOwnerId,
-                            walletId = alloc.walletId ?: adv.walletId,
+                            walletId = provenWalletId,
                             sourceType = FundingSourceType.COMPANY_ADVANCE,
                             sourceRecordId = adv.id,
                             currencyCode = adv.currencyCode,
@@ -443,7 +593,7 @@ internal class ReversalRollbackService(
                         postingService.creditCustodyWalletAllocation(
                             companyId = col.companyId,
                             ownerId = compOwnerId,
-                            walletId = alloc.walletId ?: col.walletId,
+                            walletId = provenWalletId,
                             sourceType = FundingSourceType.CUSTOMER_COLLECTION,
                             sourceRecordId = col.id,
                             currencyCode = col.currencyCode,
@@ -537,78 +687,128 @@ internal class ReversalRollbackService(
                 if (!icSettlement.isReversed) {
                     val financing = profDao.getIntercompanyFinancingById(icSettlement.financingId)
                         ?: throw AccountingException("سجل التمويل بين الشركات الأصلي غير موجود")
+
+                    // FIX 17: Validate debtor & creditor allocations sum == settlement amount & fields complete BEFORE any update
+                    val allocs = ledgerDao.getTransactionAllocations(origTx.id)
+                    val debtorAllocs = allocs.filter { it.allocationKind == TransactionAllocationFactory.KIND_INTERCOMPANY_SETTLE_DEBTOR }
+                    val creditorAllocs = allocs.filter { it.allocationKind == TransactionAllocationFactory.KIND_INTERCOMPANY_SETTLE_CREDITOR }
+                    val debtorSum = debtorAllocs.fold(BigDecimal.ZERO) { a, al -> a.add(al.amount) }
+                    val creditorSum = creditorAllocs.fold(BigDecimal.ZERO) { a, al -> a.add(al.amount) }
+
+                    if (debtorAllocs.isEmpty() || debtorSum.compareTo(icSettlement.amount) != 0 ||
+                        creditorAllocs.isEmpty() || creditorSum.compareTo(icSettlement.amount) != 0
+                    ) {
+                        throw blockingConflict(
+                            id = "ic_settle_alloc_incomplete_${origTx.id}",
+                            conflictType = "INCOMPLETE_INTERCOMPANY_SETTLEMENT_ALLOCATION",
+                            tableName = "intercompany_settlements",
+                            recordId = icSettlement.id,
+                            relatedId = origTx.id,
+                            descriptionAr = "تخصيصات تسوية الشركات غير مكتملة: المدين=$debtorSum، الدائن=$creditorSum، مبلغ التسوية=${icSettlement.amount}",
+                            userMessage = "تعذر عكس التسوية بين الشركات لأن تخصيصات المدين أو الدائن ناقصة أو غير مطابقة لمبلغ التسوية"
+                        )
+                    }
+                    for (alloc in debtorAllocs) {
+                        val err = TransactionAllocationFactory.validateAllocation(alloc)
+                        if (err != null || alloc.companyId != financing.borrowerCompanyId ||
+                            alloc.walletId != icSettlement.debtorWalletId ||
+                            alloc.sourceType != icSettlement.debtorSourceType
+                        ) {
+                            throw blockingConflict(
+                                id = "ic_settle_debtor_invalid_${alloc.id}",
+                                conflictType = "INVALID_INTERCOMPANY_SETTLEMENT_ALLOCATION",
+                                tableName = "transaction_allocations",
+                                recordId = alloc.id,
+                                relatedId = origTx.id,
+                                descriptionAr = err ?: "تباين تخصيص الشركة المدينة (${alloc.id}) عن سجل التسوية بين الشركات",
+                                userMessage = "تعذر عكس التسوية لعدم تطابق بيانات تخصيص الشركة المدينة"
+                            )
+                        }
+                    }
+                    for (alloc in creditorAllocs) {
+                        val err = TransactionAllocationFactory.validateAllocation(alloc)
+                        if (err != null || alloc.companyId != financing.lenderCompanyId ||
+                            alloc.walletId != icSettlement.creditorWalletId ||
+                            alloc.sourceType != icSettlement.creditorSourceType
+                        ) {
+                            throw blockingConflict(
+                                id = "ic_settle_creditor_invalid_${alloc.id}",
+                                conflictType = "INVALID_INTERCOMPANY_SETTLEMENT_ALLOCATION",
+                                tableName = "transaction_allocations",
+                                recordId = alloc.id,
+                                relatedId = origTx.id,
+                                descriptionAr = err ?: "تباين تخصيص الشركة الدائنة (${alloc.id}) عن سجل التسوية بين الشركات",
+                                userMessage = "تعذر عكس التسوية لعدم تطابق بيانات تخصيص الشركة الدائنة"
+                            )
+                        }
+                    }
+
                     val restoredSettled = safeSubtractMirror(financing.settledAmount, icSettlement.amount, "المسوّى بين الشركات")
                     profDao.upsertIntercompanyFinancing(financing.copy(settledAmount = restoredSettled))
 
-                    // Restore debtor/creditor advance/collection allocations AND custody wallet allocations (FIX 22 & 23)
-                    val allocs = ledgerDao.getTransactionAllocations(origTx.id)
-                    for (alloc in allocs) {
-                        when (alloc.allocationKind) {
-                            "INTERCOMPANY_SETTLE_DEBTOR" -> {
-                                val debtorOwnerId = financing.borrowerOwnerId
-                                if (alloc.advanceId != null) {
-                                    val adv = profDao.getAdvanceById(alloc.advanceId)
-                                        ?: throw AccountingException("سلفة الشركة المدينة غير موجودة")
-                                    profDao.upsertAdvance(
-                                        adv.copy(returnedAmount = safeSubtractMirror(adv.returnedAmount, alloc.amount, "تسوية بين شركات من سلفة"))
-                                    )
-                                    postingService.creditCustodyWalletAllocation(
-                                        companyId = financing.borrowerCompanyId,
-                                        ownerId = debtorOwnerId,
-                                        walletId = icSettlement.debtorWalletId,
-                                        sourceType = FundingSourceType.COMPANY_ADVANCE,
-                                        sourceRecordId = adv.id,
-                                        currencyCode = icSettlement.currencyCode,
-                                        delta = alloc.amount
-                                    )
-                                }
-                                if (alloc.collectionId != null) {
-                                    val col = profDao.getCollectionById(alloc.collectionId)
-                                        ?: throw AccountingException("مقبوضات الشركة المدينة غير موجودة")
-                                    profDao.upsertCollection(
-                                        col.copy(handedOverAmount = safeSubtractMirror(col.handedOverAmount, alloc.amount, "تسوية بين شركات من مقبوضات"))
-                                    )
-                                    postingService.creditCustodyWalletAllocation(
-                                        companyId = financing.borrowerCompanyId,
-                                        ownerId = debtorOwnerId,
-                                        walletId = icSettlement.debtorWalletId,
-                                        sourceType = FundingSourceType.CUSTOMER_COLLECTION,
-                                        sourceRecordId = col.id,
-                                        currencyCode = icSettlement.currencyCode,
-                                        delta = alloc.amount
-                                    )
-                                }
-                            }
-                            "INTERCOMPANY_SETTLE_CREDITOR" -> {
-                                if (alloc.advanceId != null) {
-                                    val adv = profDao.getAdvanceById(alloc.advanceId)
-                                        ?: throw AccountingException("سلفة الشركة الدائنة غير موجودة")
-                                    postingService.debitCustodyWalletAllocation(
-                                        sourceType = FundingSourceType.COMPANY_ADVANCE,
-                                        sourceRecordId = adv.id,
-                                        walletId = icSettlement.creditorWalletId,
-                                        currencyCode = icSettlement.currencyCode,
-                                        delta = alloc.amount
-                                    )
-                                    profDao.upsertAdvance(
-                                        adv.copy(spentAmount = adv.spentAmount.add(alloc.amount))
-                                    )
-                                }
-                                if (alloc.collectionId != null) {
-                                    val col = profDao.getCollectionById(alloc.collectionId)
-                                        ?: throw AccountingException("مقبوضات الشركة الدائنة غير موجودة")
-                                    postingService.debitCustodyWalletAllocation(
-                                        sourceType = FundingSourceType.CUSTOMER_COLLECTION,
-                                        sourceRecordId = col.id,
-                                        walletId = icSettlement.creditorWalletId,
-                                        currencyCode = icSettlement.currencyCode,
-                                        delta = alloc.amount
-                                    )
-                                    profDao.upsertCollection(
-                                        col.copy(spentFromCollectionAmount = col.spentFromCollectionAmount.add(alloc.amount))
-                                    )
-                                }
-                            }
+                    for (alloc in debtorAllocs) {
+                        val debtorOwnerId = financing.borrowerOwnerId
+                        if (alloc.advanceId != null) {
+                            val adv = profDao.getAdvanceById(alloc.advanceId)
+                                ?: throw AccountingException("سلفة الشركة المدينة غير موجودة")
+                            profDao.upsertAdvance(
+                                adv.copy(returnedAmount = safeSubtractMirror(adv.returnedAmount, alloc.amount, "تسوية بين شركات من سلفة"))
+                            )
+                            postingService.creditCustodyWalletAllocation(
+                                companyId = financing.borrowerCompanyId,
+                                ownerId = debtorOwnerId,
+                                walletId = icSettlement.debtorWalletId,
+                                sourceType = FundingSourceType.COMPANY_ADVANCE,
+                                sourceRecordId = adv.id,
+                                currencyCode = icSettlement.currencyCode,
+                                delta = alloc.amount
+                            )
+                        }
+                        if (alloc.collectionId != null) {
+                            val col = profDao.getCollectionById(alloc.collectionId)
+                                ?: throw AccountingException("مقبوضات الشركة المدينة غير موجودة")
+                            profDao.upsertCollection(
+                                col.copy(handedOverAmount = safeSubtractMirror(col.handedOverAmount, alloc.amount, "تسوية بين شركات من مقبوضات"))
+                            )
+                            postingService.creditCustodyWalletAllocation(
+                                companyId = financing.borrowerCompanyId,
+                                ownerId = debtorOwnerId,
+                                walletId = icSettlement.debtorWalletId,
+                                sourceType = FundingSourceType.CUSTOMER_COLLECTION,
+                                sourceRecordId = col.id,
+                                currencyCode = icSettlement.currencyCode,
+                                delta = alloc.amount
+                            )
+                        }
+                    }
+                    for (alloc in creditorAllocs) {
+                        if (alloc.advanceId != null) {
+                            val adv = profDao.getAdvanceById(alloc.advanceId)
+                                ?: throw AccountingException("سلفة الشركة الدائنة غير موجودة")
+                            postingService.debitCustodyWalletAllocation(
+                                sourceType = FundingSourceType.COMPANY_ADVANCE,
+                                sourceRecordId = adv.id,
+                                walletId = icSettlement.creditorWalletId,
+                                currencyCode = icSettlement.currencyCode,
+                                delta = alloc.amount
+                            )
+                            profDao.upsertAdvance(
+                                adv.copy(spentAmount = adv.spentAmount.add(alloc.amount))
+                            )
+                        }
+                        if (alloc.collectionId != null) {
+                            val col = profDao.getCollectionById(alloc.collectionId)
+                                ?: throw AccountingException("مقبوضات الشركة الدائنة غير موجودة")
+                            postingService.debitCustodyWalletAllocation(
+                                sourceType = FundingSourceType.CUSTOMER_COLLECTION,
+                                sourceRecordId = col.id,
+                                walletId = icSettlement.creditorWalletId,
+                                currencyCode = icSettlement.currencyCode,
+                                delta = alloc.amount
+                            )
+                            profDao.upsertCollection(
+                                col.copy(spentFromCollectionAmount = col.spentFromCollectionAmount.add(alloc.amount))
+                            )
                         }
                     }
                     profDao.upsertIntercompanySettlement(icSettlement.copy(isReversed = true))
@@ -616,26 +816,57 @@ internal class ReversalRollbackService(
             }
 
             TransactionType.WALLET_TRANSFER -> {
-                // FIX 22: Reverse exact custody wallet allocation movement when reversing a company custody wallet transfer
+                // FIX 13: Verify whether original transfer moved company custody; never ignore missing custody allocations
+                val origLines = ledgerDao.getPostedJournalLinesForTransaction(origTx.id)
+                val custodyCashLines = origLines.filter {
+                    it.accountRole == AccountRole.CASH &&
+                        (it.fundingSourceType == FundingSourceType.COMPANY_ADVANCE ||
+                            it.fundingSourceType == FundingSourceType.CUSTOMER_COLLECTION)
+                }
                 val custodyMoves = ledgerDao.getTransactionAllocations(origTx.id)
-                    .filter { it.allocationKind == "WALLET_TRANSFER_CUSTODY" }
-                if (custodyMoves.isNotEmpty()) {
+                    .filter { it.allocationKind == TransactionAllocationFactory.KIND_WALLET_TRANSFER_CUSTODY }
+
+                if (custodyCashLines.isNotEmpty() || (origTx.ownerId != PERSONAL_OWNER_ID && origTx.companyId != null)) {
+                    val sumMoves = custodyMoves.fold(BigDecimal.ZERO) { a, m -> a.add(m.amount) }
+                    if (custodyMoves.isEmpty() || sumMoves.compareTo(origTx.amount) != 0) {
+                        throw blockingConflict(
+                            id = "wallet_transfer_custody_missing_${origTx.id}",
+                            conflictType = "MISSING_WALLET_TRANSFER_CUSTODY_ALLOCATION",
+                            tableName = "financial_transactions",
+                            recordId = origTx.id,
+                            relatedId = origTx.companyId,
+                            descriptionAr = "حركة تحويل عهدة (${origTx.documentNumber}) تفتقد تخصيصات مصدر العهدة المطابقة للمبلغ ($sumMoves مقابل ${origTx.amount}) — تم منع العكس",
+                            userMessage = "تعذر عكس تحويل العهدة لأن تخصيصات العهدة التاريخية ناقصة أو مفقودة — تم تسجيل تعارض للمراجعة"
+                        )
+                    }
                     val fromWallet = origTx.walletId
                         ?: throw AccountingException("معرّف المحفظة المصدر مفقود في حركة التحويل")
                     val toWallet = origTx.destinationWalletId
                         ?: throw AccountingException("معرّف المحفظة الهدف مفقود في حركة التحويل")
                     for (move in custodyMoves) {
-                        val compId = move.companyId
-                            ?: throw AccountingException("معرّف الشركة مفقود في سجل تحويل العهدة")
+                        val err = TransactionAllocationFactory.validateAllocation(move)
+                        if (err != null || move.walletId != fromWallet || (move.referenceId != null && move.referenceId != toWallet)) {
+                            throw blockingConflict(
+                                id = "wallet_transfer_custody_invalid_${move.id}",
+                                conflictType = "INVALID_WALLET_TRANSFER_CUSTODY_ALLOCATION",
+                                tableName = "transaction_allocations",
+                                recordId = move.id,
+                                relatedId = origTx.id,
+                                descriptionAr = err ?: "تباين محافظ تخصيص تحويل العهدة (${move.id}) عن حركة التحويل الأصلية",
+                                userMessage = "تعذر عكس تحويل العهدة لعدم تطابق المحفظة المرسلة والمستلمة في التخصيص"
+                            )
+                        }
+                    }
+                    for (move in custodyMoves) {
+                        val compId = move.companyId!!
                         val compOwnerId = ownerIdForCompany(compId)
-                        val srcType = move.sourceType
-                            ?: throw AccountingException("نوع مصدر العهدة مفقود في سجل تحويل العهدة")
-                        val recId = move.advanceId ?: move.collectionId
-                            ?: throw AccountingException("معرّف سجل العهدة مفقود في سجل تحويل العهدة")
+                        val srcType = move.sourceType!!
+                        val recId = (move.advanceId ?: move.collectionId)!!
+                        val destWallet = move.referenceId ?: toWallet
                         postingService.debitCustodyWalletAllocation(
                             sourceType = srcType,
                             sourceRecordId = recId,
-                            walletId = toWallet,
+                            walletId = destWallet,
                             currencyCode = origTx.currencyCode,
                             delta = move.amount
                         )
@@ -652,12 +883,25 @@ internal class ReversalRollbackService(
                 }
             }
 
+            TransactionType.RECONCILIATION_ADJUSTMENT -> {
+                // FIX 21: Mark linked ReconciliationEntity reversed cleanly
+                closingDao.getReconciliationByAdjustmentTransactionId(origTx.id)?.let { rec ->
+                    if (!rec.isReversed) {
+                        closingDao.upsertReconciliation(
+                            rec.copy(
+                                isReversed = true,
+                                reversedAtEpochMs = now
+                            )
+                        )
+                    }
+                }
+            }
+
             // Explicitly ledger-only transaction types with no separate operational mirror table
             TransactionType.PERSONAL_INCOME,
             TransactionType.PERSONAL_EXPENSE,
             TransactionType.FX_BUY,
             TransactionType.FX_SELL,
-            TransactionType.RECONCILIATION_ADJUSTMENT,
             TransactionType.SAVINGS_ALLOCATION,
             TransactionType.SAVINGS_RELEASE,
             TransactionType.SHARED_EXPENSE -> Unit
