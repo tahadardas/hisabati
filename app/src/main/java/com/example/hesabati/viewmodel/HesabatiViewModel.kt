@@ -901,14 +901,19 @@ class HesabatiViewModel(
         _txRefreshTrigger.update { it + 1L }
     }
 
+    private val txSearchGeneration = AtomicLong(0L)
+    private var txPageRequestJob: Job? = null
+
     fun loadNextTransactionsPage() {
         if (_txIsLoadingMore.value) return
         val currentState = transactionsState.value
         if (!currentState.hasMore) return
         val cursor = currentState.items.lastOrNull() ?: return
         val filter = _txSearchFilter.value
+        val requestGen = txSearchGeneration.get()
+        txPageRequestJob?.cancel()
         _txIsLoadingMore.value = true
-        viewModelScope.launch(Dispatchers.IO) {
+        txPageRequestJob = viewModelScope.launch(Dispatchers.IO) {
             try {
                 transactionSearchQueryCount.incrementAndGet()
                 val nextPage = repository.searchTransactionsPage(
@@ -919,32 +924,43 @@ class HesabatiViewModel(
                     toEpochMs = filter.toEpochMs,
                     scopeFilter = filter.scopeFilter,
                     cursor = cursor,
-                    limit = 50
+                    limit = 51
                 )
-                if (nextPage.isNotEmpty()) {
+                if (requestGen != txSearchGeneration.get()) return@launch
+                val pageItems = nextPage.take(50)
+                if (pageItems.isNotEmpty()) {
                     _txAdditionalPages.update { existing ->
                         val seenIds = existing.map { it.id }.toHashSet()
-                        existing + nextPage.filter { it.id !in seenIds }
+                        existing + pageItems.filter { it.id !in seenIds }
                     }
                 }
-                _txExtraHasMore.value = nextPage.size >= 50
+                _txExtraHasMore.value = nextPage.size > 50
             } finally {
-                _txIsLoadingMore.value = false
+                if (requestGen == txSearchGeneration.get()) {
+                    _txIsLoadingMore.value = false
+                }
             }
         }
     }
 
     private val debouncedTxFilterFlow = _txSearchFilter
+        .onEach {
+            txSearchGeneration.incrementAndGet()
+            txPageRequestJob?.cancel()
+            _txAdditionalPages.value = emptyList()
+            _txExtraHasMore.value = null
+            _txIsLoadingMore.value = false
+        }
         .debounce { f -> if (f.query.isBlank()) 0L else 250L }
         .distinctUntilChanged()
 
     private val txFirstPageResultFlow: Flow<Triple<TransactionSearchFilter, List<FinancialTransactionEntity>, Boolean>> =
         combine(
             debouncedTxFilterFlow,
-            repository.transactionCount.distinctUntilChanged(),
+            ledgerDerivedShared.map { it.revision }.distinctUntilChanged(),
             _txRefreshTrigger
-        ) { filter, _, _ -> filter }
-            .flatMapLatest { filter ->
+        ) { filter, _, _ -> filter to txSearchGeneration.get() }
+            .flatMapLatest { (filter, gen) ->
                 flow {
                     transactionSearchQueryCount.incrementAndGet()
                     val rows = withContext(Dispatchers.IO) {
@@ -956,13 +972,16 @@ class HesabatiViewModel(
                             toEpochMs = filter.toEpochMs,
                             scopeFilter = filter.scopeFilter,
                             cursor = null,
-                            limit = 50
+                            limit = 51
                         )
                     }
-                    _txAdditionalPages.value = emptyList()
-                    _txExtraHasMore.value = null
-                    _txFirstPageHasMore.value = rows.size >= 50
-                    emit(Triple(filter, rows, rows.size >= 50))
+                    if (gen == txSearchGeneration.get()) {
+                        _txAdditionalPages.value = emptyList()
+                        _txExtraHasMore.value = null
+                        val hasMore = rows.size > 50
+                        _txFirstPageHasMore.value = hasMore
+                        emit(Triple(filter, rows.take(50), hasMore))
+                    }
                 }
             }
 
@@ -1505,7 +1524,8 @@ class HesabatiViewModel(
         val trialBalanceRows: List<ReportingEngine.TrialBalanceRow> = emptyList(),
         val functionalTrialBalanceRows: List<ReportingEngine.FunctionalTrialBalanceRow> = emptyList(),
         val originalCurrencyBalanceRows: List<ReportingEngine.OriginalCurrencyBalanceRow> = emptyList(),
-        val isTrialBalanceBalanced: Boolean = true
+        val isTrialBalanceBalanced: Boolean = true,
+        val errorMessage: String? = null
     )
 
     private val _cachedTrialBalance = MutableStateFlow(CachedTrialBalanceReport())
@@ -1515,14 +1535,16 @@ class HesabatiViewModel(
     fun ensureReportsComputed(force: Boolean = false) {
         viewModelScope.launch(Dispatchers.Default) {
             reportsMutex.withLock {
-                val currentRev = ledgerDerivedShared.first().revision
+                val initialSnap = ledgerDerivedShared.first()
+                val currentRev = initialSnap.revision
                 val current = _cachedTrialBalance.value
-                if (!force && current.computedForRevision == currentRev && currentRev > 0L) {
+                if (!force && current.computedForRevision == currentRev && current.errorMessage == null && currentRev >= 0L) {
                     return@withLock
                 }
                 _isComputingReports.value = true
                 try {
                     val ledgerSnap = ledgerDerivedShared.first()
+                    val startRev = ledgerSnap.revision
                     val ownerMap = ledgerSnap.ownerMap
                     val functionalRows = ledgerSnap.index.buildFunctionalTrialBalance(ownerMap)
                     val originalRows = ledgerSnap.index.buildOriginalCurrencyBalances(ownerMap)
@@ -1535,12 +1557,45 @@ class HesabatiViewModel(
                             totalCredit = it.totalFunctionalCredit
                         )
                     }
-                    _cachedTrialBalance.value = CachedTrialBalanceReport(
-                        computedForRevision = ledgerSnap.revision,
-                        trialBalanceRows = legacyRows,
-                        functionalTrialBalanceRows = functionalRows,
-                        originalCurrencyBalanceRows = originalRows,
-                        isTrialBalanceBalanced = ledgerSnap.index.isFunctionalTrialBalanceBalanced
+                    // Verify dataRevision did not advance mid-computation
+                    val latestRev = ledgerDerivedShared.first().revision
+                    if (latestRev != startRev) {
+                        val refreshedSnap = ledgerDerivedShared.first()
+                        val refOwnerMap = refreshedSnap.ownerMap
+                        val refFunc = refreshedSnap.index.buildFunctionalTrialBalance(refOwnerMap)
+                        val refOrig = refreshedSnap.index.buildOriginalCurrencyBalances(refOwnerMap)
+                        val refLegacy = refFunc.map {
+                            ReportingEngine.TrialBalanceRow(
+                                accountRole = it.accountRole,
+                                ownerName = it.ownerName,
+                                currencyCode = it.functionalCurrencyCode,
+                                totalDebit = it.totalFunctionalDebit,
+                                totalCredit = it.totalFunctionalCredit
+                            )
+                        }
+                        _cachedTrialBalance.value = CachedTrialBalanceReport(
+                            computedForRevision = refreshedSnap.revision,
+                            trialBalanceRows = refLegacy,
+                            functionalTrialBalanceRows = refFunc,
+                            originalCurrencyBalanceRows = refOrig,
+                            isTrialBalanceBalanced = refreshedSnap.index.isFunctionalTrialBalanceBalanced,
+                            errorMessage = null
+                        )
+                    } else {
+                        _cachedTrialBalance.value = CachedTrialBalanceReport(
+                            computedForRevision = startRev,
+                            trialBalanceRows = legacyRows,
+                            functionalTrialBalanceRows = functionalRows,
+                            originalCurrencyBalanceRows = originalRows,
+                            isTrialBalanceBalanced = ledgerSnap.index.isFunctionalTrialBalanceBalanced,
+                            errorMessage = null
+                        )
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    _cachedTrialBalance.value = _cachedTrialBalance.value.copy(
+                        errorMessage = e.message ?: "تعذر حساب ميزان المراجعة"
                     )
                 } finally {
                     _isComputingReports.value = false
@@ -1586,6 +1641,7 @@ class HesabatiViewModel(
             dataRevision = core.ledger.revision,
             computedForRevision = core.cachedTb.computedForRevision,
             isComputingReports = core.computing,
+            reportsError = core.cachedTb.errorMessage,
             isExporting = tail.isExporting,
             evalCurrency = tail.fin.evaluationCurrency.uppercase(),
             useArabicDigits = tail.app.useArabicDigits,
@@ -1616,6 +1672,28 @@ class HesabatiViewModel(
     }
         .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ReportsUiState())
+
+    val cashReconciliationState: StateFlow<CashReconciliationUiState> = combine(
+        ledgerDerivedShared,
+        currencyAndRatesShared,
+        repository.companies.distinctUntilChanged(),
+        repository.reconciliations.distinctUntilChanged(),
+        combine(financialPrefsShared, appearancePrefsShared) { (fin, _), app -> fin to app }
+    ) { ledger, fxSnap, companies, recs, (fin, app) ->
+        CashReconciliationUiState(
+            wallets = ledger.wallets,
+            walletSourceBalances = ledger.walletSourceBalances,
+            currencies = fxSnap.currencies,
+            owners = ledger.owners,
+            companies = companies,
+            reconciliations = recs,
+            evalCurrency = fin.evaluationCurrency.uppercase(),
+            useArabicDigits = app.useArabicDigits,
+            ledgerRevision = ledger.revision
+        )
+    }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), CashReconciliationUiState())
 
     // ======================== 11. SETTINGS UI STATE ========================
     val settingsState: StateFlow<SettingsUiState> = combine(
@@ -1976,17 +2054,15 @@ class HesabatiViewModel(
     }
 
     fun resolveIntegrityConflict(
-        conflictId: String,
-        remediationAction: String,
-        resolutionNote: String,
+        command: HesabatiRepository.RemediationCommand,
         onResult: ((Result<Unit>) -> Unit)? = null
     ) = runSafely(
         successMsg = "تم توثيق معالجة التعارض والتحقق من سلامة الدفتر",
         loadingLabel = "جاري توثيق المعالجة وإعادة الفحص...",
-        operationKey = "resolve_conflict_$conflictId",
+        operationKey = "resolve_conflict_${command.conflictId}",
         onResult = onResult
     ) {
-        repository.resolveIntegrityConflict(conflictId, remediationAction, resolutionNote)
+        repository.resolveIntegrityConflict(command)
         _integrityReport.value = repository.runIntegrityAudit()
     }
 
@@ -2080,7 +2156,17 @@ class HesabatiViewModel(
     fun setArabicDigits(enabled: Boolean) = runSafely { securityManager.setArabicDigits(enabled) }
     fun setEvaluationCurrency(code: String) = runSafely("تم تغيير عملة التقييم إلى $code") { securityManager.setEvaluationCurrency(code) }
     fun setBlockScreenshots(enabled: Boolean) = runSafely { securityManager.setBlockScreenshots(enabled) }
-    fun setBiometricEnabled(enabled: Boolean) = runSafely { securityManager.setBiometricEnabled(enabled) }
+    fun setBiometricEnabled(
+        enabled: Boolean,
+        authenticatedPin: String? = null,
+        biometricVerified: Boolean = false
+    ) = runSafely {
+        securityManager.setBiometricEnabled(
+            enabled = enabled,
+            authenticatedPin = authenticatedPin,
+            biometricVerified = biometricVerified
+        )
+    }
     fun setAutoLockMinutes(min: Int) = runSafely { securityManager.setAutoLockMinutes(min) }
     fun setDailyBackupEnabled(enabled: Boolean) = runSafely { securityManager.setDailyBackupEnabled(enabled) }
 

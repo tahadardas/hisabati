@@ -884,11 +884,61 @@ internal class ReversalRollbackService(
             }
 
             TransactionType.RECONCILIATION_ADJUSTMENT -> {
-                // FIX 21: Mark linked ReconciliationEntity reversed cleanly
-                closingDao.getReconciliationByAdjustmentTransactionId(origTx.id)?.let { rec ->
-                    if (!rec.isReversed) {
+                // FIX 06: Restore all KIND_RECONCILIATION_CUSTODY allocations before marking ReconciliationEntity reversed
+                val rec = closingDao.getReconciliationByAdjustmentTransactionId(origTx.id)
+                val recCustodyAllocs = ledgerDao.getTransactionAllocations(origTx.id)
+                    .filter { it.allocationKind == TransactionAllocationFactory.KIND_RECONCILIATION_CUSTODY }
+                if (recCustodyAllocs.isNotEmpty()) {
+                    val allocSum = recCustodyAllocs.fold(BigDecimal.ZERO) { acc, a -> acc.add(a.amount) }
+                    if (allocSum.compareTo(origTx.amount) != 0) {
+                        throw AccountingException("تعارض مجموع تخصيصات عجز الجرد ($allocSum) مع مبلغ قيد التسوية (${origTx.amount})")
+                    }
+                    for (alloc in recCustodyAllocs) {
+                        val compId = alloc.companyId ?: throw AccountingException("تخصيص عجز جرد بلا معرف شركة (${alloc.id})")
+                        val wId = alloc.walletId ?: throw AccountingException("تخصيص عجز جرد بلا معرف محفظة (${alloc.id})")
+                        val srcType = alloc.sourceType ?: throw AccountingException("تخصيص عجز جرد بلا مصدر تمويل (${alloc.id})")
+                        val compOwnerId = ownerIdForCompany(compId)
+                        when (srcType) {
+                            FundingSourceType.COMPANY_ADVANCE -> {
+                                val advId = alloc.advanceId ?: throw AccountingException("تخصيص عجز سلفة بلا advanceId (${alloc.id})")
+                                val adv = profDao.getAdvanceById(advId)
+                                    ?: throw AccountingException("السلفة الأصلية ($advId) مفقودة عند عكس الجرد")
+                                val restoredShortage = adv.reconciledShortageAmount.subtract(alloc.amount).max(BigDecimal.ZERO)
+                                profDao.upsertAdvance(adv.copy(reconciledShortageAmount = restoredShortage))
+                                postingService.creditCustodyWalletAllocation(
+                                    companyId = compId,
+                                    ownerId = compOwnerId,
+                                    walletId = wId,
+                                    sourceType = FundingSourceType.COMPANY_ADVANCE,
+                                    sourceRecordId = advId,
+                                    currencyCode = origTx.currencyCode,
+                                    delta = alloc.amount
+                                )
+                            }
+                            FundingSourceType.CUSTOMER_COLLECTION -> {
+                                val colId = alloc.collectionId ?: throw AccountingException("تخصيص عجز مقبوضات بلا collectionId (${alloc.id})")
+                                val col = profDao.getCollectionById(colId)
+                                    ?: throw AccountingException("المقبوض الأصلي ($colId) مفقود عند عكس الجرد")
+                                val restoredShortage = col.reconciledShortageAmount.subtract(alloc.amount).max(BigDecimal.ZERO)
+                                profDao.upsertCollection(col.copy(reconciledShortageAmount = restoredShortage))
+                                postingService.creditCustodyWalletAllocation(
+                                    companyId = compId,
+                                    ownerId = compOwnerId,
+                                    walletId = wId,
+                                    sourceType = FundingSourceType.CUSTOMER_COLLECTION,
+                                    sourceRecordId = colId,
+                                    currencyCode = origTx.currencyCode,
+                                    delta = alloc.amount
+                                )
+                            }
+                            else -> throw AccountingException("مصدر تمويل غير مدعوم في عكس عجز الجرد: $srcType")
+                        }
+                    }
+                }
+                rec?.let {
+                    if (!it.isReversed) {
                         closingDao.upsertReconciliation(
-                            rec.copy(
+                            it.copy(
                                 isReversed = true,
                                 reversedAtEpochMs = now
                             )

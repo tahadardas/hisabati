@@ -119,8 +119,16 @@ class RestoreRecoveryCoordinator(
         prettyPrint = true
     }
 
+    private val recoveryRootDir: File
+        get() = File(context.noBackupFilesDir, "recovery").apply { mkdirs() }
+
     val journalFile: File
-        get() = File(context.filesDir, JOURNAL_FILE_NAME)
+        get() {
+            val primary = File(recoveryRootDir, JOURNAL_FILE_NAME)
+            if (primary.exists()) return primary
+            val legacy = File(context.filesDir, JOURNAL_FILE_NAME)
+            return if (legacy.exists()) legacy else primary
+        }
 
     fun readJournalOrNull(): RestoreRecoveryJournal? {
         val file = journalFile
@@ -197,7 +205,11 @@ class RestoreRecoveryCoordinator(
             j.newPreferencesPath?.let { File(it).delete() }
         }
         journalFile.delete()
+        File(recoveryRootDir, JOURNAL_FILE_NAME).delete()
+        File(recoveryRootDir, "${JOURNAL_FILE_NAME}.tmp").delete()
+        File(context.filesDir, JOURNAL_FILE_NAME).delete()
         File(context.filesDir, "${JOURNAL_FILE_NAME}.tmp").delete()
+        syncDirectoryBestEffort(recoveryRootDir)
         syncDirectoryBestEffort(context.filesDir)
     }
 
@@ -575,6 +587,15 @@ class RestoreRecoveryCoordinator(
         swapDirectoryAtomically(stagingDir, File(livePath), File(rollbackPath))
     }
 
+    /**
+     * FIX 14: Encrypts sensitive financial preferences snapshot via Android Keystore AES-256-GCM
+     * before writing atomically to noBackupFilesDir.
+     */
+    fun writeEncryptedPreferencesAtomicallyVerified(target: File, content: String): String {
+        val wrapped = securityManager.wrapRecoveryKeyMaterial(content.toByteArray(Charsets.UTF_8))
+        return writeTextAtomicallyVerified(target, wrapped)
+    }
+
     private suspend fun applyPreferencesFromFileIfPresent(path: String?, expectedChecksum: String?) {
         if (path.isNullOrBlank()) return
         val file = File(path)
@@ -585,7 +606,14 @@ class RestoreRecoveryCoordinator(
                 throw BackupException("فشل التحقق من SHA-256 لملف الإعدادات أثناء التعافي")
             }
         }
-        val snapshot = json.decodeFromString<FinancialPreferencesSnapshot>(file.readText(Charsets.UTF_8))
+        val rawText = file.readText(Charsets.UTF_8)
+        val decodedJson = runCatching {
+            securityManager.unwrapRecoveryKeyMaterial(rawText).toString(Charsets.UTF_8)
+        }.getOrElse {
+            // Backward-compatible fallback for legacy plain JSON snapshots during migration
+            rawText
+        }
+        val snapshot = json.decodeFromString<FinancialPreferencesSnapshot>(decodedJson)
         securityManager.importFinancialPreferences(snapshot, fullRestore = true)
     }
 

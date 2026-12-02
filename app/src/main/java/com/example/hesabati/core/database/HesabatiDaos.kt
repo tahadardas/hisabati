@@ -235,6 +235,7 @@ interface LedgerDao {
           AND (
               :escapedQuery = ''
               OR description LIKE '%' || :escapedQuery || '%' ESCAPE '\'
+              OR normalizedDescription LIKE '%' || :escapedQuery || '%' ESCAPE '\'
               OR documentNumber LIKE '%' || :escapedQuery || '%' ESCAPE '\'
               OR transactionType LIKE '%' || :escapedQuery || '%' ESCAPE '\'
               OR amount LIKE '%' || :escapedQuery || '%' ESCAPE '\'
@@ -272,6 +273,7 @@ interface LedgerDao {
           AND (
               :escapedQuery = ''
               OR description LIKE '%' || :escapedQuery || '%' ESCAPE '\'
+              OR normalizedDescription LIKE '%' || :escapedQuery || '%' ESCAPE '\'
               OR documentNumber LIKE '%' || :escapedQuery || '%' ESCAPE '\'
               OR transactionType LIKE '%' || :escapedQuery || '%' ESCAPE '\'
               OR amount LIKE '%' || :escapedQuery || '%' ESCAPE '\'
@@ -345,6 +347,15 @@ interface LedgerDao {
 
     @Query("SELECT * FROM financial_transactions WHERE id = :id")
     suspend fun getTransactionById(id: String): FinancialTransactionEntity?
+
+    @Query("UPDATE financial_transactions SET attachmentUri = :attachmentUri WHERE id = :id")
+    suspend fun updateTransactionAttachmentUri(id: String, attachmentUri: String?)
+
+    @Query("SELECT COUNT(*) FROM financial_transactions")
+    suspend fun getTransactionCount(): Int
+
+    @Query("SELECT MAX(createdAtEpochMs) FROM financial_transactions")
+    suspend fun getMaxTransactionCreatedAt(): Long?
 
     @Query("SELECT * FROM financial_transactions WHERE companyId = :companyId ORDER BY transactionDateEpochMs DESC, createdAtEpochMs DESC, id DESC")
     fun observeCompanyTransactions(companyId: String): Flow<List<FinancialTransactionEntity>>
@@ -952,6 +963,9 @@ interface ProfessionalDao {
 
     @Query("SELECT * FROM custody_source_wallet_allocations")
     suspend fun getAllCustodyWalletAllocationsOnce(): List<CustodySourceWalletAllocationEntity>
+
+    @Query("SELECT * FROM custody_source_wallet_allocations WHERE companyId = :companyId")
+    suspend fun getCustodyAllocationsForCompany(companyId: String): List<CustodySourceWalletAllocationEntity>
 }
 
 @Dao

@@ -188,6 +188,75 @@ object BackupCrypto {
     }
 
     /**
+     * FIX 13: Streams a ZIP archive directly into an AES-256-GCM encrypted output file
+     * without ever writing an unencrypted ZIP containing the raw SQLCipher key to disk.
+     */
+    fun encryptStream(
+        encryptedOutFile: File,
+        recoveryPassphrase: String,
+        formatVersion: Byte = FORMAT_VERSION_V3,
+        maxEncryptedBytes: Long = BackupEngine.MAX_ENCRYPTED_BYTES,
+        writePlainPayload: (OutputStream) -> Unit
+    ): String {
+        require(recoveryPassphrase.length >= 6) { "مفتاح الاستعادة يجب أن يتكون من 6 أحرف على الأقل" }
+        val salt = ByteArray(SALT_LEN).also { SecureRandom().nextBytes(it) }
+        val iv = ByteArray(IV_LEN).also { SecureRandom().nextBytes(it) }
+        val key = deriveKey(recoveryPassphrase, salt)
+
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+        cipher.updateAAD(buildAad(formatVersion))
+
+        val sha = MessageDigest.getInstance("SHA-256")
+        var totalWritten = 0L
+
+        fun writeTracked(out: OutputStream, bytes: ByteArray, offset: Int = 0, len: Int = bytes.size) {
+            if (len <= 0) return
+            totalWritten += len
+            if (totalWritten > maxEncryptedBytes) {
+                throw BackupException("تجاوزت النسخة الاحتياطية الحد الأقصى للحجم المسموح به")
+            }
+            out.write(bytes, offset, len)
+            sha.update(bytes, offset, len)
+        }
+
+        FileOutputStream(encryptedOutFile).use { fos ->
+            BufferedOutputStream(fos, IO_BUFFER_SIZE).use { bos ->
+                writeTracked(bos, MAGIC)
+                writeTracked(bos, byteArrayOf(formatVersion))
+                writeTracked(bos, salt)
+                writeTracked(bos, iv)
+
+                val encryptingStream = object : OutputStream() {
+                    override fun write(b: Int) {
+                        val single = byteArrayOf(b.toByte())
+                        val enc = cipher.update(single, 0, 1)
+                        if (enc != null && enc.isNotEmpty()) writeTracked(bos, enc)
+                    }
+
+                    override fun write(b: ByteArray, off: Int, len: Int) {
+                        if (len <= 0) return
+                        val enc = cipher.update(b, off, len)
+                        if (enc != null && enc.isNotEmpty()) writeTracked(bos, enc)
+                    }
+
+                    override fun flush() {
+                        bos.flush()
+                    }
+                }
+                writePlainPayload(encryptingStream)
+                val finalChunk = cipher.doFinal()
+                if (finalChunk != null && finalChunk.isNotEmpty()) {
+                    writeTracked(bos, finalChunk)
+                }
+                bos.flush()
+            }
+            runCatching { fos.fd.sync() }
+        }
+        return sha.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    /**
      * Streams [encryptedInFile] into [plainZipOutFile] verifying the AES-256-GCM Authentication Tag completely
      * via `cipher.doFinal()` BEFORE returning. Deletes [plainZipOutFile] immediately on any authentication failure.
      */
@@ -390,10 +459,11 @@ class BackupEngine(
         get() = File(context.filesDir, "attachments").apply { mkdirs() }
 
     private val privateTempDir: File
-        get() = File(context.cacheDir, "hesabati_backup_tmp").apply { mkdirs() }
+        get() = File(context.cacheDir, "hb_tmp").apply { mkdirs() }
 
     private fun activeDb(): HesabatiDatabase = maintenanceCoordinator?.currentDatabase() ?: database
-    private fun isRobolectric(): Boolean = Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
+    private fun isRobolectric(): Boolean =
+        com.example.BuildConfig.DEBUG && Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
 
     private suspend fun <T> runExclusive(block: suspend (HesabatiDatabase) -> T): T {
         val coordinator = maintenanceCoordinator
@@ -457,7 +527,6 @@ class BackupEngine(
         }
 
         val opId = UUID.randomUUID().toString().take(8)
-        val tempZipFile = File(privateTempDir, "backup_stage_${opId}.zip")
         val tmpEncryptedFile = File(backupsDir, "backup_stage_${opId}.hesabati-backup.tmp")
 
         try {
@@ -488,7 +557,7 @@ class BackupEngine(
             )
             val manifestBytes = json.encodeToString(manifest).toByteArray(Charsets.UTF_8)
 
-            // 2. Stream ZIP payload to private cache file (O(64KB) RAM) enforcing MAX_UNCOMPRESSED_BYTES (FIX 14)
+            // 2 & 3 (FIX 13): Stream ZIP directly into AES-256-GCM encryption stream (zero raw temp ZIP on disk!)
             var totalUncompressed = 0L
             fun checkUncompressedBudget(addBytes: Long) {
                 totalUncompressed += addBytes
@@ -497,47 +566,46 @@ class BackupEngine(
                 }
             }
 
-            ZipOutputStream(BufferedOutputStream(FileOutputStream(tempZipFile), IO_BUFFER_SIZE)).use { zos ->
-                checkUncompressedBudget(manifestBytes.size.toLong())
-                zos.putNextEntry(ZipEntry(ENTRY_MANIFEST))
-                zos.write(manifestBytes)
-                zos.closeEntry()
-
-                checkUncompressedBudget(dbSize)
-                zos.putNextEntry(ZipEntry(ENTRY_DATABASE))
-                streamFileToOutput(dbFile, zos)
-                zos.closeEntry()
-
-                if (dbKeyBytes != null) {
-                    checkUncompressedBudget(dbKeyBytes.size.toLong())
-                    zos.putNextEntry(ZipEntry(ENTRY_SQLCIPHER_KEY))
-                    zos.write(dbKeyBytes)
-                    zos.closeEntry()
-                }
-
-                if (prefsBytes != null) {
-                    checkUncompressedBudget(prefsBytes.size.toLong())
-                    zos.putNextEntry(ZipEntry(ENTRY_FINANCIAL_PREFS))
-                    zos.write(prefsBytes)
-                    zos.closeEntry()
-                }
-
-                for ((entryMeta, sourceFile) in collectedAttachments.filesToZip) {
-                    checkUncompressedBudget(entryMeta.sizeBytes)
-                    zos.putNextEntry(ZipEntry(entryMeta.archivePath))
-                    streamFileToOutput(sourceFile, zos)
-                    zos.closeEntry()
-                }
-            }
-
-            // 3. Stream-encrypt ZIP to temp encrypted file using AES-256-GCM (Format Version 3)
-            val fileChecksum = BackupCrypto.encryptFile(
-                plainZipFile = tempZipFile,
+            val fileChecksum = BackupCrypto.encryptStream(
                 encryptedOutFile = tmpEncryptedFile,
                 recoveryPassphrase = recoveryPassphrase,
                 formatVersion = BackupCrypto.FORMAT_VERSION_V3,
                 maxEncryptedBytes = MAX_ENCRYPTED_BYTES
-            )
+            ) { encryptedPipeOut ->
+                ZipOutputStream(BufferedOutputStream(encryptedPipeOut, IO_BUFFER_SIZE)).use { zos ->
+                    checkUncompressedBudget(manifestBytes.size.toLong())
+                    zos.putNextEntry(ZipEntry(ENTRY_MANIFEST))
+                    zos.write(manifestBytes)
+                    zos.closeEntry()
+
+                    checkUncompressedBudget(dbSize)
+                    zos.putNextEntry(ZipEntry(ENTRY_DATABASE))
+                    streamFileToOutput(dbFile, zos)
+                    zos.closeEntry()
+
+                    if (dbKeyBytes != null) {
+                        checkUncompressedBudget(dbKeyBytes.size.toLong())
+                        zos.putNextEntry(ZipEntry(ENTRY_SQLCIPHER_KEY))
+                        zos.write(dbKeyBytes)
+                        zos.closeEntry()
+                    }
+
+                    if (prefsBytes != null) {
+                        checkUncompressedBudget(prefsBytes.size.toLong())
+                        zos.putNextEntry(ZipEntry(ENTRY_FINANCIAL_PREFS))
+                        zos.write(prefsBytes)
+                        zos.closeEntry()
+                    }
+
+                    for ((entryMeta, sourceFile) in collectedAttachments.filesToZip) {
+                        checkUncompressedBudget(entryMeta.sizeBytes)
+                        zos.putNextEntry(ZipEntry(entryMeta.archivePath))
+                        streamFileToOutput(sourceFile, zos)
+                        zos.closeEntry()
+                    }
+                    zos.flush()
+                }
+            }
 
             // Unique filename with date + UUID suffix to prevent second-level collisions (FIX 16)
             val stamp = SimpleDateFormat("yyyy-MM-dd_HHmmss", Locale.US).format(Date())
@@ -568,8 +636,7 @@ class BackupEngine(
             history
         } finally {
             dbKeyBytes?.fill(0)
-            secureDeleteTempFile(tempZipFile)
-            secureDeleteTempFile(tmpEncryptedFile)
+            SensitiveTemporaryFileManager(context).removeFile(tmpEncryptedFile)
         }
     }
 
@@ -601,7 +668,7 @@ class BackupEngine(
         }
         val opId = UUID.randomUUID().toString().take(8)
         val tempZip = File(privateTempDir, "verify_zip_${opId}.zip")
-        val tempExtractDir = File(privateTempDir, "verify_extract_${opId}").apply { mkdirs() }
+        val tempExtractDir = File(privateTempDir, "vx_${opId}").apply { mkdirs() }
         var embeddedKey: ByteArray? = null
         try {
             val decrypted = BackupCrypto.decryptFileWithVersion(
@@ -757,8 +824,8 @@ class BackupEngine(
         failureInjectionPoint: RestoreFailureInjectionPoint? = null
     ): Result<String> = withContext(Dispatchers.IO) {
         val opId = UUID.randomUUID().toString().take(8)
-        val tempZipFile = File(privateTempDir, "restore_zip_${opId}.zip")
-        val tempExtractDir = File(privateTempDir, "restore_extract_${opId}").apply { mkdirs() }
+        val tempZipFile = File(privateTempDir, "rz_${opId}.zip")
+        val tempExtractDir = File(privateTempDir, "rx_${opId}").apply { mkdirs() }
         var embeddedKeyBytes: ByteArray? = null
 
         try {
@@ -821,8 +888,9 @@ class BackupEngine(
         val rollbackFile = File(dbDir, ".hesabati_rollback_${opId}.db")
         val attStagingDir = File(context.filesDir, ".attachments_staging_${opId}")
         val attRollbackDir = File(context.filesDir, ".attachments_rollback_${opId}")
-        val prevPrefsFile = File(context.filesDir, ".prefs_rollback_${opId}.json")
-        val newPrefsFile = File(context.filesDir, ".prefs_staging_${opId}.json")
+        val noBackupRecoveryDir = File(context.noBackupFilesDir, "recovery").apply { mkdirs() }
+        val prevPrefsFile = File(noBackupRecoveryDir, ".prefs_rollback_${opId}.enc")
+        val newPrefsFile = File(noBackupRecoveryDir, ".prefs_staging_${opId}.enc")
         val coordinator = recoveryCoordinator
 
         val previousKey: ByteArray? = securityManager?.let {
@@ -865,10 +933,10 @@ class BackupEngine(
                 coordinator.copyWithSync(parsed.dbFile, sameFsStagingFile)
                 val attStageHash = stageAttachmentsIntoVersionedDir(parsed.extractedAttachments, attStagingDir, coordinator)
                 val prevPrefsHash = securityManager?.exportFinancialPreferences()?.let { snap ->
-                    coordinator.writeTextAtomicallyVerified(prevPrefsFile, json.encodeToString(snap))
+                    coordinator.writeEncryptedPreferencesAtomicallyVerified(prevPrefsFile, json.encodeToString(snap))
                 }
                 val newPrefsHash = parsed.preferencesSnapshot?.let { snap ->
-                    coordinator.writeTextAtomicallyVerified(newPrefsFile, json.encodeToString(snap))
+                    coordinator.writeEncryptedPreferencesAtomicallyVerified(newPrefsFile, json.encodeToString(snap))
                 }
                 journal = journal.copy(
                     attachmentsChecksum = attStageHash,
@@ -1002,35 +1070,41 @@ class BackupEngine(
                 currentDb
             }
 
-            // 1. SQLite integrity_check + foreign_key_check + Room core tables
-            verifyLiveDatabaseReadable(verificationDb)
-
-            // 2. Rebind attachment paths inside candidate DB
+            // 1, 2 & 3 (FIX 22, 25, 26): Unified verification + attachment rebind + CRITICAL_ERRORS guard
             val reboundCount = rebindAttachmentPathsInDb(verificationDb, parsed.extractedAttachments)
-
-            // 3. Run FinancialIntegrityChecker on candidate DB BEFORE publishing (V3 FIX 05)
-            val auditReport = com.example.hesabati.core.accounting.FinancialIntegrityChecker
-                .runFullAuditLocked(verificationDb)
+            val expectedHashes = parsed.manifest.attachments.associate { it.relativePath to it.sha256 }
+            val verificationOutcome = RestoreVerificationService.verifyOpenDatabase(
+                db = verificationDb,
+                attachmentsDir = if (parsed.extractedAttachments.isNotEmpty()) attachmentsDir else null,
+                expectedAttachmentHashes = expectedHashes,
+                runFullAccountingAudit = true
+            )
+            val auditReport = verificationOutcome.auditReport
             val hasHistoricalOnlyConflicts = auditReport.issues.isNotEmpty() && auditReport.issues.all {
                 it.category.contains("LEGACY") || it.category.contains("CONFLICT") || it.category.contains("MIGDUP")
             }
-            if (auditReport.status == com.example.hesabati.core.accounting.FinancialIntegrityChecker.AuditStatus.INCOMPLETE_AUDIT) {
-                throw BackupException("تعذر إتمام فحص السلامة المحاسبية على قاعدة البيانات المستعادة")
+            if (auditReport.status == com.example.hesabati.core.accounting.FinancialIntegrityChecker.AuditStatus.CRITICAL_ERRORS &&
+                !hasHistoricalOnlyConflicts
+            ) {
+                throw BackupException(
+                    "مرفوض نشر القاعدة المستعادة: تم رصد ${auditReport.criticalCount} أخطاء محاسبية حرجة تتطلب المراجعة والإصلاح قبل التشغيل"
+                )
             }
 
-            // Phase COMMITTED: ONLY now publish verified candidate generation and clean up artifacts (V3 FIX 05 & 06)
+            // Phase COMMITTED: Persist COMMITTED permanently BEFORE publishing new generation (FIX 25)
             failureCategory = RestoreFailureCategory.FailureDuringCommit
             if (failureInjectionPoint == RestoreFailureInjectionPoint.DURING_COMMIT) {
                 throw BackupException("INJECTED_FAILURE: DURING_COMMIT")
             }
+
+            journal = journal.copy(stage = RestoreStage.COMMITTED)
+            coordinator?.writeJournalAtomically(journal)
 
             if (maintenanceCoordinator != null && candidateDb != null) {
                 maintenanceCoordinator.publishVerifiedDatabaseLocked(candidateDb!!)
                 candidateDb = null
             }
 
-            journal = journal.copy(stage = RestoreStage.COMMITTED)
-            coordinator?.writeJournalAtomically(journal)
             coordinator?.clearJournalAndArtifacts(journal) ?: run {
                 rollbackFile.delete()
                 sameFsStagingFile.delete()
@@ -1149,9 +1223,14 @@ class BackupEngine(
                     if (attachmentsDir.exists()) attachmentsDir.deleteRecursively()
                     attRollbackDir.copyRecursively(attachmentsDir, overwrite = true)
                 }
-                if (prevPrefsFile.exists() && securityManager != null) {
-                    val prevSnap = json.decodeFromString<FinancialPreferencesSnapshot>(prevPrefsFile.readText(Charsets.UTF_8))
-                    securityManager.importFinancialPreferences(prevSnap, fullRestore = true)
+                val sec = securityManager
+                if (prevPrefsFile.exists() && sec != null) {
+                    val rawPrevPrefs = prevPrefsFile.readText(Charsets.UTF_8)
+                    val decodedPrevPrefs = runCatching {
+                        sec.unwrapRecoveryKeyMaterial(rawPrevPrefs).toString(Charsets.UTF_8)
+                    }.getOrElse { rawPrevPrefs }
+                    val prevSnap = json.decodeFromString<FinancialPreferencesSnapshot>(decodedPrevPrefs)
+                    sec.importFinancialPreferences(prevSnap, fullRestore = true)
                 }
 
                 // 5. Open previous DB as CANDIDATE, verify integrity + core table reads, ONLY then publish!
@@ -1269,12 +1348,33 @@ class BackupEngine(
         if (extractedAttachments.isEmpty()) return 0
         val pathMap = linkedMapOf<String, String>()
         val destRoot = attachmentsDir
-        for ((meta, _) in extractedAttachments) {
+        val canonicalRoot = destRoot.canonicalPath
+        val seenDestPaths = HashSet<String>()
+        var verifiedCount = 0
+
+        for ((meta, extractedFile) in extractedAttachments) {
             val safeRel = meta.relativePath.replace("\\", "/").trimStart('/')
             if (safeRel.contains("..") || safeRel.isBlank()) continue
+            if (!extractedFile.exists()) {
+                throw BackupException("ملف المرفق المستخرج مفقود: ${meta.relativePath}")
+            }
+            val actualSha = BackupCrypto.sha256Hex(extractedFile)
+            if (!actualSha.equals(meta.sha256, ignoreCase = true)) {
+                throw BackupException("فشل التحقق من SHA-256 للمرفق: ${meta.relativePath}")
+            }
             val destFile = File(destRoot, safeRel)
+            val canonicalDest = destFile.canonicalPath
+            if (!canonicalDest.startsWith(canonicalRoot + File.separator) && canonicalDest != canonicalRoot) {
+                continue
+            }
+            if (!seenDestPaths.add(canonicalDest)) {
+                throw BackupException("تضارب مسار المرفق المستعاد: ${meta.relativePath}")
+            }
             pathMap[meta.originalPath] = destFile.absolutePath
             pathMap["file://${meta.originalPath}"] = destFile.absolutePath
+            // Also support relativePath-based attachment references (FIX 24)
+            pathMap[safeRel] = destFile.absolutePath
+            verifiedCount++
         }
 
         if (pathMap.isNotEmpty()) {
@@ -1297,7 +1397,7 @@ class BackupEngine(
                 }
             }
         }
-        return extractedAttachments.size
+        return verifiedCount
     }
 
     private data class CollectedAttachments(
@@ -1877,6 +1977,14 @@ class BackupEngine(
                             val rollbackHash = if (hadOriginalDb) {
                                 recoveryCoordinator.copyWithSync(targetLiveDbFile, rollbackFile)
                             } else null
+                            // FIX 23: Preserve companion WAL/SHM/journal files alongside rollbackFile BEFORE deleting live WAL
+                            listOf("-wal", "-shm", "-journal").forEach { suffix ->
+                                val liveComp = File("${targetLiveDbFile.absolutePath}$suffix")
+                                val rbComp = File("${rollbackFile.absolutePath}$suffix")
+                                if (liveComp.exists() && liveComp.length() > 0L) {
+                                    recoveryCoordinator.copyWithSync(liveComp, rbComp)
+                                }
+                            }
                             recoveryCoordinator.copyDirectoryWithSync(attLiveDir, attRollbackDir)
                             journal = journal.copy(
                                 stage = RestoreStage.OLD_STATE_SAVED,
@@ -1884,7 +1992,7 @@ class BackupEngine(
                             )
                             recoveryCoordinator.writeJournalAtomically(journal)
 
-                            // Clean stale companion WAL/SHM before atomic swap
+                            // Now safe to clean stale companion WAL/SHM before atomic swap
                             File("${targetLiveDbFile.absolutePath}-wal").delete()
                             File("${targetLiveDbFile.absolutePath}-shm").delete()
                             File("${targetLiveDbFile.absolutePath}-journal").delete()
@@ -1932,10 +2040,21 @@ class BackupEngine(
                                     File("${targetLiveDbFile.absolutePath}-shm").delete()
                                     File("${targetLiveDbFile.absolutePath}-journal").delete()
                                     recoveryCoordinator.copyWithSync(rollbackFile, targetLiveDbFile)
+                                    listOf("-wal", "-shm", "-journal").forEach { suffix ->
+                                        val rbComp = File("${rollbackFile.absolutePath}$suffix")
+                                        val liveComp = File("${targetLiveDbFile.absolutePath}$suffix")
+                                        if (rbComp.exists() && rbComp.length() > 0L) {
+                                            recoveryCoordinator.copyWithSync(rbComp, liveComp)
+                                        }
+                                    }
                                     previousKey?.let { securityManager.replaceDatabasePassphrase(it) }
                                     recoveryCoordinator.restoreDirectoryFromRollback(attRollbackDir, attLiveDir)
                                     if (prevPrefsFile.exists()) {
-                                        val prevSnap = jsonParser.decodeFromString<FinancialPreferencesSnapshot>(prevPrefsFile.readText(Charsets.UTF_8))
+                                        val rawPrevPrefs = prevPrefsFile.readText(Charsets.UTF_8)
+                                        val decodedPrevPrefs = runCatching {
+                                            securityManager.unwrapRecoveryKeyMaterial(rawPrevPrefs).toString(Charsets.UTF_8)
+                                        }.getOrElse { rawPrevPrefs }
+                                        val prevSnap = jsonParser.decodeFromString<FinancialPreferencesSnapshot>(decodedPrevPrefs)
                                         securityManager.importFinancialPreferences(prevSnap, fullRestore = true)
                                     }
                                     recoveryCoordinator.clearJournalAndArtifacts(journal)

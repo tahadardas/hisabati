@@ -24,10 +24,13 @@ import com.example.hesabati.core.database.*
 import com.example.hesabati.core.model.FundingSourceType
 import com.example.hesabati.core.money.ArabicTextUtils
 import com.example.hesabati.core.money.MoneyFormatter
+import java.io.BufferedOutputStream
+import java.io.BufferedWriter
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.io.OutputStreamWriter
 import java.math.BigDecimal
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -35,8 +38,11 @@ import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.xmlpull.v1.XmlPullParser
+import org.xmlpull.v1.XmlPullParserFactory
 
 /**
  * Strictly isolated Company & Personal Reporting Engine.
@@ -74,6 +80,21 @@ object ReportingEngine {
         useArabicDigits: Boolean = false
     ): String {
         fun fmt(v: BigDecimal) = MoneyFormatter.format(v, data.currencyCode, useArabicDigits, hideBalances = false)
+        // Defense-in-depth strict isolation: never render personal or other-company records
+        val isolatedAdvances = data.todayAdvances.filter {
+            !it.isReversed && it.companyId == data.company.id && it.currencyCode.equals(data.currencyCode, true)
+        }
+        val isolatedCollections = data.todayCollections.filter {
+            !it.isReversed && it.companyId == data.company.id && it.currencyCode.equals(data.currencyCode, true)
+        }
+        val isolatedExpenses = data.todayExpenses
+            .filter { (exp, _) -> !exp.isReversed && exp.companyId == data.company.id && exp.currencyCode.equals(data.currencyCode, true) }
+            .map { (exp, splits) ->
+                exp to splits.filter { it.companyExpenseId == exp.id }
+            }
+        val isolatedHandovers = data.todayHandovers.filter {
+            !it.isReversed && it.companyId == data.company.id && it.currencyCode.equals(data.currencyCode, true)
+        }
         val totalCompanyCash = data.closingAdvanceCash.add(data.closingCollectionsCash)
 
         return buildString {
@@ -91,20 +112,20 @@ object ReportingEngine {
             appendLine()
 
             appendLine("السلف المستلمة:")
-            if (data.todayAdvances.isEmpty()) {
+            if (isolatedAdvances.isEmpty()) {
                 appendLine("- لا توجد سلف مستلمة اليوم")
             } else {
-                data.todayAdvances.forEach { adv ->
+                isolatedAdvances.forEach { adv ->
                     appendLine("- ${fmt(adv.amount)} | ${adv.description}")
                 }
             }
             appendLine()
 
             appendLine("المقبوضات من الزبائن:")
-            if (data.todayCollections.isEmpty()) {
+            if (isolatedCollections.isEmpty()) {
                 appendLine("- لا توجد مقبوضات اليوم")
             } else {
-                data.todayCollections.forEachIndexed { idx, col ->
+                isolatedCollections.forEachIndexed { idx, col ->
                     appendLine("${idx + 1}. ${col.customerNameSnapshot}")
                     if (col.customerPhoneSnapshot.isNotBlank()) appendLine("   رقم الهاتف: ${col.customerPhoneSnapshot}")
                     if (col.customerAccountNumberSnapshot.isNotBlank()) appendLine("   رقم الحساب المحاسبي: ${col.customerAccountNumberSnapshot}")
@@ -115,10 +136,10 @@ object ReportingEngine {
             appendLine()
 
             appendLine("المصاريف:")
-            if (data.todayExpenses.isEmpty()) {
+            if (isolatedExpenses.isEmpty()) {
                 appendLine("- لا توجد مصاريف اليوم")
             } else {
-                data.todayExpenses.forEach { (exp, splits) ->
+                isolatedExpenses.forEach { (exp, splits) ->
                     val sourcesText = splits.joinToString(" + ") { s ->
                         val label = if (s.sourceType == FundingSourceType.PERSONAL_CASH) "تمويل شخصي (مستحق للمحاسب)" else s.sourceType.labelAr
                         "$label: ${fmt(s.amount)}"
@@ -130,10 +151,10 @@ object ReportingEngine {
             appendLine()
 
             appendLine("المبالغ المسلمة:")
-            if (data.todayHandovers.isEmpty()) {
+            if (isolatedHandovers.isEmpty()) {
                 appendLine("- لا توجد تسليمات اليوم")
             } else {
-                data.todayHandovers.forEach { h ->
+                isolatedHandovers.forEach { h ->
                     appendLine("- ${fmt(h.amount)} | المستلم: ${h.accountantName} | المصدر: ${h.sourceType.labelAr}")
                 }
             }
@@ -473,32 +494,33 @@ object ArabicPdfGenerator {
  */
 object XlsxCsvEngine {
 
+    const val MAX_XLSX_COMPRESSED_BYTES: Long = 10L * 1024L * 1024L
+    const val MAX_XLSX_UNCOMPRESSED_BYTES: Long = 25L * 1024L * 1024L
+    const val MAX_IMPORT_ROWS: Int = 10_000
+    const val MAX_IMPORT_COLUMNS: Int = 30
+    const val MAX_CELL_TEXT_LENGTH: Int = 500
+    private val NEGATIVE_NUMBER_REGEX = Regex("^-[0-9]+(\\.[0-9]+)?$")
+
+    fun sanitizeCsvCell(raw: String): String {
+        if (raw.isEmpty()) return raw
+        val first = raw.first()
+        val isFormulaPrefix = first == '=' || first == '+' || first == '-' || first == '@' || first == '\t' || first == '\r'
+        if (isFormulaPrefix && !(first == '-' && NEGATIVE_NUMBER_REGEX.matches(raw.trim()))) {
+            return "'$raw"
+        }
+        return raw
+    }
+
     fun writeXlsxWorkbook(
         outputFile: File,
         sheetName: String,
         headers: List<String>,
-        rows: List<List<String>>
+        rows: List<List<String>>,
+        onProgress: ((Int, Int) -> Unit)? = null,
+        isCancelled: (() -> Boolean)? = null
     ): File {
         val safeSheetName = sheetName.replace(Regex("[\\\\/*?:\\[\\]]"), "").take(28).ifBlank { "Report" }
-        val allRows = listOf(headers) + rows
-
-        val sheetXml = buildString {
-            append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
-            append("""<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">""")
-            append("""<sheetViews><sheetView rightToLeft="1" workbookViewId="0"/></sheetViews>""")
-            append("<sheetData>")
-            allRows.forEachIndexed { rIdx, row ->
-                val rowNum = rIdx + 1
-                append("""<row r="$rowNum">""")
-                row.forEachIndexed { cIdx, cellVal ->
-                    val colRef = columnLetter(cIdx) + rowNum
-                    val escaped = escapeXml(cellVal)
-                    append("""<c r="$colRef" t="inlineStr"><is><t>$escaped</t></is></c>""")
-                }
-                append("</row>")
-            }
-            append("</sheetData></worksheet>")
-        }
+        val totalRows = rows.size + 1
 
         val contentTypes = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
@@ -523,7 +545,7 @@ object XlsxCsvEngine {
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
 </Relationships>""".trimIndent()
 
-        ZipOutputStream(FileOutputStream(outputFile)).use { zos ->
+        ZipOutputStream(BufferedOutputStream(FileOutputStream(outputFile), 65536)).use { zos ->
             fun put(name: String, content: String) {
                 zos.putNextEntry(ZipEntry(name))
                 zos.write(content.toByteArray(Charsets.UTF_8))
@@ -533,21 +555,56 @@ object XlsxCsvEngine {
             put("_rels/.rels", rootRels)
             put("xl/workbook.xml", workbookXml)
             put("xl/_rels/workbook.xml.rels", wbRels)
-            put("xl/worksheets/sheet1.xml", sheetXml)
+
+            // FIX 41: Stream sheet1.xml directly into ZipOutputStream without holding the full XML in memory
+            zos.putNextEntry(ZipEntry("xl/worksheets/sheet1.xml"))
+            val writer = BufferedWriter(OutputStreamWriter(zos, Charsets.UTF_8), 65536)
+            writer.write("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
+            writer.write("""<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">""")
+            writer.write("""<sheetViews><sheetView rightToLeft="1" workbookViewId="0"/></sheetViews>""")
+            writer.write("<sheetData>")
+
+            fun writeRow(rowNum: Int, row: List<String>) {
+                if (isCancelled?.invoke() == true) throw CancellationException("تم إلغاء التصدير")
+                writer.write("""<row r="$rowNum">""")
+                row.forEachIndexed { cIdx, cellVal ->
+                    val colRef = columnLetter(cIdx) + rowNum
+                    val escaped = escapeXml(cellVal)
+                    writer.write("""<c r="$colRef" t="inlineStr"><is><t>$escaped</t></is></c>""")
+                }
+                writer.write("</row>")
+            }
+
+            writeRow(1, headers)
+            onProgress?.invoke(1, totalRows)
+            rows.forEachIndexed { idx, row ->
+                writeRow(idx + 2, row)
+                if ((idx + 2) % 250 == 0 || idx + 2 == totalRows) {
+                    onProgress?.invoke(idx + 2, totalRows)
+                }
+            }
+
+            writer.write("</sheetData></worksheet>")
+            writer.flush()
+            zos.closeEntry()
         }
         return outputFile
     }
 
     fun writeCsvFile(outputFile: File, headers: List<String>, rows: List<List<String>>): File {
-        val sb = StringBuilder()
-        // UTF-8 BOM for proper Arabic display in desktop Excel
-        sb.append('\uFEFF')
-        (listOf(headers) + rows).forEach { row ->
-            sb.appendLine(row.joinToString(",") { cell ->
-                "\"${cell.replace("\"", "\"\"")}\""
-            })
+        BufferedWriter(OutputStreamWriter(FileOutputStream(outputFile), Charsets.UTF_8), 65536).use { writer ->
+            // UTF-8 BOM for proper Arabic display in desktop Excel
+            writer.write('\uFEFF'.code)
+            (listOf(headers) + rows).forEach { row ->
+                val line = row.joinToString(",") { rawCell ->
+                    val safeCell = sanitizeCsvCell(rawCell)
+                    "\"${safeCell.replace("\"", "\"\"")}\""
+                }
+                writer.write(line)
+                writer.newLine()
+            }
+            writer.flush()
         }
-        outputFile.writeText(sb.toString(), Charsets.UTF_8)
         return outputFile
     }
 
@@ -555,9 +612,11 @@ object XlsxCsvEngine {
         outputFile: File,
         sheetName: String,
         headers: List<String>,
-        rows: List<List<String>>
+        rows: List<List<String>>,
+        onProgress: ((Int, Int) -> Unit)? = null,
+        isCancelled: (() -> Boolean)? = null
     ): File = withContext(Dispatchers.IO) {
-        writeXlsxWorkbook(outputFile, sheetName, headers, rows)
+        writeXlsxWorkbook(outputFile, sheetName, headers, rows, onProgress, isCancelled)
     }
 
     suspend fun writeCsvFileAsync(
@@ -578,58 +637,278 @@ object XlsxCsvEngine {
         val error: String? = null
     )
 
+    private class BoundedByteCounterInputStream(
+        private val delegate: InputStream,
+        private val maxBytes: Long,
+        private val onExceededMessage: String
+    ) : InputStream() {
+        var bytesReadTotal: Long = 0L
+            private set
+
+        override fun read(): Int {
+            val b = delegate.read()
+            if (b != -1) incrementAndCheck(1L)
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val n = delegate.read(b, off, len)
+            if (n > 0) incrementAndCheck(n.toLong())
+            return n
+        }
+
+        private fun incrementAndCheck(delta: Long) {
+            bytesReadTotal += delta
+            if (bytesReadTotal > maxBytes) {
+                throw IllegalArgumentException(onExceededMessage)
+            }
+        }
+    }
+
+    private fun newSafeXmlPullParser(): XmlPullParser {
+        val factory = XmlPullParserFactory.newInstance()
+        factory.isNamespaceAware = false
+        runCatching { factory.setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false) }
+        runCatching { factory.setFeature("http://xml.org/sax/features/external-general-entities", false) }
+        runCatching { factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+        return factory.newPullParser()
+    }
+
+    internal fun columnIndexFromCellRef(cellRef: String?): Int? {
+        if (cellRef.isNullOrBlank()) return null
+        var col = 0
+        var hasLetters = false
+        for (ch in cellRef.trim().uppercase(Locale.US)) {
+            if (ch in 'A'..'Z') {
+                hasLetters = true
+                col = col * 26 + (ch.code - 'A'.code + 1)
+            } else if (ch.isDigit()) {
+                break
+            } else {
+                return null
+            }
+        }
+        return if (hasLetters && col > 0) col - 1 else null
+    }
+
     fun parseCustomersFromCsv(input: InputStream): List<ParsedCustomerRow> {
-        val lines = input.bufferedReader(Charsets.UTF_8).readLines().filter { it.isNotBlank() }
-        if (lines.isEmpty()) return emptyList()
-        val parsedRows = lines.map { splitCsvLine(it) }
+        val bounded = BoundedByteCounterInputStream(
+            input,
+            MAX_XLSX_UNCOMPRESSED_BYTES,
+            "حجم ملف CSV يتجاوز الحد الأقصى المسموح (${MAX_XLSX_UNCOMPRESSED_BYTES / (1024 * 1024)}MB)"
+        )
+        val parsedRows = mutableListOf<List<String>>()
+        bounded.bufferedReader(Charsets.UTF_8).useLines { seq ->
+            for (line in seq) {
+                if (line.isBlank()) continue
+                if (parsedRows.size >= MAX_IMPORT_ROWS) {
+                    throw IllegalArgumentException("عدد الصفوف يتجاوز الحد الأقصى المسموح ($MAX_IMPORT_ROWS صف)")
+                }
+                val cols = splitCsvLine(line)
+                if (cols.size > MAX_IMPORT_COLUMNS) {
+                    throw IllegalArgumentException("عدد الأعمدة (${cols.size}) يتجاوز الحد المسموح ($MAX_IMPORT_COLUMNS)")
+                }
+                parsedRows += cols.map { it.take(MAX_CELL_TEXT_LENGTH) }
+            }
+        }
+        if (parsedRows.isEmpty()) return emptyList()
         return mapRowsToCustomers(parsedRows)
     }
 
-    fun parseCustomersFromXlsx(input: InputStream): List<ParsedCustomerRow> {
+    suspend fun parseCustomersFromCsvAsync(input: InputStream): List<ParsedCustomerRow> =
+        withContext(Dispatchers.IO) { parseCustomersFromCsv(input) }
+
+    fun parseCustomersFromXlsx(
+        input: InputStream,
+        onProgress: ((Int) -> Unit)? = null,
+        isCancelled: (() -> Boolean)? = null
+    ): List<ParsedCustomerRow> {
         val sharedStrings = mutableListOf<String>()
-        var sheetXml = ""
-        ZipInputStream(input).use { zis ->
+        val table = mutableListOf<List<String>>()
+        val boundedCompressed = BoundedByteCounterInputStream(
+            input,
+            MAX_XLSX_COMPRESSED_BYTES,
+            "حجم ملف Excel المضغوط يتجاوز الحد الأقصى (${MAX_XLSX_COMPRESSED_BYTES / (1024 * 1024)}MB)"
+        )
+        var totalUncompressed = 0L
+
+        // Buffer sheet1.xml only via streaming temp or parse in-place? ZipInputStream may encounter sheet1 before sharedStrings.
+        // We stream sharedStrings directly if seen first, or buffer bounded sheet1 bytes up to MAX_XLSX_UNCOMPRESSED_BYTES.
+        var deferredSheetBytes: ByteArray? = null
+        var seenSharedStrings = false
+
+        ZipInputStream(boundedCompressed).use { zis ->
             var entry = zis.nextEntry
             while (entry != null) {
-                when (entry.name) {
+                if (isCancelled?.invoke() == true) throw CancellationException("تم إلغاء استيراد الملف")
+                val entryName = entry.name
+                val remainingBudget = MAX_XLSX_UNCOMPRESSED_BYTES - totalUncompressed
+                if (remainingBudget <= 0L) {
+                    throw IllegalArgumentException("حجم بيانات Excel غير المضغوطة يتجاوز الحد الأقصى (${MAX_XLSX_UNCOMPRESSED_BYTES / (1024 * 1024)}MB)")
+                }
+                when (entryName) {
                     "xl/sharedStrings.xml" -> {
-                        val xml = zis.readBytes().toString(Charsets.UTF_8)
-                        Regex("<t[^>]*>(.*?)</t>", RegexOption.DOT_MATCHES_ALL).findAll(xml).forEach {
-                            sharedStrings += unescapeXml(it.groupValues[1])
-                        }
+                        val entryBounded = BoundedByteCounterInputStream(
+                            zis,
+                            remainingBudget,
+                            "تجاوز sharedStrings.xml الحد الأقصى للحجم غير المضغوط"
+                        )
+                        parseSharedStringsStreaming(entryBounded, sharedStrings)
+                        totalUncompressed += entryBounded.bytesReadTotal
+                        seenSharedStrings = true
                     }
                     "xl/worksheets/sheet1.xml" -> {
-                        sheetXml = zis.readBytes().toString(Charsets.UTF_8)
+                        val entryBounded = BoundedByteCounterInputStream(
+                            zis,
+                            remainingBudget,
+                            "تجاوز sheet1.xml الحد الأقصى للحجم غير المضغوط"
+                        )
+                        if (seenSharedStrings) {
+                            parseWorksheetStreaming(entryBounded, sharedStrings, table, onProgress, isCancelled)
+                            totalUncompressed += entryBounded.bytesReadTotal
+                        } else {
+                            // Read bounded bytes so we can resolve sharedStrings if sharedStrings comes later in ZIP
+                            val baos = ByteArrayOutputStream()
+                            val buf = ByteArray(16384)
+                            while (true) {
+                                val r = entryBounded.read(buf)
+                                if (r <= 0) break
+                                baos.write(buf, 0, r)
+                            }
+                            totalUncompressed += entryBounded.bytesReadTotal
+                            deferredSheetBytes = baos.toByteArray()
+                        }
                     }
                 }
                 zis.closeEntry()
                 entry = zis.nextEntry
             }
         }
-        if (sheetXml.isBlank()) return emptyList()
-        val table = mutableListOf<List<String>>()
-        Regex("<row[^>]*>(.*?)</row>", RegexOption.DOT_MATCHES_ALL).findAll(sheetXml).forEach { rowMatch ->
-            val cells = mutableListOf<String>()
-            Regex("<c([^>]*)>(.*?)</c>", RegexOption.DOT_MATCHES_ALL).findAll(rowMatch.groupValues[1]).forEach { cellMatch ->
-                val attrs = cellMatch.groupValues[1]
-                val body = cellMatch.groupValues[2]
-                val value = when {
-                    attrs.contains("t=\"s\"") -> {
-                        val idx = Regex("<v>(\\d+)</v>").find(body)?.groupValues?.get(1)?.toIntOrNull()
-                        if (idx != null && idx in sharedStrings.indices) sharedStrings[idx] else ""
-                    }
-                    attrs.contains("t=\"inlineStr\"") -> {
-                        Regex("<t[^>]*>(.*?)</t>", RegexOption.DOT_MATCHES_ALL).find(body)?.groupValues?.get(1)?.let { unescapeXml(it) } ?: ""
-                    }
-                    else -> {
-                        Regex("<v>(.*?)</v>").find(body)?.groupValues?.get(1)?.let { unescapeXml(it) } ?: ""
+        deferredSheetBytes?.let { bytes ->
+            parseWorksheetStreaming(bytes.inputStream(), sharedStrings, table, onProgress, isCancelled)
+        }
+        if (table.isEmpty()) return emptyList()
+        return mapRowsToCustomers(table)
+    }
+
+    suspend fun parseCustomersFromXlsxAsync(
+        input: InputStream,
+        onProgress: ((Int) -> Unit)? = null,
+        isCancelled: (() -> Boolean)? = null
+    ): List<ParsedCustomerRow> = withContext(Dispatchers.IO) {
+        parseCustomersFromXlsx(input, onProgress, isCancelled)
+    }
+
+    private fun parseSharedStringsStreaming(stream: InputStream, out: MutableList<String>) {
+        val parser = newSafeXmlPullParser()
+        parser.setInput(stream, "UTF-8")
+        var inSi = false
+        var inT = false
+        val currentSi = StringBuilder()
+        var event = parser.eventType
+        while (event != XmlPullParser.END_DOCUMENT) {
+            when (event) {
+                XmlPullParser.START_TAG -> when (parser.name) {
+                    "si" -> { inSi = true; currentSi.clear() }
+                    "t" -> if (inSi) inT = true
+                }
+                XmlPullParser.TEXT -> if (inSi && inT) {
+                    if (currentSi.length < MAX_CELL_TEXT_LENGTH) {
+                        currentSi.append(parser.text.orEmpty())
                     }
                 }
-                cells += value.trim()
+                XmlPullParser.END_TAG -> when (parser.name) {
+                    "t" -> inT = false
+                    "si" -> {
+                        inSi = false
+                        out += currentSi.toString().take(MAX_CELL_TEXT_LENGTH)
+                    }
+                }
             }
-            if (cells.any { it.isNotBlank() }) table += cells
+            event = parser.next()
         }
-        return mapRowsToCustomers(table)
+    }
+
+    private fun parseWorksheetStreaming(
+        stream: InputStream,
+        sharedStrings: List<String>,
+        table: MutableList<List<String>>,
+        onProgress: ((Int) -> Unit)?,
+        isCancelled: (() -> Boolean)?
+    ) {
+        val parser = newSafeXmlPullParser()
+        parser.setInput(stream, "UTF-8")
+        var currentRow: MutableList<String>? = null
+        var currentCellType: String? = null
+        var currentCellColIdx: Int? = null
+        var fallbackColIdx = 0
+        var inV = false
+        var inT = false
+        val cellText = StringBuilder()
+
+        var event = parser.eventType
+        while (event != XmlPullParser.END_DOCUMENT) {
+            if (isCancelled?.invoke() == true) throw CancellationException("تم إلغاء استيراد الملف")
+            when (event) {
+                XmlPullParser.START_TAG -> when (parser.name) {
+                    "row" -> {
+                        if (table.size >= MAX_IMPORT_ROWS) {
+                            throw IllegalArgumentException("عدد الصفوف يتجاوز الحد الأقصى المسموح ($MAX_IMPORT_ROWS صف)")
+                        }
+                        currentRow = mutableListOf()
+                        fallbackColIdx = 0
+                    }
+                    "c" -> {
+                        val ref = parser.getAttributeValue(null, "r")
+                        currentCellType = parser.getAttributeValue(null, "t")
+                        currentCellColIdx = columnIndexFromCellRef(ref) ?: fallbackColIdx
+                        if ((currentCellColIdx ?: 0) >= MAX_IMPORT_COLUMNS) {
+                            throw IllegalArgumentException("رقم العمود يتجاوز الحد الأقصى المسموح ($MAX_IMPORT_COLUMNS عمود)")
+                        }
+                        cellText.clear()
+                    }
+                    "v" -> inV = true
+                    "t" -> inT = true
+                }
+                XmlPullParser.TEXT -> if (inV || inT) {
+                    if (cellText.length < MAX_CELL_TEXT_LENGTH) {
+                        cellText.append(parser.text.orEmpty())
+                    }
+                }
+                XmlPullParser.END_TAG -> when (parser.name) {
+                    "v" -> inV = false
+                    "t" -> inT = false
+                    "c" -> {
+                        val row = currentRow
+                        val colIdx = currentCellColIdx ?: fallbackColIdx
+                        if (row != null) {
+                            val resolvedValue = when (currentCellType) {
+                                "s" -> {
+                                    val idx = cellText.toString().trim().toIntOrNull()
+                                    if (idx != null && idx in sharedStrings.indices) sharedStrings[idx] else ""
+                                }
+                                else -> cellText.toString()
+                            }.trim().take(MAX_CELL_TEXT_LENGTH)
+                            // FIX 20: Pad missing empty cells so C2 never shifts into B2!
+                            while (row.size <= colIdx) row.add("")
+                            row[colIdx] = resolvedValue
+                        }
+                        fallbackColIdx = colIdx + 1
+                        currentCellType = null
+                        currentCellColIdx = null
+                    }
+                    "row" -> {
+                        val row = currentRow
+                        if (row != null && row.any { it.isNotBlank() }) {
+                            table += row
+                            if (table.size % 100 == 0) onProgress?.invoke(table.size)
+                        }
+                        currentRow = null
+                    }
+                }
+            }
+            event = parser.next()
+        }
     }
 
     private fun mapRowsToCustomers(table: List<List<String>>): List<ParsedCustomerRow> {

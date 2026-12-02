@@ -1,5 +1,6 @@
 package com.example.hesabati.core.database
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
@@ -96,13 +97,19 @@ data class DocumentSequenceEntity(
 
 @Entity(
     tableName = "customers",
-    indices = [Index("normalizedSearchName"), Index("normalizedPrimaryPhone"), Index("isActive")]
+    indices = [
+        Index("normalizedSearchName"),
+        Index("normalizedSearchKey"),
+        Index("normalizedPrimaryPhone"),
+        Index("isActive")
+    ]
 )
 data class CustomerEntity(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
     val fullName: String,
     val normalizedSearchName: String,
     val shortSearchName: String = "",
+    @ColumnInfo(defaultValue = "") val normalizedSearchKey: String = "",
     val primaryPhone: String = "",
     val normalizedPrimaryPhone: String = "",
     val extraPhonesCsv: String = "",
@@ -232,7 +239,8 @@ data class AccountEntity(
         Index(value = ["companyId", "transactionDateEpochMs"]),
         Index(value = ["fiscalYearId", "status", "transactionDateEpochMs"]),
         Index(value = ["projectId", "status"]),
-        Index(value = ["transactionDateEpochMs", "createdAtEpochMs", "id"])
+        Index(value = ["transactionDateEpochMs", "createdAtEpochMs", "id"]),
+        Index("normalizedDescription")
     ]
 )
 data class FinancialTransactionEntity(
@@ -255,6 +263,8 @@ data class FinancialTransactionEntity(
     val secondaryCurrencyCode: String? = null,
     val exchangeRateUsed: BigDecimal? = null,
     val description: String,
+    @ColumnInfo(defaultValue = "") val normalizedDescription: String = "",
+    @ColumnInfo(defaultValue = "0") val ledgerRevision: Long = 0L,
     val tagsCsv: String = "",
     val attachmentUri: String? = null,
     val transactionDateEpochMs: Long,
@@ -351,6 +361,14 @@ data class OperationExecutionEntity(
  */
 @Entity(
     tableName = "transaction_allocations",
+    foreignKeys = [
+        ForeignKey(
+            entity = FinancialTransactionEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["transactionId"],
+            onDelete = ForeignKey.RESTRICT
+        )
+    ],
     indices = [
         Index("transactionId"),
         Index("allocationKind"),

@@ -130,17 +130,27 @@ fun SectionHeader(
 fun StatusBadge(
     text: String,
     color: Color,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    containerColor: Color? = null
 ) {
+    val semantic = LocalHesabatiColors.current
+    val (bgColor, fgColor) = when {
+        containerColor != null -> containerColor to color
+        color == semantic.income -> semantic.incomeContainer to semantic.onIncomeContainer
+        color == semantic.expense -> semantic.expenseContainer to semantic.onExpenseContainer
+        color == semantic.warning -> semantic.warningContainer to semantic.onWarningContainer
+        color == semantic.transfer -> semantic.transferContainer to semantic.onTransferContainer
+        else -> color.copy(alpha = 0.14f) to color
+    }
     Surface(
         modifier = modifier,
-        color = color.copy(alpha = 0.14f),
+        color = bgColor,
         shape = RoundedCornerShape(8.dp)
     ) {
         Text(
             text = text,
             style = MaterialTheme.typography.labelMedium,
-            color = color,
+            color = fgColor,
             fontWeight = FontWeight.SemiBold,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
             maxLines = 1,

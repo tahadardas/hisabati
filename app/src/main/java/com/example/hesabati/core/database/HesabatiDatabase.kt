@@ -182,7 +182,7 @@ abstract class HesabatiDatabase : RoomDatabase() {
 
     companion object {
         const val DB_NAME = "hesabati_encrypted.db"
-        const val SCHEMA_VERSION = 5
+        const val SCHEMA_VERSION = 6
 
         private fun normalizeDecimalStr(value: BigDecimal): String {
             val stripped = value.stripTrailingZeros()
@@ -269,6 +269,27 @@ abstract class HesabatiDatabase : RoomDatabase() {
             db.execSQL("CREATE INDEX IF NOT EXISTS `index_integrity_conflicts_isResolved` ON `integrity_conflicts` (`isResolved`)")
             db.execSQL("CREATE INDEX IF NOT EXISTS `index_integrity_conflicts_tableName` ON `integrity_conflicts` (`tableName`)")
             db.execSQL("CREATE INDEX IF NOT EXISTS `index_integrity_conflicts_tableName_recordId` ON `integrity_conflicts` (`tableName`, `recordId`)")
+        }
+
+        private fun addColumnIfMissing(
+            db: SupportSQLiteDatabase,
+            table: String,
+            column: String,
+            definition: String
+        ) {
+            val exists = db.query("PRAGMA table_info(`$table`)").use { c ->
+                var found = false
+                while (c.moveToNext()) {
+                    if (c.getString(1).equals(column, ignoreCase = true)) {
+                        found = true
+                        break
+                    }
+                }
+                found
+            }
+            if (!exists) {
+                db.execSQL("ALTER TABLE `$table` ADD COLUMN `$column` $definition")
+            }
         }
 
         private fun recordMigrationConflict(
@@ -388,6 +409,69 @@ abstract class HesabatiDatabase : RoomDatabase() {
                     """.trimIndent()
                 )
             }
+
+            // FIX 10: Database-level immutability triggers for posted ledger records
+            db.execSQL(
+                """
+                CREATE TRIGGER IF NOT EXISTS `trg_journal_entries_immutable_update`
+                BEFORE UPDATE ON `journal_entries`
+                BEGIN
+                    SELECT RAISE(ABORT, 'JOURNAL_ENTRY_IMMUTABLE');
+                END
+                """.trimIndent()
+            )
+            db.execSQL(
+                """
+                CREATE TRIGGER IF NOT EXISTS `trg_journal_entries_immutable_delete`
+                BEFORE DELETE ON `journal_entries`
+                BEGIN
+                    SELECT RAISE(ABORT, 'JOURNAL_ENTRY_IMMUTABLE');
+                END
+                """.trimIndent()
+            )
+            db.execSQL(
+                """
+                CREATE TRIGGER IF NOT EXISTS `trg_journal_lines_immutable_update`
+                BEFORE UPDATE ON `journal_lines`
+                BEGIN
+                    SELECT RAISE(ABORT, 'JOURNAL_LINE_IMMUTABLE');
+                END
+                """.trimIndent()
+            )
+            db.execSQL(
+                """
+                CREATE TRIGGER IF NOT EXISTS `trg_journal_lines_immutable_delete`
+                BEFORE DELETE ON `journal_lines`
+                BEGIN
+                    SELECT RAISE(ABORT, 'JOURNAL_LINE_IMMUTABLE');
+                END
+                """.trimIndent()
+            )
+            db.execSQL(
+                """
+                CREATE TRIGGER IF NOT EXISTS `trg_financial_transactions_immutable_delete`
+                BEFORE DELETE ON `financial_transactions`
+                BEGIN
+                    SELECT RAISE(ABORT, 'FINANCIAL_TRANSACTION_IMMUTABLE');
+                END
+                """.trimIndent()
+            )
+            db.execSQL(
+                """
+                CREATE TRIGGER IF NOT EXISTS `trg_financial_transactions_immutable_update`
+                BEFORE UPDATE ON `financial_transactions`
+                WHEN NEW.amount != OLD.amount
+                  OR NEW.currencyCode != OLD.currencyCode
+                  OR NEW.transactionType != OLD.transactionType
+                  OR NEW.ownerId != OLD.ownerId
+                  OR COALESCE(NEW.companyId, '') != COALESCE(OLD.companyId, '')
+                  OR NEW.fiscalYearId != OLD.fiscalYearId
+                  OR (OLD.status = 'REVERSED' AND NEW.status != 'REVERSED')
+                BEGIN
+                    SELECT RAISE(ABORT, 'FINANCIAL_TRANSACTION_IMMUTABLE_FIELDS');
+                END
+                """.trimIndent()
+            )
         }
 
         private val integrityTriggersCallback = object : RoomDatabase.Callback() {
@@ -785,6 +869,8 @@ abstract class HesabatiDatabase : RoomDatabase() {
                 db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_custody_source_wallet_allocations_sourceType_sourceRecordId_walletId_currencyCode` ON `custody_source_wallet_allocations` (`sourceType`, `sourceRecordId`, `walletId`, `currencyCode`)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_custody_source_wallet_allocations_companyId_walletId_sourceType_currencyCode` ON `custody_source_wallet_allocations` (`companyId`, `walletId`, `sourceType`, `currencyCode`)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_custody_source_wallet_allocations_sourceType_sourceRecordId` ON `custody_source_wallet_allocations` (`sourceType`, `sourceRecordId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_custody_source_wallet_allocations_walletId` ON `custody_source_wallet_allocations` (`walletId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_custody_source_wallet_allocations_ownerId` ON `custody_source_wallet_allocations` (`ownerId`)")
 
                 // 3. settlements linkage & reversal audit fields (FIX 24)
                 db.execSQL("ALTER TABLE `settlements` ADD COLUMN `intercompanyFinancingId` TEXT")
@@ -1190,9 +1276,9 @@ abstract class HesabatiDatabase : RoomDatabase() {
                 // 3. FIX 19: Non-destructive reversal audit fields on operational custody/expense/handover records
                 val reversibleTables = listOf("advances", "collections", "company_expenses", "handovers")
                 reversibleTables.forEach { table ->
-                    db.execSQL("ALTER TABLE `$table` ADD COLUMN `isReversed` INTEGER NOT NULL DEFAULT 0")
-                    db.execSQL("ALTER TABLE `$table` ADD COLUMN `reversedAtEpochMs` INTEGER")
-                    db.execSQL("ALTER TABLE `$table` ADD COLUMN `reversalTransactionId` TEXT")
+                    addColumnIfMissing(db, table, "isReversed", "INTEGER NOT NULL DEFAULT 0")
+                    addColumnIfMissing(db, table, "reversedAtEpochMs", "INTEGER")
+                    addColumnIfMissing(db, table, "reversalTransactionId", "TEXT")
                     db.execSQL(
                         """
                         UPDATE `$table`
@@ -1215,12 +1301,12 @@ abstract class HesabatiDatabase : RoomDatabase() {
                 }
 
                 // 4. FIX 21: Reconciliation owner/source/idempotency/reversal audit fields
-                db.execSQL("ALTER TABLE `reconciliations` ADD COLUMN `ownerId` TEXT")
-                db.execSQL("ALTER TABLE `reconciliations` ADD COLUMN `fundingSourceType` TEXT")
-                db.execSQL("ALTER TABLE `reconciliations` ADD COLUMN `idempotencyKey` TEXT")
-                db.execSQL("ALTER TABLE `reconciliations` ADD COLUMN `ledgerRevisionSnapshot` TEXT NOT NULL DEFAULT ''")
-                db.execSQL("ALTER TABLE `reconciliations` ADD COLUMN `isReversed` INTEGER NOT NULL DEFAULT 0")
-                db.execSQL("ALTER TABLE `reconciliations` ADD COLUMN `reversedAtEpochMs` INTEGER")
+                addColumnIfMissing(db, "reconciliations", "ownerId", "TEXT")
+                addColumnIfMissing(db, "reconciliations", "fundingSourceType", "TEXT")
+                addColumnIfMissing(db, "reconciliations", "idempotencyKey", "TEXT")
+                addColumnIfMissing(db, "reconciliations", "ledgerRevisionSnapshot", "TEXT NOT NULL DEFAULT ''")
+                addColumnIfMissing(db, "reconciliations", "isReversed", "INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "reconciliations", "reversedAtEpochMs", "INTEGER")
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_reconciliations_adjustmentTransactionId` ON `reconciliations` (`adjustmentTransactionId`)")
                 db.execSQL(
                     """
@@ -1573,6 +1659,319 @@ abstract class HesabatiDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                ensureIntegrityConflictsTable(db)
+
+                // 1. Add V6 columns on customers & financial_transactions
+                addColumnIfMissing(db, "customers", "normalizedSearchKey", "TEXT NOT NULL DEFAULT ''")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_customers_normalizedSearchKey` ON `customers` (`normalizedSearchKey`)")
+                db.execSQL("UPDATE `customers` SET `normalizedSearchKey` = TRIM(`normalizedSearchName` || ' ' || `normalizedPrimaryPhone`)")
+
+                addColumnIfMissing(db, "financial_transactions", "normalizedDescription", "TEXT NOT NULL DEFAULT ''")
+                addColumnIfMissing(db, "financial_transactions", "ledgerRevision", "INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_financial_transactions_normalizedDescription` ON `financial_transactions` (`normalizedDescription`)")
+                db.execSQL("UPDATE `financial_transactions` SET `normalizedDescription` = TRIM(LOWER(`description`))")
+
+                // 2. Add reconciledShortageAmount on advances & collections
+                addColumnIfMissing(db, "advances", "reconciledShortageAmount", "TEXT NOT NULL DEFAULT '0'")
+                addColumnIfMissing(db, "collections", "reconciledShortageAmount", "TEXT NOT NULL DEFAULT '0'")
+
+                // 3. Log any pre-existing orphan allocations/records before FK table rebuilds (preserving historical rows)
+                db.query("SELECT a.id, a.transactionId FROM `transaction_allocations` a LEFT JOIN `financial_transactions` t ON t.id = a.transactionId WHERE t.id IS NULL").use { c ->
+                    while (c.moveToNext()) {
+                        val id = c.getString(0)
+                        val txId = c.getString(1)
+                        recordMigrationConflict(db, "v6_orphan_alloc_$id", "ORPHAN_ALLOCATION", "transaction_allocations", id, txId, "تخصيص يتيم يشير إلى حركة مفقودة ($txId)")
+                    }
+                }
+
+                // 4. Rebuild FK-protected tables with ForeignKey.RESTRICT (FIX 07 & FIX 08)
+                db.execSQL("PRAGMA foreign_keys = OFF")
+
+                // 4a. transaction_allocations
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `transaction_allocations_new` (
+                        `id` TEXT NOT NULL,
+                        `transactionId` TEXT NOT NULL,
+                        `allocationKind` TEXT NOT NULL,
+                        `companyId` TEXT,
+                        `walletId` TEXT,
+                        `sourceType` TEXT,
+                        `advanceId` TEXT,
+                        `collectionId` TEXT,
+                        `referenceId` TEXT,
+                        `amount` TEXT NOT NULL,
+                        `createdAtEpochMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`),
+                        FOREIGN KEY(`transactionId`) REFERENCES `financial_transactions`(`id`) ON UPDATE NO ACTION ON DELETE RESTRICT
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("INSERT INTO `transaction_allocations_new` SELECT `id`,`transactionId`,`allocationKind`,`companyId`,`walletId`,`sourceType`,`advanceId`,`collectionId`,`referenceId`,`amount`,`createdAtEpochMs` FROM `transaction_allocations`")
+                db.execSQL("DROP TABLE `transaction_allocations`")
+                db.execSQL("ALTER TABLE `transaction_allocations_new` RENAME TO `transaction_allocations`")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_transaction_allocations_transactionId` ON `transaction_allocations` (`transactionId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_transaction_allocations_allocationKind` ON `transaction_allocations` (`allocationKind`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_transaction_allocations_advanceId` ON `transaction_allocations` (`advanceId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_transaction_allocations_collectionId` ON `transaction_allocations` (`collectionId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_transaction_allocations_allocationKind_referenceId` ON `transaction_allocations` (`allocationKind`, `referenceId`)")
+
+                // 4b. advances
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `advances_new` (
+                        `id` TEXT NOT NULL,
+                        `internalNumber` TEXT NOT NULL,
+                        `transactionId` TEXT NOT NULL,
+                        `companyId` TEXT NOT NULL,
+                        `walletId` TEXT NOT NULL,
+                        `amount` TEXT NOT NULL,
+                        `currencyCode` TEXT NOT NULL,
+                        `spentAmount` TEXT NOT NULL,
+                        `approvedAmount` TEXT NOT NULL,
+                        `returnedAmount` TEXT NOT NULL,
+                        `reconciledShortageAmount` TEXT NOT NULL DEFAULT '0',
+                        `accountantConfirmedBalance` TEXT,
+                        `deliveredBy` TEXT NOT NULL,
+                        `companyVoucherNumber` TEXT NOT NULL,
+                        `description` TEXT NOT NULL,
+                        `receivedAtEpochMs` INTEGER NOT NULL,
+                        `attachmentUri` TEXT,
+                        `isReversed` INTEGER NOT NULL DEFAULT 0,
+                        `reversedAtEpochMs` INTEGER,
+                        `reversalTransactionId` TEXT,
+                        PRIMARY KEY(`id`),
+                        FOREIGN KEY(`transactionId`) REFERENCES `financial_transactions`(`id`) ON UPDATE NO ACTION ON DELETE RESTRICT
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("INSERT INTO `advances_new` SELECT `id`,`internalNumber`,`transactionId`,`companyId`,`walletId`,`amount`,`currencyCode`,`spentAmount`,`approvedAmount`,`returnedAmount`,`reconciledShortageAmount`,`accountantConfirmedBalance`,`deliveredBy`,`companyVoucherNumber`,`description`,`receivedAtEpochMs`,`attachmentUri`,`isReversed`,`reversedAtEpochMs`,`reversalTransactionId` FROM `advances`")
+                db.execSQL("DROP TABLE `advances`")
+                db.execSQL("ALTER TABLE `advances_new` RENAME TO `advances`")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_advances_companyId` ON `advances` (`companyId`)")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_advances_transactionId` ON `advances` (`transactionId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_advances_companyId_currencyCode_receivedAtEpochMs` ON `advances` (`companyId`, `currencyCode`, `receivedAtEpochMs`)")
+
+                // 4c. collections
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `collections_new` (
+                        `id` TEXT NOT NULL,
+                        `transactionId` TEXT NOT NULL,
+                        `companyId` TEXT NOT NULL,
+                        `customerId` TEXT,
+                        `customerAccountNumberSnapshot` TEXT NOT NULL,
+                        `customerNameSnapshot` TEXT NOT NULL,
+                        `customerPhoneSnapshot` TEXT NOT NULL,
+                        `amount` TEXT NOT NULL,
+                        `currencyCode` TEXT NOT NULL,
+                        `walletId` TEXT NOT NULL,
+                        `paymentMethod` TEXT NOT NULL,
+                        `receiptNumber` TEXT NOT NULL,
+                        `description` TEXT NOT NULL,
+                        `attachmentUri` TEXT,
+                        `handedOverAmount` TEXT NOT NULL,
+                        `spentFromCollectionAmount` TEXT NOT NULL,
+                        `approvedExpenseAmount` TEXT NOT NULL,
+                        `refundedAmount` TEXT NOT NULL,
+                        `reconciledShortageAmount` TEXT NOT NULL DEFAULT '0',
+                        `collectedAtEpochMs` INTEGER NOT NULL,
+                        `isReversed` INTEGER NOT NULL DEFAULT 0,
+                        `reversedAtEpochMs` INTEGER,
+                        `reversalTransactionId` TEXT,
+                        PRIMARY KEY(`id`),
+                        FOREIGN KEY(`transactionId`) REFERENCES `financial_transactions`(`id`) ON UPDATE NO ACTION ON DELETE RESTRICT
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("INSERT INTO `collections_new` SELECT `id`,`transactionId`,`companyId`,`customerId`,`customerAccountNumberSnapshot`,`customerNameSnapshot`,`customerPhoneSnapshot`,`amount`,`currencyCode`,`walletId`,`paymentMethod`,`receiptNumber`,`description`,`attachmentUri`,`handedOverAmount`,`spentFromCollectionAmount`,`approvedExpenseAmount`,`refundedAmount`,`reconciledShortageAmount`,`collectedAtEpochMs`,`isReversed`,`reversedAtEpochMs`,`reversalTransactionId` FROM `collections`")
+                db.execSQL("DROP TABLE `collections`")
+                db.execSQL("ALTER TABLE `collections_new` RENAME TO `collections`")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_collections_companyId` ON `collections` (`companyId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_collections_customerId` ON `collections` (`customerId`)")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_collections_transactionId` ON `collections` (`transactionId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_collections_collectedAtEpochMs` ON `collections` (`collectedAtEpochMs`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_collections_companyId_currencyCode_collectedAtEpochMs` ON `collections` (`companyId`, `currencyCode`, `collectedAtEpochMs`)")
+
+                // 4d. company_expenses
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `company_expenses_new` (
+                        `id` TEXT NOT NULL,
+                        `transactionId` TEXT NOT NULL,
+                        `companyId` TEXT NOT NULL,
+                        `expenseCategory` TEXT NOT NULL,
+                        `totalAmount` TEXT NOT NULL,
+                        `currencyCode` TEXT NOT NULL,
+                        `approvedAmount` TEXT NOT NULL,
+                        `rejectedAmount` TEXT NOT NULL,
+                        `rejectionReason` TEXT NOT NULL,
+                        `description` TEXT NOT NULL,
+                        `voucherNumber` TEXT NOT NULL,
+                        `attachmentUri` TEXT,
+                        `expenseDateEpochMs` INTEGER NOT NULL,
+                        `isReversed` INTEGER NOT NULL DEFAULT 0,
+                        `reversedAtEpochMs` INTEGER,
+                        `reversalTransactionId` TEXT,
+                        PRIMARY KEY(`id`),
+                        FOREIGN KEY(`transactionId`) REFERENCES `financial_transactions`(`id`) ON UPDATE NO ACTION ON DELETE RESTRICT
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("INSERT INTO `company_expenses_new` SELECT `id`,`transactionId`,`companyId`,`expenseCategory`,`totalAmount`,`currencyCode`,`approvedAmount`,`rejectedAmount`,`rejectionReason`,`description`,`voucherNumber`,`attachmentUri`,`expenseDateEpochMs`,`isReversed`,`reversedAtEpochMs`,`reversalTransactionId` FROM `company_expenses`")
+                db.execSQL("DROP TABLE `company_expenses`")
+                db.execSQL("ALTER TABLE `company_expenses_new` RENAME TO `company_expenses`")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_company_expenses_companyId` ON `company_expenses` (`companyId`)")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_company_expenses_transactionId` ON `company_expenses` (`transactionId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_company_expenses_expenseDateEpochMs` ON `company_expenses` (`expenseDateEpochMs`)")
+
+                // 4e. custody_source_wallet_allocations
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `custody_source_wallet_allocations_new` (
+                        `id` TEXT NOT NULL,
+                        `companyId` TEXT NOT NULL,
+                        `ownerId` TEXT NOT NULL,
+                        `walletId` TEXT NOT NULL,
+                        `sourceType` TEXT NOT NULL,
+                        `sourceRecordId` TEXT NOT NULL,
+                        `currencyCode` TEXT NOT NULL,
+                        `remainingAmount` TEXT NOT NULL,
+                        `createdAtEpochMs` INTEGER NOT NULL,
+                        `updatedAtEpochMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`),
+                        FOREIGN KEY(`companyId`) REFERENCES `companies`(`id`) ON UPDATE NO ACTION ON DELETE RESTRICT,
+                        FOREIGN KEY(`walletId`) REFERENCES `wallets`(`id`) ON UPDATE NO ACTION ON DELETE RESTRICT,
+                        FOREIGN KEY(`ownerId`) REFERENCES `owners`(`id`) ON UPDATE NO ACTION ON DELETE RESTRICT
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("INSERT INTO `custody_source_wallet_allocations_new` SELECT `id`,`companyId`,`ownerId`,`walletId`,`sourceType`,`sourceRecordId`,`currencyCode`,`remainingAmount`,`createdAtEpochMs`,`updatedAtEpochMs` FROM `custody_source_wallet_allocations`")
+                db.execSQL("DROP TABLE `custody_source_wallet_allocations`")
+                db.execSQL("ALTER TABLE `custody_source_wallet_allocations_new` RENAME TO `custody_source_wallet_allocations`")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_custody_source_wallet_allocations_sourceType_sourceRecordId_walletId_currencyCode` ON `custody_source_wallet_allocations` (`sourceType`, `sourceRecordId`, `walletId`, `currencyCode`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_custody_source_wallet_allocations_companyId_walletId_sourceType_currencyCode` ON `custody_source_wallet_allocations` (`companyId`, `walletId`, `sourceType`, `currencyCode`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_custody_source_wallet_allocations_sourceType_sourceRecordId` ON `custody_source_wallet_allocations` (`sourceType`, `sourceRecordId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_custody_source_wallet_allocations_walletId` ON `custody_source_wallet_allocations` (`walletId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_custody_source_wallet_allocations_ownerId` ON `custody_source_wallet_allocations` (`ownerId`)")
+
+                // 4f. gold_disposals
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `gold_disposals_new` (
+                        `id` TEXT NOT NULL,
+                        `transactionId` TEXT NOT NULL,
+                        `goldLotId` TEXT NOT NULL,
+                        `method` TEXT NOT NULL,
+                        `karat` TEXT NOT NULL,
+                        `soldGrossWeightGrams` TEXT NOT NULL,
+                        `soldNonGoldWeightGrams` TEXT NOT NULL,
+                        `soldNetGoldWeightGrams` TEXT NOT NULL,
+                        `allocatedCostBasis` TEXT NOT NULL,
+                        `saleProceeds` TEXT NOT NULL,
+                        `realizedProfitLoss` TEXT NOT NULL,
+                        `currencyCode` TEXT NOT NULL,
+                        `acquisitionCurrencyCode` TEXT NOT NULL,
+                        `fxRateUsed` TEXT,
+                        `isReversed` INTEGER NOT NULL DEFAULT 0,
+                        `hasAmbiguousLegacyWeight` INTEGER NOT NULL,
+                        `soldAtEpochMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`),
+                        FOREIGN KEY(`goldLotId`) REFERENCES `gold_lots`(`id`) ON UPDATE NO ACTION ON DELETE RESTRICT
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("INSERT INTO `gold_disposals_new` SELECT `id`,`transactionId`,`goldLotId`,`method`,`karat`,`soldGrossWeightGrams`,`soldNonGoldWeightGrams`,`soldNetGoldWeightGrams`,`allocatedCostBasis`,`saleProceeds`,`realizedProfitLoss`,`currencyCode`,`acquisitionCurrencyCode`,`fxRateUsed`,`isReversed`,`hasAmbiguousLegacyWeight`,`soldAtEpochMs` FROM `gold_disposals`")
+                db.execSQL("DROP TABLE `gold_disposals`")
+                db.execSQL("ALTER TABLE `gold_disposals_new` RENAME TO `gold_disposals`")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_gold_disposals_goldLotId` ON `gold_disposals` (`goldLotId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_gold_disposals_transactionId` ON `gold_disposals` (`transactionId`)")
+
+                // 4g. debt_payments (RESTRICT instead of CASCADE)
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `debt_payments_new` (
+                        `id` TEXT NOT NULL,
+                        `debtId` TEXT NOT NULL,
+                        `transactionId` TEXT NOT NULL,
+                        `principalPaid` TEXT NOT NULL,
+                        `interestOrFeePaid` TEXT NOT NULL,
+                        `currencyCode` TEXT NOT NULL,
+                        `isReversed` INTEGER NOT NULL DEFAULT 0,
+                        `paidAtEpochMs` INTEGER NOT NULL,
+                        `note` TEXT NOT NULL,
+                        PRIMARY KEY(`id`),
+                        FOREIGN KEY(`debtId`) REFERENCES `debts`(`id`) ON UPDATE NO ACTION ON DELETE RESTRICT
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("INSERT INTO `debt_payments_new` SELECT `id`,`debtId`,`transactionId`,`principalPaid`,`interestOrFeePaid`,`currencyCode`,`isReversed`,`paidAtEpochMs`,`note` FROM `debt_payments`")
+                db.execSQL("DROP TABLE `debt_payments`")
+                db.execSQL("ALTER TABLE `debt_payments_new` RENAME TO `debt_payments`")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_debt_payments_debtId` ON `debt_payments` (`debtId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_debt_payments_transactionId` ON `debt_payments` (`transactionId`)")
+
+                // 4h. reconciliations (FK + unique idempotencyKey)
+                db.query(
+                    """
+                    SELECT id, idempotencyKey FROM `reconciliations`
+                    WHERE idempotencyKey IS NOT NULL AND idempotencyKey IN (
+                        SELECT idempotencyKey FROM `reconciliations` WHERE idempotencyKey IS NOT NULL GROUP BY idempotencyKey HAVING COUNT(*) > 1
+                    )
+                    ORDER BY rowid ASC
+                    """.trimIndent()
+                ).use { c ->
+                    val seenKeys = hashSetOf<String>()
+                    while (c.moveToNext()) {
+                        val id = c.getString(0)
+                        val key = c.getString(1)
+                        if (!seenKeys.add(key)) {
+                            recordMigrationConflict(db, "v6_dup_rec_$id", "LEGACY_DUPLICATE_RECONCILIATION_KEY", "reconciliations", id, key, "تكرار مفتاح جرد تاريخي ($key)")
+                            db.execSQL("UPDATE `reconciliations` SET `idempotencyKey` = NULL WHERE `id` = ?", arrayOf<Any?>(id))
+                        }
+                    }
+                }
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `reconciliations_new` (
+                        `id` TEXT NOT NULL,
+                        `walletId` TEXT NOT NULL,
+                        `currencyCode` TEXT NOT NULL,
+                        `ownerId` TEXT,
+                        `fundingSourceType` TEXT,
+                        `bookBalance` TEXT NOT NULL,
+                        `actualCountedBalance` TEXT NOT NULL,
+                        `variance` TEXT NOT NULL,
+                        `denominationsJson` TEXT NOT NULL,
+                        `reason` TEXT NOT NULL,
+                        `notes` TEXT NOT NULL,
+                        `isSettled` INTEGER NOT NULL,
+                        `adjustmentTransactionId` TEXT,
+                        `idempotencyKey` TEXT,
+                        `ledgerRevisionSnapshot` TEXT NOT NULL,
+                        `isReversed` INTEGER NOT NULL DEFAULT 0,
+                        `reversedAtEpochMs` INTEGER,
+                        `reconciledAtEpochMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`),
+                        FOREIGN KEY(`adjustmentTransactionId`) REFERENCES `financial_transactions`(`id`) ON UPDATE NO ACTION ON DELETE RESTRICT
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("INSERT INTO `reconciliations_new` SELECT `id`,`walletId`,`currencyCode`,`ownerId`,`fundingSourceType`,`bookBalance`,`actualCountedBalance`,`variance`,`denominationsJson`,`reason`,`notes`,`isSettled`,`adjustmentTransactionId`,`idempotencyKey`,`ledgerRevisionSnapshot`,`isReversed`,`reversedAtEpochMs`,`reconciledAtEpochMs` FROM `reconciliations`")
+                db.execSQL("DROP TABLE `reconciliations`")
+                db.execSQL("ALTER TABLE `reconciliations_new` RENAME TO `reconciliations`")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_reconciliations_walletId` ON `reconciliations` (`walletId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_reconciliations_reconciledAtEpochMs` ON `reconciliations` (`reconciledAtEpochMs`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_reconciliations_adjustmentTransactionId` ON `reconciliations` (`adjustmentTransactionId`)")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_reconciliations_idempotencyKey` ON `reconciliations` (`idempotencyKey`)")
+
+                db.execSQL("PRAGMA foreign_keys = ON")
+                installUniquenessTriggers(db)
+            }
+        }
+
         fun createEncrypted(context: Context, passphraseBytes: ByteArray): HesabatiDatabase {
             System.loadLibrary("sqlcipher")
             val factory = SupportOpenHelperFactory(passphraseBytes)
@@ -1582,7 +1981,7 @@ abstract class HesabatiDatabase : RoomDatabase() {
                 DB_NAME
             )
                 .openHelperFactory(factory)
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                 .addCallback(integrityTriggersCallback)
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
                 .build()
@@ -1604,7 +2003,7 @@ abstract class HesabatiDatabase : RoomDatabase() {
                 stagingDbFile.absolutePath
             )
                 .openHelperFactory(factory)
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                 .addCallback(integrityTriggersCallback)
                 .build()
         }
@@ -1621,7 +2020,7 @@ abstract class HesabatiDatabase : RoomDatabase() {
                 HesabatiDatabase::class.java,
                 stagingDbFile.absolutePath
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                 .addCallback(integrityTriggersCallback)
                 .allowMainThreadQueries()
                 .build()
@@ -1635,7 +2034,7 @@ abstract class HesabatiDatabase : RoomDatabase() {
                 context.applicationContext,
                 HesabatiDatabase::class.java
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                 .addCallback(integrityTriggersCallback)
                 .allowMainThreadQueries()
                 .build()

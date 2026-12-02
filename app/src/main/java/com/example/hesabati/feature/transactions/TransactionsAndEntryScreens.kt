@@ -43,6 +43,7 @@ import com.example.hesabati.viewmodel.QuickEntryUiState
 import com.example.hesabati.viewmodel.TransactionsUiState
 import com.example.hesabati.viewmodel.WalletSummaryUi
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.withContext
 import java.math.BigDecimal
@@ -497,9 +498,51 @@ fun QuickTransactionEntrySheet(
     }
 
     var isCreatingWallet by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
 
     val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        if (uri != null) formState.attachmentUri = uri.toString()
+        if (uri != null) {
+            scope.launch(Dispatchers.IO) {
+                runCatching {
+                    val mime = context.contentResolver.getType(uri).orEmpty()
+                    if (mime.isNotBlank() && !mime.startsWith("image/")) {
+                        throw IllegalArgumentException("يسمح بإرفاق الصور فقط")
+                    }
+                    val attDir = java.io.File(context.filesDir, "attachments").apply { mkdirs() }
+                    val ext = when {
+                        mime.contains("png", true) -> "png"
+                        mime.contains("webp", true) -> "webp"
+                        else -> "jpg"
+                    }
+                    val destFile = java.io.File(attDir, "att_${java.util.UUID.randomUUID().toString().take(12)}.$ext")
+                    val maxBytes = 10L * 1024L * 1024L
+                    var copied = 0L
+                    context.contentResolver.openInputStream(uri)?.use { ins ->
+                        destFile.outputStream().use { outs ->
+                            val buf = ByteArray(16384)
+                            while (true) {
+                                val r = ins.read(buf)
+                                if (r <= 0) break
+                                copied += r
+                                if (copied > maxBytes) {
+                                    destFile.delete()
+                                    throw IllegalArgumentException("حجم المرفق يتجاوز الحد الأقصى (10MB)")
+                                }
+                                outs.write(buf, 0, r)
+                            }
+                        }
+                    } ?: throw IllegalStateException("تعذر فتح المرفق المحدد")
+                    destFile.absolutePath
+                }.onSuccess { localPath ->
+                    withContext(Dispatchers.Main) {
+                        formState.attachmentUri = localPath
+                    }
+                }.onFailure { err ->
+                    viewModel.showMessage(err.message ?: "تعذر حفظ المرفق محلياً")
+                }
+            }
+        }
     }
 
     // V3 FIX 47: Lightweight wallet selection sync driven ONLY by config/ownership (NO balances!)

@@ -291,6 +291,53 @@ object FinancialIntegrityChecker {
                     }
                 }
 
+                // CHECK 3B (FIX 09): Explicit SQL orphan & PRAGMA foreign_key_check queries
+                executedChecks++
+                val sqlDb = db.openHelper.readableDatabase
+                val orphanSqlChecks = listOf(
+                    "transaction_allocations" to "SELECT a.id FROM transaction_allocations a LEFT JOIN financial_transactions t ON t.id = a.transactionId WHERE t.id IS NULL",
+                    "advances" to "SELECT a.id FROM advances a LEFT JOIN financial_transactions t ON t.id = a.transactionId WHERE t.id IS NULL",
+                    "collections" to "SELECT c.id FROM collections c LEFT JOIN financial_transactions t ON t.id = c.transactionId WHERE t.id IS NULL",
+                    "company_expenses" to "SELECT e.id FROM company_expenses e LEFT JOIN financial_transactions t ON t.id = e.transactionId WHERE t.id IS NULL",
+                    "gold_disposals" to "SELECT d.id FROM gold_disposals d LEFT JOIN gold_lots g ON g.id = d.goldLotId WHERE g.id IS NULL",
+                    "debt_payments" to "SELECT p.id FROM debt_payments p LEFT JOIN debts d ON d.id = p.debtId WHERE d.id IS NULL",
+                    "custody_source_wallet_allocations" to "SELECT c.id FROM custody_source_wallet_allocations c LEFT JOIN companies co ON co.id = c.companyId LEFT JOIN wallets w ON w.id = c.walletId LEFT JOIN owners o ON o.id = c.ownerId WHERE co.id IS NULL OR w.id IS NULL OR o.id IS NULL"
+                )
+                for ((tbl, sql) in orphanSqlChecks) {
+                    sqlDb.query(sql).use { cursor ->
+                        while (cursor.moveToNext()) {
+                            val orphanId = cursor.getString(0)
+                            recordIssue(
+                                "ORPHAN_SQL_RELATIONS",
+                                IntegrityIssue(
+                                    severity = IntegritySeverity.CRITICAL,
+                                    category = "تخصيص أو سجل يتيم ($tbl)",
+                                    affectedId = orphanId,
+                                    descriptionAr = "السجل ($orphanId) في جدول ($tbl) يشير إلى مرجع مفقود أو محذوف.",
+                                    suggestedActionAr = "عالج التعارض عبر أوامر التصحيح الموثقة."
+                                )
+                            )
+                        }
+                    }
+                }
+                sqlDb.query("PRAGMA foreign_key_check").use { fkCursor ->
+                    while (fkCursor.moveToNext()) {
+                        val fkTable = fkCursor.getString(0)
+                        val fkRowId = fkCursor.getLong(1)
+                        val fkParent = fkCursor.getString(2)
+                        recordIssue(
+                            "FOREIGN_KEY_VIOLATION",
+                            IntegrityIssue(
+                                severity = IntegritySeverity.CRITICAL,
+                                category = "انتهاك علاقة مرجعية ($fkTable)",
+                                affectedId = "$fkTable#$fkRowId",
+                                descriptionAr = "صف ($fkRowId) في ($fkTable) ينتهك المفتاح الأجنبي إلى ($fkParent).",
+                                suggestedActionAr = "راجع السجل التاريخي وأصلح المرجع المفقود."
+                            )
+                        )
+                    }
+                }
+
                 // CHECK 4: Zero-tolerance Gold reconciliation (FIX 43)
                 executedChecks++
                 val activeGoldLots = goldLots.filter { !it.isReversed && it.transactionId !in reversedTxIds }
@@ -1318,11 +1365,10 @@ object FinancialIntegrityChecker {
     }
 
     /**
-     * V3 FIX 57: Fast centralized pre-commit invariant verifier called inside write transactions before commit.
-     * Ensures transaction ownership, journal balance, non-negative lines, currency precision,
-     * wallet currency rules, allocation validity, and custody allocation consistency NEVER reach disk invalid.
+     * FIX 12 (Stage 1): Validates the journal entry, ownership rules, currency scale,
+     * and wallet currency rules immediately upon posting the journal entry.
      */
-    internal suspend fun validatePreCommitTransactionLocked(
+    internal suspend fun validateJournalBeforePosting(
         db: HesabatiDatabase,
         tx: com.example.hesabati.core.database.FinancialTransactionEntity
     ) {
@@ -1376,11 +1422,62 @@ object FinancialIntegrityChecker {
                 throw AccountingException("فشل فحص ما قبل التثبيت: عملة القيد (${line.currencyCode}) لا تطابق عملة المحفظة (${wallet.defaultCurrencyCode})")
             }
         }
+    }
+
+    /**
+     * FIX 12 (Stage 2): Validates all operational records, custody allocations,
+     * and affected balances AFTER all operational effects are written inside the Room transaction,
+     * right before commit (without running a full DB audit).
+     */
+    internal suspend fun validateCompletedOperationBeforeCommit(
+        db: HesabatiDatabase,
+        tx: com.example.hesabati.core.database.FinancialTransactionEntity
+    ) {
+        val ledgerDao = db.ledgerDao()
+        val profDao = db.professionalDao()
+
+        // 1. Validate all TransactionAllocationEntity rows created for this transaction
         for (alloc in ledgerDao.getTransactionAllocations(tx.id)) {
             TransactionAllocationFactory.validateAllocation(alloc)?.let { err ->
-                throw AccountingException("فشل فحص ما قبل التثبيت: $err")
+                throw AccountingException("فشل التحقق بعد اكتمال العملية: $err")
             }
         }
+
+        // 2. Verify operational mirror exists for operational transaction types
+        when (tx.transactionType) {
+            TransactionType.COMPANY_ADVANCE -> {
+                profDao.getAdvanceByTransactionId(tx.id)
+                    ?: throw AccountingException("فشل التحقق بعد اكتمال العملية: سجل السلفة مفقود للحركة (${tx.documentNumber})")
+            }
+            TransactionType.CUSTOMER_COLLECTION -> {
+                profDao.getCollectionByTransactionId(tx.id)
+                    ?: throw AccountingException("فشل التحقق بعد اكتمال العملية: سجل المقبوض مفقود للحركة (${tx.documentNumber})")
+            }
+            TransactionType.COMPANY_EXPENSE -> {
+                profDao.getCompanyExpenseByTransactionId(tx.id)
+                    ?: throw AccountingException("فشل التحقق بعد اكتمال العملية: سجل مصروف الشركة مفقود للحركة (${tx.documentNumber})")
+            }
+            else -> Unit
+        }
+
+        // 3. Verify affected custody wallet allocations are non-negative for affected company
+        val compId = tx.companyId
+        if (!compId.isNullOrBlank()) {
+            val companyCustodyAllocs = profDao.getCustodyAllocationsForCompany(compId)
+            for (cwa in companyCustodyAllocs) {
+                if (cwa.remainingAmount < BigDecimal.ZERO) {
+                    throw AccountingException("فشل التحقق بعد اكتمال العملية: رصيد تخصيص العهدة أصبح سالباً (${cwa.remainingAmount}) للشركة ($compId)")
+                }
+            }
+        }
+    }
+
+    internal suspend fun validatePreCommitTransactionLocked(
+        db: HesabatiDatabase,
+        tx: com.example.hesabati.core.database.FinancialTransactionEntity
+    ) {
+        validateJournalBeforePosting(db, tx)
+        validateCompletedOperationBeforeCommit(db, tx)
     }
 }
 

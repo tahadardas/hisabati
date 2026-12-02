@@ -25,9 +25,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.runtime.saveable.rememberSaveable
+import com.example.hesabati.ApplicationStartupState
 import com.example.hesabati.HesabatiApplication
 import com.example.hesabati.core.database.FinancialTransactionEntity
 import com.example.hesabati.core.designsystem.HesabatiTheme
+import com.example.hesabati.core.designsystem.LocalHesabatiColors
 import com.example.hesabati.core.model.DebtDirection
 import com.example.hesabati.core.model.TransactionType
 import com.example.hesabati.feature.companies.CompaniesScreen
@@ -56,20 +59,62 @@ class MainActivity : FragmentActivity() {
         val app = application as HesabatiApplication
 
         setContent {
+            val startupState by app.startupState.collectAsStateWithLifecycle()
             val recoveryError by app.recoveryErrorState.collectAsStateWithLifecycle()
             val recoveryBanner by app.recoveryBannerMessage.collectAsStateWithLifecycle()
             val dbGeneration by app.databaseGeneration.collectAsStateWithLifecycle()
 
-            // FIX 09 & 11: Fail-closed Recovery Error Screen when startup recovery or rollback fails.
-            if (recoveryError != null || !app.isDatabaseReady) {
-                HesabatiTheme(darkTheme = false) {
-                    RecoveryErrorScreen(
-                        errorMessage = recoveryError ?: "قاعدة البيانات غير جاهزة حالياً — يلزم إتمام التعافي أولاً.",
-                        onRetryRecovery = { app.retryStartupRecovery() },
-                        onRestoreBackupUri = { uri, pass -> app.recoverByRestoringBackupUri(uri, pass) }
-                    )
+            // FIX 31: Map ApplicationStartupState explicitly so normal startup never flashes RecoveryErrorScreen
+            when (startupState) {
+                ApplicationStartupState.INITIALIZING,
+                ApplicationStartupState.RECOVERING,
+                ApplicationStartupState.OPENING_DATABASE -> {
+                    val statusMsg = when (startupState) {
+                        ApplicationStartupState.RECOVERING -> "جاري استكمال التعافي الآمن للبيانات..."
+                        ApplicationStartupState.OPENING_DATABASE -> "جاري فتح قاعدة البيانات المشفرة..."
+                        else -> "جاري تهيئة حساباتي..."
+                    }
+                    HesabatiTheme(darkTheme = false) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(MaterialTheme.colorScheme.primary),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier.padding(24.dp)
+                            ) {
+                                Text(
+                                    "حساباتي",
+                                    style = MaterialTheme.typography.headlineLarge,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                CircularProgressIndicator(color = MaterialTheme.colorScheme.secondary)
+                                Text(
+                                    statusMsg,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onPrimary
+                                )
+                            }
+                        }
+                    }
+                    return@setContent
                 }
-                return@setContent
+                ApplicationStartupState.RECOVERY_REQUIRED -> {
+                    HesabatiTheme(darkTheme = false) {
+                        RecoveryErrorScreen(
+                            errorMessage = recoveryError ?: "قاعدة البيانات غير جاهزة حالياً — يلزم إتمام التعافي أولاً.",
+                            onRetryRecovery = { app.retryStartupRecovery() },
+                            onRestoreBackupUri = { uri, pass -> app.recoverByRestoringBackupUri(uri, pass) }
+                        )
+                    }
+                    return@setContent
+                }
+                ApplicationStartupState.READY,
+                ApplicationStartupState.READ_ONLY_RECOVERY_REVIEW -> Unit
             }
 
             // FIX 12: On database generation change (e.g. after verified restore), clear ViewModelStore
@@ -172,7 +217,8 @@ class MainActivity : FragmentActivity() {
                             HesabatiMainShell(
                                 shellState = shellState,
                                 viewModel = viewModel,
-                                snackbarHostState = snackbarHostState
+                                snackbarHostState = snackbarHostState,
+                                isReadOnlyRecoveryReview = startupState == ApplicationStartupState.READ_ONLY_RECOVERY_REVIEW
                             )
                         }
                     }
@@ -370,9 +416,10 @@ private data class NavTabItem(
 private fun HesabatiMainShell(
     shellState: AppShellUiState,
     viewModel: HesabatiViewModel,
-    snackbarHostState: SnackbarHostState
+    snackbarHostState: SnackbarHostState,
+    isReadOnlyRecoveryReview: Boolean = false
 ) {
-    var currentTab by remember { mutableIntStateOf(0) }
+    var currentTab by rememberSaveable { mutableIntStateOf(0) }
     var moreInitialSubRoute by remember { mutableStateOf<String?>(null) }
     var personalInitialTab by remember { mutableStateOf<Int?>(null) }
     var personalInitialDebtDirection by remember { mutableStateOf<DebtDirection?>(null) }
@@ -407,13 +454,54 @@ private fun HesabatiMainShell(
         val useRail = maxWidth >= 840.dp
 
         val mainContent: @Composable (PaddingValues) -> Unit = { innerPadding ->
-            Box(
+            Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
                     .imePadding()
             ) {
-                when (currentTab) {
+                if (isReadOnlyRecoveryReview) {
+                    Surface(
+                        color = LocalHesabatiColors.current.warningContainer,
+                        contentColor = LocalHesabatiColors.current.onWarningContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                "وضع المراجعة للقراءة فقط — التعديل المالي موقوف مؤقتاً",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                "يرجى فحص سجل السلامة المحاسبية ومعالجة التعارضات أو استعادة نسخة احتياطية موثوقة.",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = {
+                                        currentTab = 4
+                                        moreInitialSubRoute = "integrity_check"
+                                    }
+                                ) { Text("فحص السلامة") }
+                                OutlinedButton(
+                                    onClick = {
+                                        currentTab = 4
+                                        moreInitialSubRoute = "backup"
+                                    }
+                                ) { Text("النسخ الاحتياطي") }
+                            }
+                        }
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                ) {
+                    when (currentTab) {
                     0 -> {
                         val dashState by viewModel.dashboardState.collectAsStateWithLifecycle()
                         DashboardScreen(
@@ -485,14 +573,14 @@ private fun HesabatiMainShell(
                         )
                     }
                     4 -> {
-                        val legacyUiState by viewModel.uiState.collectAsStateWithLifecycle()
                         MoreAndToolsScreen(
-                            uiState = legacyUiState,
+                            shellState = shellState,
                             viewModel = viewModel,
                             initialSubRoute = moreInitialSubRoute,
                             onConsumeInitialSubRoute = { moreInitialSubRoute = null }
                         )
                     }
+                }
                 }
             }
         }

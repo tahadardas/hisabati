@@ -405,7 +405,7 @@ class SecurityManager(private val context: Context) {
     }
 
     private fun isRobolectricTestRuntime(): Boolean =
-        Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
+        com.example.BuildConfig.DEBUG && Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
 
     private fun getOrCreateMasterKey(): SecretKey {
         if (isRobolectricTestRuntime()) {
@@ -614,7 +614,24 @@ class SecurityManager(private val context: Context) {
     suspend fun setArabicDigits(enabled: Boolean) = dataStore.edit { it[KEY_ARABIC_DIGITS] = enabled }
     suspend fun toggleHideBalances() = dataStore.edit { it[KEY_HIDE_BALANCES] = !(it[KEY_HIDE_BALANCES] ?: false) }
     suspend fun setBlockScreenshots(enabled: Boolean) = dataStore.edit { it[KEY_BLOCK_SCREENSHOTS] = enabled }
-    suspend fun setBiometricEnabled(enabled: Boolean) = dataStore.edit { it[KEY_BIOMETRIC_ENABLED] = enabled }
+    suspend fun setBiometricEnabled(
+        enabled: Boolean,
+        authenticatedPin: String? = null,
+        biometricVerified: Boolean = false
+    ) {
+        if (enabled) {
+            val prefs = dataStore.data.first()
+            if (prefs[KEY_PIN_ENABLED] == true && !biometricVerified) {
+                val pin = authenticatedPin
+                    ?: throw SecurityException("يتطلب تفعيل البصمة مصادقة صالحة أولاً")
+                val res = verifyPin(pin)
+                if (res !is PinVerifyResult.Success) {
+                    throw SecurityException(describePinFailure(res))
+                }
+            }
+        }
+        dataStore.edit { it[KEY_BIOMETRIC_ENABLED] = enabled }
+    }
     suspend fun setAutoLockMinutes(minutes: Int) = dataStore.edit { it[KEY_AUTO_LOCK_MIN] = minutes }
     suspend fun setDailyBackupEnabled(enabled: Boolean) = dataStore.edit { it[KEY_DAILY_BACKUP] = enabled }
 

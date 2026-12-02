@@ -403,10 +403,19 @@ data class GoldPortfolioUiState(
         walletSourceBalances[WalletSourceBalanceKey(walletId, ownerId, sourceType, currencyCode.uppercase())] ?: BigDecimal.ZERO
 }
 
+enum class TrialBalanceLoadState {
+    LOADING,
+    READY,
+    EMPTY,
+    ERROR,
+    STALE
+}
+
 data class ReportsUiState(
     val dataRevision: Long = 0L,
     val computedForRevision: Long = -1L,
     val isComputingReports: Boolean = false,
+    val reportsError: String? = null,
     val isExporting: Boolean = false,
     val evalCurrency: String = "USD",
     val useArabicDigits: Boolean = false,
@@ -433,6 +442,35 @@ data class ReportsUiState(
     val integrityReport: FinancialIntegrityChecker.IntegrityReport? = null,
     val integrityConflicts: List<IntegrityConflictEntity> = emptyList(),
     val isRunningIntegrityCheck: Boolean = false
+) {
+    val trialBalanceLoadState: TrialBalanceLoadState
+        get() = when {
+            reportsError != null -> TrialBalanceLoadState.ERROR
+            isComputingReports || computedForRevision < 0L -> TrialBalanceLoadState.LOADING
+            computedForRevision != dataRevision -> TrialBalanceLoadState.STALE
+            functionalTrialBalanceRows.isEmpty() && originalCurrencyBalanceRows.isEmpty() -> TrialBalanceLoadState.EMPTY
+            else -> TrialBalanceLoadState.READY
+        }
+
+    fun getSourceBalance(walletId: String, ownerId: String, sourceType: FundingSourceType, currencyCode: String): BigDecimal =
+        walletSourceBalances[WalletSourceBalanceKey(walletId, ownerId, sourceType, currencyCode.uppercase())] ?: BigDecimal.ZERO
+}
+
+enum class ReconciliationMode {
+    FULL_WALLET,
+    OWNER_SLICE
+}
+
+data class CashReconciliationUiState(
+    val wallets: List<WalletSummaryUi> = emptyList(),
+    val walletSourceBalances: Map<WalletSourceBalanceKey, BigDecimal> = emptyMap(),
+    val currencies: List<CurrencyEntity> = emptyList(),
+    val owners: List<OwnerEntity> = emptyList(),
+    val companies: List<CompanyEntity> = emptyList(),
+    val reconciliations: List<ReconciliationEntity> = emptyList(),
+    val evalCurrency: String = "USD",
+    val useArabicDigits: Boolean = false,
+    val ledgerRevision: Long = 0L
 ) {
     fun getSourceBalance(walletId: String, ownerId: String, sourceType: FundingSourceType, currencyCode: String): BigDecimal =
         walletSourceBalances[WalletSourceBalanceKey(walletId, ownerId, sourceType, currencyCode.uppercase())] ?: BigDecimal.ZERO

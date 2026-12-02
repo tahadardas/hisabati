@@ -54,6 +54,7 @@ import com.example.hesabati.viewmodel.CompanyDetailUiState
 import com.example.hesabati.viewmodel.CompanyListUiState
 import com.example.hesabati.viewmodel.HesabatiViewModel
 import com.example.hesabati.viewmodel.OperationKey
+import androidx.room.withTransaction
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -1451,12 +1452,24 @@ private suspend fun generateAndSaveCompanyDailyReport(
     val todayStart = LocalDate.now().atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
     val profDao = viewModel.repository.db.professionalDao()
 
-    val compAdvances = profDao.getCompanyAdvances(company.id).filter { !it.isReversed }
-    val compCollections = profDao.getCompanyCollections(company.id).filter { !it.isReversed }
-    val compExpensesForCur = profDao.getCompanyExpenses(company.id).filter { !it.isReversed && it.currencyCode.equals(cur, true) }
-    val compSplitsForCur = compExpensesForCur.flatMap { exp -> profDao.getSplitsForExpense(exp.id) }
-    val compHandovers = profDao.getCompanyHandovers(company.id).filter { !it.isReversed }
-    val compIntercompany = profDao.getAllIntercompanyFinancingsOnce().filter { !it.isReversed }
+    val compAdvances = viewModel.repository.db.withTransaction {
+        profDao.getCompanyAdvances(company.id).filter { !it.isReversed && it.companyId == company.id }
+    }
+    val compCollections = viewModel.repository.db.withTransaction {
+        profDao.getCompanyCollections(company.id).filter { !it.isReversed && it.companyId == company.id }
+    }
+    val compExpensesForCur = viewModel.repository.db.withTransaction {
+        profDao.getCompanyExpenses(company.id).filter { !it.isReversed && it.companyId == company.id && it.currencyCode.equals(cur, true) }
+    }
+    val compSplitsForCur = viewModel.repository.db.withTransaction {
+        compExpensesForCur.flatMap { exp -> profDao.getSplitsForExpense(exp.id) }
+    }
+    val compHandovers = viewModel.repository.db.withTransaction {
+        profDao.getCompanyHandovers(company.id).filter { !it.isReversed && it.companyId == company.id }
+    }
+    val compIntercompany = viewModel.repository.db.withTransaction {
+        profDao.getAllIntercompanyFinancingsOnce().filter { !it.isReversed }
+    }
 
     val todayAdvs = compAdvances.filter { it.receivedAtEpochMs >= todayStart && it.currencyCode.equals(cur, true) }
     val todayCols = compCollections.filter { it.collectedAtEpochMs >= todayStart && it.currencyCode.equals(cur, true) }

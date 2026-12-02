@@ -32,6 +32,7 @@ enum class ApplicationStartupState {
     RECOVERING,
     OPENING_DATABASE,
     READY,
+    READ_ONLY_RECOVERY_REVIEW,
     RECOVERY_REQUIRED
 }
 
@@ -62,7 +63,17 @@ class HesabatiApplication : Application() {
     val startupState: StateFlow<ApplicationStartupState> = _startupState.asStateFlow()
 
     val isDatabaseReady: Boolean
-        get() = _startupState.value == ApplicationStartupState.READY && _repository != null && _backupEngine != null
+        get() = (_startupState.value == ApplicationStartupState.READY ||
+            _startupState.value == ApplicationStartupState.READ_ONLY_RECOVERY_REVIEW) &&
+            _repository != null && _backupEngine != null
+
+    val isReadOnlyRecoveryReview: Boolean
+        get() = _startupState.value == ApplicationStartupState.READ_ONLY_RECOVERY_REVIEW
+
+    fun enterReadOnlyRecoveryReview(reason: String) {
+        _recoveryBannerMessage.value = reason
+        _startupState.value = ApplicationStartupState.READ_ONLY_RECOVERY_REVIEW
+    }
 
     val database: HesabatiDatabase
         get() = _database ?: throw IllegalStateException("قاعدة البيانات غير جاهزة بعد — الحالة الحالية: ${_startupState.value}")
@@ -101,12 +112,18 @@ class HesabatiApplication : Application() {
     private val _recoveryBannerMessage = MutableStateFlow<String?>(null)
     val recoveryBannerMessage: StateFlow<String?> = _recoveryBannerMessage.asStateFlow()
 
-    private fun isRobolectric(): Boolean = Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
+    private fun isRobolectric(): Boolean =
+        com.example.BuildConfig.DEBUG && Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
 
     override fun onCreate() {
         super.onCreate()
         securityManager = SecurityManager(this)
         restoreRecoveryCoordinator = RestoreRecoveryCoordinator(this, securityManager)
+        val activeRecoveryOpId = restoreRecoveryCoordinator.readJournalOrNull()
+            ?.takeIf { it.stage != com.example.hesabati.core.backup.RestoreStage.COMMITTED }
+            ?.operationId
+        com.example.hesabati.core.backup.SensitiveTemporaryFileManager(this)
+            .cleanupStaleFilesOnStartup(activeRecoveryOperationId = activeRecoveryOpId)
 
         // V3 FIX 01: Launch startup & recovery off Main Thread inside Application CoroutineScope!
         appScope.launch(Dispatchers.IO) {
@@ -119,30 +136,13 @@ class HesabatiApplication : Application() {
         keyBytes: ByteArray?,
         isPlainTestDb: Boolean
     ) {
-        if (isPlainTestDb && !isRobolectric()) {
-            throw BackupException("لا يُسمح بفتح قاعدة بيانات اختبار غير مشفرة في نسخة الإنتاج")
-        }
-        val stagingDb = if (isRobolectric()) {
-            HesabatiDatabase.openStagingPlainForTestValidation(this, dbFile)
-        } else {
-            val key = keyBytes ?: throw BackupException("مفتاح فك تشفير قاعدة البيانات غير متوفر")
-            HesabatiDatabase.openStagingEncryptedForValidation(this, dbFile, key)
-        }
-        try {
-            val readable = stagingDb.openHelper.readableDatabase
-            readable.query("PRAGMA integrity_check").use { c ->
-                val ok = c.moveToFirst() && c.getString(0).equals("ok", ignoreCase = true)
-                if (!ok) throw BackupException("فشل فحص سلامة قاعدة البيانات")
-            }
-            readable.query("PRAGMA foreign_key_check").use { c ->
-                if (c.moveToFirst()) throw BackupException("فشل فحص العلاقات المرجعية في قاعدة البيانات")
-            }
-            readable.query("SELECT COUNT(*) FROM financial_transactions").use { c ->
-                if (!c.moveToFirst()) throw BackupException("تعذر قراءة جدول الحركات المالية")
-            }
-        } finally {
-            stagingDb.close()
-        }
+        com.example.hesabati.core.backup.RestoreVerificationService.verifyDatabaseFile(
+            context = this,
+            dbFile = dbFile,
+            keyBytes = keyBytes,
+            isPlainTestDb = isPlainTestDb,
+            runFullAccountingAudit = false
+        )
     }
 
     private suspend fun openDatabaseInternal(): HesabatiDatabase {
@@ -177,6 +177,10 @@ class HesabatiApplication : Application() {
      * Never publishes READY until recovery, DB open, integrity check, AND `ensureInitialized()` succeed!
      */
     suspend fun bootstrapDatabaseWithRecovery(): Boolean = startupMutex.withLock {
+        bootstrapDatabaseWithRecoveryInternal()
+    }
+
+    private suspend fun bootstrapDatabaseWithRecoveryInternal(): Boolean {
         _startupState.value = ApplicationStartupState.RECOVERING
 
         val outcome = restoreRecoveryCoordinator.recoverInterruptedRestore { file, key, plain ->
@@ -197,12 +201,12 @@ class HesabatiApplication : Application() {
                 _backupEngine = null
                 _recoveryErrorState.value = outcome.reasonAr
                 _startupState.value = ApplicationStartupState.RECOVERY_REQUIRED
-                return@withLock false
+                return false
             }
         }
 
         _startupState.value = ApplicationStartupState.OPENING_DATABASE
-        return@withLock try {
+        return try {
             val openedDb = openDatabaseInternal()
             val coordinator = DatabaseMaintenanceCoordinator(
                 initialDatabase = openedDb,
@@ -212,7 +216,8 @@ class HesabatiApplication : Application() {
                     _repository = HesabatiRepository(
                         db = reopenedDb,
                         maintenanceCoordinator = _maintenanceCoordinator!!,
-                        expectedGeneration = newGen
+                        expectedGeneration = newGen,
+                        isReadOnlyRecoveryReview = { _startupState.value == ApplicationStartupState.READ_ONLY_RECOVERY_REVIEW }
                     )
                     _backupEngine = BackupEngine(
                         context = this,
@@ -234,7 +239,8 @@ class HesabatiApplication : Application() {
             val repo = HesabatiRepository(
                 db = openedDb,
                 maintenanceCoordinator = coordinator,
-                expectedGeneration = initialGen
+                expectedGeneration = initialGen,
+                isReadOnlyRecoveryReview = { _startupState.value == ApplicationStartupState.READ_ONLY_RECOVERY_REVIEW }
             )
             val engine = BackupEngine(
                 context = this,
@@ -284,28 +290,30 @@ class HesabatiApplication : Application() {
      * then bootstraps and verifies the real live database before publishing READY.
      */
     suspend fun recoverByRestoringBackupUri(sourceUri: Uri, passphrase: String): Result<String> = withContext(Dispatchers.IO) {
-        val currentEngine = getBackupEngineOrNull()
-        if (currentEngine != null) {
-            return@withContext currentEngine.restoreFromUri(sourceUri, passphrase)
+        startupMutex.withLock {
+            val currentEngine = getBackupEngineOrNull()
+            if (currentEngine != null) {
+                return@withLock currentEngine.restoreFromUri(sourceUri, passphrase)
+            }
+            val res = BackupEngine.restoreWithoutActiveDatabaseFromUri(
+                context = this@HesabatiApplication,
+                securityManager = securityManager,
+                recoveryCoordinator = restoreRecoveryCoordinator,
+                sourceUri = sourceUri,
+                recoveryPassphrase = passphrase
+            )
+            res.fold(
+                onSuccess = { msg ->
+                    val ok = bootstrapDatabaseWithRecoveryInternal()
+                    if (!ok) {
+                        Result.failure(BackupException(_recoveryErrorState.value ?: "تعذر إعادة فتح قاعدة البيانات بعد الاستعادة"))
+                    } else {
+                        Result.success(msg)
+                    }
+                },
+                onFailure = { Result.failure(it) }
+            )
         }
-        val res = BackupEngine.restoreWithoutActiveDatabaseFromUri(
-            context = this@HesabatiApplication,
-            securityManager = securityManager,
-            recoveryCoordinator = restoreRecoveryCoordinator,
-            sourceUri = sourceUri,
-            recoveryPassphrase = passphrase
-        )
-        res.fold(
-            onSuccess = { msg ->
-                val ok = bootstrapDatabaseWithRecovery()
-                if (!ok) {
-                    Result.failure(BackupException(_recoveryErrorState.value ?: "تعذر إعادة فتح قاعدة البيانات بعد الاستعادة"))
-                } else {
-                    Result.success(msg)
-                }
-            },
-            onFailure = { Result.failure(it) }
-        )
     }
 
     fun clearRecoveryBanner() {

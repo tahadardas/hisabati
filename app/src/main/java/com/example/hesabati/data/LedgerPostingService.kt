@@ -188,12 +188,19 @@ internal class LedgerPostingService(
                 "مفتاح العملية (idempotencyKey) مستخدم مسبقاً لعملية مختلفة (${existing.operationType}) — تم رفض التكرار لحماية سلامة الدفتر"
             )
         }
-        val expectedForVersion = if (existing.fingerprintVersion <= 1 && legacyFingerprint != null) {
-            legacyFingerprint
+        val matched = if (existing.fingerprintVersion <= 1) {
+            when {
+                existing.requestFingerprint == fingerprint -> true
+                legacyFingerprint != null && existing.requestFingerprint == legacyFingerprint -> true
+                legacyFingerprint == null -> throw AccountingException(
+                    "تعذر إثبات هوية الطلب التاريخي (بصمة قديمة بدون مرجع إثبات) — تم رفض إعادة التنفيذ لحماية الدفتر"
+                )
+                else -> false
+            }
         } else {
-            fingerprint
+            existing.requestFingerprint == fingerprint
         }
-        if (existing.requestFingerprint != expectedForVersion && existing.requestFingerprint != fingerprint) {
+        if (!matched) {
             throw AccountingException(
                 "مفتاح العملية (idempotencyKey) مستخدم مسبقاً ببيانات مختلفة — تم رفض التكرار لحماية سلامة الدفتر"
             )

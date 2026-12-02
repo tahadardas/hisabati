@@ -17,6 +17,7 @@ import com.example.hesabati.core.database.HandoverEntity
 import com.example.hesabati.core.model.FundingSourceType
 import com.example.hesabati.core.model.TransactionType
 import com.example.hesabati.core.smart.TransactionEntryDraft
+import com.example.hesabati.data.LedgerPostingService
 import com.example.hesabati.data.OperationRequestIdentity
 import com.example.hesabati.viewmodel.QuickEntryUiState
 import com.example.hesabati.viewmodel.QuickEntryWalletOption
@@ -318,16 +319,41 @@ class QuickEntryFormState(
         autoDraftSavedVisible = false
     }
 
-    fun computeCurrentFormSignature(): String = listOf(
-        selectedType.name, amountText.trim(), currencyCode.uppercase(), selectedWalletId, destWalletId,
-        selectedCompanyId, selectedCustomerId.orEmpty(), customerManualName.trim(), customerManualPhone.trim(),
-        selectedCategoryId, description.trim(), attachmentUri.orEmpty(), useMultiSource.toString(),
-        singleFundingSource.name, splitFromAdvance.trim(), splitFromCollection.trim(), splitFromPersonal.trim(),
-        splitFromOtherCompany.trim(), otherCompanyLenderId, otherCompanyLenderSource.name,
-        advSplitWalletId, colSplitWalletId, personalSplitWalletId, otherCompanySplitWalletId,
-        handoverSource.name, handoverRecipient.trim(), salaryFromCompanyCustody.toString(),
-        fxBoughtCurrency.uppercase(), fxBoughtAmount.trim(), fxCommission.trim()
-    ).joinToString("|")
+    fun computeCurrentFormSignature(): String = LedgerPostingService.computeCanonicalFingerprint(
+        "QUICK_ENTRY_FORM",
+        mapOf(
+            "selectedType" to selectedType.name,
+            "amountText" to amountText.trim(),
+            "currencyCode" to currencyCode.uppercase(),
+            "selectedWalletId" to selectedWalletId,
+            "destWalletId" to destWalletId,
+            "selectedCompanyId" to selectedCompanyId,
+            "selectedCustomerId" to selectedCustomerId.orEmpty(),
+            "customerManualName" to customerManualName.trim(),
+            "customerManualPhone" to customerManualPhone.trim(),
+            "selectedCategoryId" to selectedCategoryId,
+            "description" to description.trim(),
+            "attachmentUri" to attachmentUri.orEmpty(),
+            "useMultiSource" to useMultiSource,
+            "singleFundingSource" to singleFundingSource.name,
+            "splitFromAdvance" to splitFromAdvance.trim(),
+            "splitFromCollection" to splitFromCollection.trim(),
+            "splitFromPersonal" to splitFromPersonal.trim(),
+            "splitFromOtherCompany" to splitFromOtherCompany.trim(),
+            "otherCompanyLenderId" to otherCompanyLenderId,
+            "otherCompanyLenderSource" to otherCompanyLenderSource.name,
+            "advSplitWalletId" to advSplitWalletId,
+            "colSplitWalletId" to colSplitWalletId,
+            "personalSplitWalletId" to personalSplitWalletId,
+            "otherCompanySplitWalletId" to otherCompanySplitWalletId,
+            "handoverSource" to handoverSource.name,
+            "handoverRecipient" to handoverRecipient.trim(),
+            "salaryFromCompanyCustody" to salaryFromCompanyCustody,
+            "fxBoughtCurrency" to fxBoughtCurrency.uppercase(),
+            "fxBoughtAmount" to fxBoughtAmount.trim(),
+            "fxCommission" to fxCommission.trim()
+        )
+    )
 
     fun buildCompanyExpenseSplits(comp: CompanyEntity, totalAmt: BigDecimal, companies: List<CompanyEntity>): List<FundingSplit> {
         return if (useMultiSource) {

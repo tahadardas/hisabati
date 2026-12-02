@@ -18,6 +18,7 @@ object TransactionAllocationFactory {
     const val KIND_CUSTODY_SALARY = "CUSTODY_SALARY"
     const val KIND_CUSTOMER_REFUND = "CUSTOMER_REFUND"
     const val KIND_CUSTODY_REIMBURSEMENT = "CUSTODY_REIMBURSEMENT"
+    const val KIND_RECONCILIATION_CUSTODY = "RECONCILIATION_CUSTODY"
 
     val CUSTODY_KINDS: Set<String> = setOf(
         KIND_WALLET_TRANSFER_CUSTODY,
@@ -26,7 +27,8 @@ object TransactionAllocationFactory {
         KIND_INTERCOMPANY_SETTLE_CREDITOR,
         KIND_CUSTODY_SALARY,
         KIND_CUSTOMER_REFUND,
-        KIND_CUSTODY_REIMBURSEMENT
+        KIND_CUSTODY_REIMBURSEMENT,
+        KIND_RECONCILIATION_CUSTODY
     )
 
     fun createWalletTransferCustody(
@@ -214,6 +216,27 @@ object TransactionAllocationFactory {
      * Returns an Arabic error description if invalid, or null if valid.
      * Shared with [com.example.hesabati.core.accounting.FinancialIntegrityChecker] (V3 FIX 57).
      */
+    fun createReconciliationCustody(
+        transactionId: String,
+        companyId: String,
+        walletId: String,
+        sourceType: FundingSourceType,
+        advanceId: String? = null,
+        collectionId: String? = null,
+        reconciliationId: String? = null,
+        amount: BigDecimal
+    ): TransactionAllocationEntity = createValidated(
+        transactionId = transactionId,
+        allocationKind = KIND_RECONCILIATION_CUSTODY,
+        companyId = companyId,
+        walletId = walletId,
+        sourceType = sourceType,
+        advanceId = advanceId,
+        collectionId = collectionId,
+        referenceId = reconciliationId,
+        amount = amount
+    )
+
     fun validateAllocation(alloc: TransactionAllocationEntity): String? {
         if (alloc.transactionId.isBlank()) return "تخصيص بلا معرف حركة مالية (${alloc.id})"
         if (alloc.amount <= BigDecimal.ZERO) return "تخصيص بمبلغ غير موجب (${alloc.id})"

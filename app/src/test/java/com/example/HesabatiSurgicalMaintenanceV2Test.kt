@@ -663,7 +663,9 @@ class HesabatiSurgicalMaintenanceV2Test {
             val t1 = t2 - 86_400_000L
 
             fileRepo.addCustomCurrency("JPY", "ين ياباني", "Japanese Yen", "¥", 0, "1000,5000,10000")
-            fileRepo.addCustomCurrency("KWD", "دينار كويتي", "Kuwaiti Dinar", "د.ك", 3, "1,5,10,20")
+            if (fileDb.coreAdminDao().getCurrencyByCode("KWD") == null) {
+                fileRepo.addCustomCurrency("KWD", "دينار كويتي", "Kuwaiti Dinar", "د.ك", 3, "1,5,10,20")
+            }
 
             val wUsd = fileRepo.createWallet("محفظة دولار", WalletType.POCKET_CASH, WalletAccessMode.SHARED, "USD", listOf(PERSONAL_OWNER_ID))
             val wEur = fileRepo.createWallet("محفظة يورو", WalletType.POCKET_CASH, WalletAccessMode.SHARED, "EUR", listOf(PERSONAL_OWNER_ID))
@@ -872,14 +874,18 @@ class HesabatiSurgicalMaintenanceV2Test {
             assertFalse(recovery.hasIncompleteRestore())
 
             // 7. Startup Crash Recovery simulation (journal left at DATABASE_SWAPPED before process died)
+            // Use a dedicated un-held file copy so Windows NTFS doesn't block ATOMIC_MOVE on an open SQLite handle.
+            val simLiveFile = File(dbFile.parentFile, "${dbFile.name}.sim_live")
             val rollbackCopy = File(dbFile.parentFile, "${dbFile.name}.rollback_sim")
+            tempFilesToClean += simLiveFile
             tempFilesToClean += rollbackCopy
+            recovery.copyWithSync(dbFile, simLiveFile)
             recovery.copyWithSync(dbFile, rollbackCopy)
             recovery.writeJournalAtomically(
                 RestoreRecoveryJournal(
                     operationId = "SIM_CRASH_1",
                     stage = RestoreStage.DATABASE_SWAPPED,
-                    liveDatabasePath = dbFile.absolutePath,
+                    liveDatabasePath = simLiveFile.absolutePath,
                     stagingDatabasePath = File(dbFile.parentFile, "nonexistent_stage.db").absolutePath,
                     rollbackDatabasePath = rollbackCopy.absolutePath,
                     databaseChecksum = "MISMATCH_FORCES_ROLLBACK",
@@ -891,7 +897,7 @@ class HesabatiSurgicalMaintenanceV2Test {
             val startupOutcome = recovery.recoverInterruptedRestore { candidateFile, keyBytes, isPlain ->
                 backupEngine.validateStagedDatabase(candidateFile, keyBytes, isPlain)
             }
-            assertTrue("Startup crash recovery must roll back cleanly", startupOutcome is RecoveryOutcome.RolledBackToPrevious)
+            assertTrue("Startup crash recovery must roll back cleanly (was: $startupOutcome)", startupOutcome is RecoveryOutcome.RolledBackToPrevious)
             assertFalse("Journal must be cleared after verified startup rollback", recovery.hasIncompleteRestore())
 
             // 8. Clean End-to-End Restore of Format v3 Backup -> restores DB, prefs, attachment, flags external URI, and bumps generation!
@@ -975,10 +981,33 @@ class HesabatiSurgicalMaintenanceV2Test {
 
     private fun downgradeSchemaToExactV2(sql: SQLiteDatabase) {
         sql.execSQL("PRAGMA foreign_keys = OFF")
-        // Drop triggers added in V4
+        // Drop triggers added in V4 & V6
         listOf("gold_lots", "debt_payments", "debts").forEach { tbl ->
             sql.execSQL("DROP TRIGGER IF EXISTS `trg_${tbl}_unique_tx_insert`")
             sql.execSQL("DROP TRIGGER IF EXISTS `trg_${tbl}_unique_tx_update`")
+        }
+        listOf("journal_entries", "journal_lines", "financial_transactions").forEach { tbl ->
+            sql.execSQL("DROP TRIGGER IF EXISTS `trg_${tbl}_immutable_update`")
+            sql.execSQL("DROP TRIGGER IF EXISTS `trg_${tbl}_immutable_delete`")
+        }
+        // Drop V6 indexes & columns added on preserved tables so genuine V2 inserts succeed
+        sql.execSQL("DROP INDEX IF EXISTS `index_financial_transactions_normalizedDescription`")
+        sql.execSQL("DROP INDEX IF EXISTS `index_customers_normalizedSearchKey`")
+        sql.execSQL("DROP INDEX IF EXISTS `index_reconciliations_adjustmentTransactionId`")
+        sql.execSQL("DROP INDEX IF EXISTS `index_reconciliations_idempotencyKey`")
+        runCatching { sql.execSQL("ALTER TABLE `financial_transactions` DROP COLUMN `normalizedDescription`") }
+        runCatching { sql.execSQL("ALTER TABLE `financial_transactions` DROP COLUMN `ledgerRevision`") }
+        runCatching { sql.execSQL("ALTER TABLE `customers` DROP COLUMN `normalizedSearchKey`") }
+        listOf("advances", "collections", "company_expenses", "handovers").forEach { tbl ->
+            runCatching { sql.execSQL("ALTER TABLE `$tbl` DROP COLUMN `isReversed`") }
+            runCatching { sql.execSQL("ALTER TABLE `$tbl` DROP COLUMN `reversedAtEpochMs`") }
+            runCatching { sql.execSQL("ALTER TABLE `$tbl` DROP COLUMN `reversalTransactionId`") }
+        }
+        listOf("advances", "collections").forEach { tbl ->
+            runCatching { sql.execSQL("ALTER TABLE `$tbl` DROP COLUMN `reconciledShortageAmount`") }
+        }
+        listOf("ownerId", "fundingSourceType", "idempotencyKey", "ledgerRevisionSnapshot", "isReversed", "reversedAtEpochMs").forEach { col ->
+            runCatching { sql.execSQL("ALTER TABLE `reconciliations` DROP COLUMN `$col`") }
         }
         // Drop tables added in V3 & V4
         listOf(

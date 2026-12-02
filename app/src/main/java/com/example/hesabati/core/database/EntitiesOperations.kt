@@ -1,5 +1,6 @@
 package com.example.hesabati.core.database
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
@@ -20,6 +21,9 @@ import java.util.UUID
 
 @Entity(
     tableName = "advances",
+    foreignKeys = [
+        ForeignKey(entity = FinancialTransactionEntity::class, parentColumns = ["id"], childColumns = ["transactionId"], onDelete = ForeignKey.RESTRICT)
+    ],
     indices = [
         Index("companyId"),
         Index("transactionId", unique = true),
@@ -37,23 +41,27 @@ data class AdvanceEntity(
     val spentAmount: BigDecimal = BigDecimal.ZERO,
     val approvedAmount: BigDecimal = BigDecimal.ZERO,
     val returnedAmount: BigDecimal = BigDecimal.ZERO,
+    @ColumnInfo(defaultValue = "0") val reconciledShortageAmount: BigDecimal = BigDecimal.ZERO,
     val accountantConfirmedBalance: BigDecimal? = null,
     val deliveredBy: String = "",
     val companyVoucherNumber: String = "",
     val description: String = "",
     val receivedAtEpochMs: Long,
     val attachmentUri: String? = null,
-    val isReversed: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val isReversed: Boolean = false,
     val reversedAtEpochMs: Long? = null,
     val reversalTransactionId: String? = null
 ) {
-    val remainingCash: BigDecimal get() = if (isReversed) BigDecimal.ZERO else amount.subtract(spentAmount).subtract(returnedAmount)
-    val expectedAccountingBalance: BigDecimal get() = if (isReversed) BigDecimal.ZERO else amount.subtract(approvedAmount).subtract(returnedAmount)
+    val remainingCash: BigDecimal get() = if (isReversed) BigDecimal.ZERO else amount.subtract(spentAmount).subtract(returnedAmount).subtract(reconciledShortageAmount)
+    val expectedAccountingBalance: BigDecimal get() = if (isReversed) BigDecimal.ZERO else amount.subtract(approvedAmount).subtract(returnedAmount).subtract(reconciledShortageAmount)
     val matchingVariance: BigDecimal? get() = if (isReversed) null else accountantConfirmedBalance?.subtract(expectedAccountingBalance)
 }
 
 @Entity(
     tableName = "collections",
+    foreignKeys = [
+        ForeignKey(entity = FinancialTransactionEntity::class, parentColumns = ["id"], childColumns = ["transactionId"], onDelete = ForeignKey.RESTRICT)
+    ],
     indices = [
         Index("companyId"),
         Index("customerId"),
@@ -82,17 +90,21 @@ data class CollectionEntity(
     val spentFromCollectionAmount: BigDecimal = BigDecimal.ZERO,
     val approvedExpenseAmount: BigDecimal = BigDecimal.ZERO,
     val refundedAmount: BigDecimal = BigDecimal.ZERO,
+    @ColumnInfo(defaultValue = "0") val reconciledShortageAmount: BigDecimal = BigDecimal.ZERO,
     val collectedAtEpochMs: Long,
-    val isReversed: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val isReversed: Boolean = false,
     val reversedAtEpochMs: Long? = null,
     val reversalTransactionId: String? = null
 ) {
     val remainingCash: BigDecimal
-        get() = if (isReversed) BigDecimal.ZERO else amount.subtract(handedOverAmount).subtract(spentFromCollectionAmount).subtract(refundedAmount)
+        get() = if (isReversed) BigDecimal.ZERO else amount.subtract(handedOverAmount).subtract(spentFromCollectionAmount).subtract(refundedAmount).subtract(reconciledShortageAmount)
 }
 
 @Entity(
     tableName = "company_expenses",
+    foreignKeys = [
+        ForeignKey(entity = FinancialTransactionEntity::class, parentColumns = ["id"], childColumns = ["transactionId"], onDelete = ForeignKey.RESTRICT)
+    ],
     indices = [Index("companyId"), Index("transactionId", unique = true), Index("expenseDateEpochMs")]
 )
 data class CompanyExpenseEntity(
@@ -109,7 +121,7 @@ data class CompanyExpenseEntity(
     val voucherNumber: String = "",
     val attachmentUri: String? = null,
     val expenseDateEpochMs: Long,
-    val isReversed: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val isReversed: Boolean = false,
     val reversedAtEpochMs: Long? = null,
     val reversalTransactionId: String? = null
 ) {
@@ -269,13 +281,20 @@ data class HandoverAllocationEntity(
  */
 @Entity(
     tableName = "custody_source_wallet_allocations",
+    foreignKeys = [
+        ForeignKey(entity = CompanyEntity::class, parentColumns = ["id"], childColumns = ["companyId"], onDelete = ForeignKey.RESTRICT),
+        ForeignKey(entity = WalletEntity::class, parentColumns = ["id"], childColumns = ["walletId"], onDelete = ForeignKey.RESTRICT),
+        ForeignKey(entity = OwnerEntity::class, parentColumns = ["id"], childColumns = ["ownerId"], onDelete = ForeignKey.RESTRICT)
+    ],
     indices = [
         Index(
             value = ["sourceType", "sourceRecordId", "walletId", "currencyCode"],
             unique = true
         ),
         Index(value = ["companyId", "walletId", "sourceType", "currencyCode"]),
-        Index(value = ["sourceType", "sourceRecordId"])
+        Index(value = ["sourceType", "sourceRecordId"]),
+        Index(value = ["walletId"]),
+        Index(value = ["ownerId"])
     ]
 )
 data class CustodySourceWalletAllocationEntity(
@@ -477,6 +496,9 @@ data class GoldLotEntity(
 
 @Entity(
     tableName = "gold_disposals",
+    foreignKeys = [
+        ForeignKey(entity = GoldLotEntity::class, parentColumns = ["id"], childColumns = ["goldLotId"], onDelete = ForeignKey.RESTRICT)
+    ],
     indices = [Index("goldLotId"), Index("transactionId")]
 )
 data class GoldDisposalEntity(
@@ -494,7 +516,7 @@ data class GoldDisposalEntity(
     val currencyCode: String,
     val acquisitionCurrencyCode: String = currencyCode,
     val fxRateUsed: BigDecimal? = null,
-    val isReversed: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val isReversed: Boolean = false,
     val hasAmbiguousLegacyWeight: Boolean = false,
     val soldAtEpochMs: Long
 )
@@ -546,7 +568,7 @@ data class DebtEntity(
 @Entity(
     tableName = "debt_payments",
     foreignKeys = [
-        ForeignKey(entity = DebtEntity::class, parentColumns = ["id"], childColumns = ["debtId"], onDelete = ForeignKey.CASCADE)
+        ForeignKey(entity = DebtEntity::class, parentColumns = ["id"], childColumns = ["debtId"], onDelete = ForeignKey.RESTRICT)
     ],
     indices = [Index("debtId"), Index("transactionId")]
 )
@@ -557,7 +579,7 @@ data class DebtPaymentEntity(
     val principalPaid: BigDecimal,
     val interestOrFeePaid: BigDecimal = BigDecimal.ZERO,
     val currencyCode: String,
-    val isReversed: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val isReversed: Boolean = false,
     val paidAtEpochMs: Long,
     val note: String = ""
 )
@@ -566,7 +588,15 @@ data class DebtPaymentEntity(
 
 @Entity(
     tableName = "reconciliations",
-    indices = [Index("walletId"), Index("reconciledAtEpochMs"), Index("adjustmentTransactionId")]
+    foreignKeys = [
+        ForeignKey(entity = FinancialTransactionEntity::class, parentColumns = ["id"], childColumns = ["adjustmentTransactionId"], onDelete = ForeignKey.RESTRICT)
+    ],
+    indices = [
+        Index("walletId"),
+        Index("reconciledAtEpochMs"),
+        Index("adjustmentTransactionId"),
+        Index(value = ["idempotencyKey"], unique = true)
+    ]
 )
 data class ReconciliationEntity(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
@@ -584,7 +614,7 @@ data class ReconciliationEntity(
     val adjustmentTransactionId: String? = null,
     val idempotencyKey: String? = null,
     val ledgerRevisionSnapshot: String = "",
-    val isReversed: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val isReversed: Boolean = false,
     val reversedAtEpochMs: Long? = null,
     val reconciledAtEpochMs: Long = System.currentTimeMillis()
 )

@@ -47,15 +47,34 @@ object HesabatiPalette {
     val DarkTextSecondary = Color(0xFF9EB0AA)
     val DarkEmeraldAccent = Color(0xFF2CB596)
 
-    // Semantic Financial Colors
-    val Income = Color(0xFF16856C)
+    // Semantic Financial Colors (FIX 37: >= 4.5:1 WCAG AA contrast pairs)
+    val Income = Color(0xFF0B604C)
+    val IncomeContainer = Color(0xFFE6F3EF)
+    val OnIncomeContainer = Color(0xFF0B604C)
     val IncomeDark = Color(0xFF34C9A7)
-    val Expense = Color(0xFFCB4646)
+    val IncomeContainerDark = Color(0xFF10382E)
+    val OnIncomeContainerDark = Color(0xFF7CE8CC)
+
+    val Expense = Color(0xFFA12C32)
+    val ExpenseContainer = Color(0xFFFCEAEA)
+    val OnExpenseContainer = Color(0xFFA12C32)
     val ExpenseDark = Color(0xFFEF6C6C)
-    val Warning = Color(0xFFBA852A)
+    val ExpenseContainerDark = Color(0xFF3E191B)
+    val OnExpenseContainerDark = Color(0xFFFFB4B4)
+
+    val Warning = Color(0xFF79500B)
+    val WarningContainer = Color(0xFFFBF1DB)
+    val OnWarningContainer = Color(0xFF79500B)
     val WarningDark = Color(0xFFE5B153)
-    val Transfer = Color(0xFF397CC0)
+    val WarningContainerDark = Color(0xFF3B2B10)
+    val OnWarningContainerDark = Color(0xFFFFD68A)
+
+    val Transfer = Color(0xFF22578F)
+    val TransferContainer = Color(0xFFEAF2FC)
+    val OnTransferContainer = Color(0xFF22578F)
     val TransferDark = Color(0xFF68A7E8)
+    val TransferContainerDark = Color(0xFF132D47)
+    val OnTransferContainerDark = Color(0xFF9AC9F9)
 }
 
 @Immutable
@@ -64,6 +83,14 @@ data class HesabatiSemanticColors(
     val expense: Color,
     val warning: Color,
     val transfer: Color,
+    val incomeContainer: Color = HesabatiPalette.IncomeContainer,
+    val onIncomeContainer: Color = HesabatiPalette.OnIncomeContainer,
+    val expenseContainer: Color = HesabatiPalette.ExpenseContainer,
+    val onExpenseContainer: Color = HesabatiPalette.OnExpenseContainer,
+    val warningContainer: Color = HesabatiPalette.WarningContainer,
+    val onWarningContainer: Color = HesabatiPalette.OnWarningContainer,
+    val transferContainer: Color = HesabatiPalette.TransferContainer,
+    val onTransferContainer: Color = HesabatiPalette.OnTransferContainer,
     val gold: Color,
     val goldContainer: Color,
     val emeraldDeep: Color,
@@ -240,6 +267,14 @@ fun HesabatiTheme(
             expense = HesabatiPalette.ExpenseDark,
             warning = HesabatiPalette.WarningDark,
             transfer = HesabatiPalette.TransferDark,
+            incomeContainer = HesabatiPalette.IncomeContainerDark,
+            onIncomeContainer = HesabatiPalette.OnIncomeContainerDark,
+            expenseContainer = HesabatiPalette.ExpenseContainerDark,
+            onExpenseContainer = HesabatiPalette.OnExpenseContainerDark,
+            warningContainer = HesabatiPalette.WarningContainerDark,
+            onWarningContainer = HesabatiPalette.OnWarningContainerDark,
+            transferContainer = HesabatiPalette.TransferContainerDark,
+            onTransferContainer = HesabatiPalette.OnTransferContainerDark,
             gold = HesabatiPalette.AccentGold,
             goldContainer = Color(0xFF332914),
             emeraldDeep = Color(0xFF143C33),
@@ -252,6 +287,14 @@ fun HesabatiTheme(
             expense = HesabatiPalette.Expense,
             warning = HesabatiPalette.Warning,
             transfer = HesabatiPalette.Transfer,
+            incomeContainer = HesabatiPalette.IncomeContainer,
+            onIncomeContainer = HesabatiPalette.OnIncomeContainer,
+            expenseContainer = HesabatiPalette.ExpenseContainer,
+            onExpenseContainer = HesabatiPalette.OnExpenseContainer,
+            warningContainer = HesabatiPalette.WarningContainer,
+            onWarningContainer = HesabatiPalette.OnWarningContainer,
+            transferContainer = HesabatiPalette.TransferContainer,
+            onTransferContainer = HesabatiPalette.OnTransferContainer,
             gold = HesabatiPalette.AccentGold,
             goldContainer = HesabatiPalette.AccentGoldSoft,
             emeraldDeep = HesabatiPalette.EmeraldDeep,

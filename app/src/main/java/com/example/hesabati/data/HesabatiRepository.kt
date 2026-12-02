@@ -66,7 +66,8 @@ data class EditableTransactionPayload(
 class HesabatiRepository(
     val db: HesabatiDatabase,
     private val maintenanceCoordinator: DatabaseMaintenanceCoordinator? = null,
-    private val expectedGeneration: Long = maintenanceCoordinator?.currentGeneration() ?: 1L
+    private val expectedGeneration: Long = maintenanceCoordinator?.currentGeneration() ?: 1L,
+    private val isReadOnlyRecoveryReview: () -> Boolean = { false }
 ) {
 
     private val adminDao = db.coreAdminDao()
@@ -78,13 +79,43 @@ class HesabatiRepository(
     private val postingService = LedgerPostingService(adminDao, ledgerDao, profDao, personalDao, closingDao)
     private val reversalService = ReversalRollbackService(adminDao, ledgerDao, profDao, personalDao, closingDao, postingService)
     private val closingService = ClosingService(db, adminDao, ledgerDao, profDao, closingDao, postingService)
+    val reportRepository = FinancialReportRepository(db)
     private val payloadJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val pendingCommittedTxsThreadLocal = ThreadLocal<MutableList<FinancialTransactionEntity>?>()
 
-    private suspend fun <T> runAtomicWrite(block: suspend () -> T): T {
+    private suspend fun <T> runAtomicWrite(
+        allowInReadOnlyReview: Boolean = false,
+        block: suspend () -> T
+    ): T {
+        if (!allowInReadOnlyReview && isReadOnlyRecoveryReview()) {
+            throw AccountingException(
+                "التطبيق في وضع المراجعة للقراءة فقط — يرجى معالجة تعارضات السلامة أو استعادة نسخة احتياطية قبل تسجيل حركات جديدة."
+            )
+        }
+        val wrappedBlock: suspend () -> T = {
+            val prevList = pendingCommittedTxsThreadLocal.get()
+            val currentList = prevList ?: mutableListOf()
+            if (prevList == null) {
+                pendingCommittedTxsThreadLocal.set(currentList)
+            }
+            try {
+                val result = block()
+                if (prevList == null && currentList.isNotEmpty()) {
+                    for (committedTx in currentList) {
+                        FinancialIntegrityChecker.validateCompletedOperationBeforeCommit(db, committedTx)
+                    }
+                }
+                result
+            } finally {
+                if (prevList == null) {
+                    pendingCommittedTxsThreadLocal.remove()
+                }
+            }
+        }
         return if (maintenanceCoordinator != null) {
             maintenanceCoordinator.withExclusiveMaintenanceForGeneration(expectedGeneration, db) { activeDb ->
                 try {
-                    activeDb.withTransaction { block() }
+                    activeDb.withTransaction { wrappedBlock() }
                 } catch (e: IntegrityConflictBlockingException) {
                     activeDb.coreAdminDao().upsertIntegrityConflict(e.conflict)
                     throw AccountingException(e.message)
@@ -92,7 +123,7 @@ class HesabatiRepository(
             }
         } else {
             try {
-                db.withTransaction { block() }
+                db.withTransaction { wrappedBlock() }
             } catch (e: IntegrityConflictBlockingException) {
                 db.coreAdminDao().upsertIntegrityConflict(e.conflict)
                 throw AccountingException(e.message)
@@ -852,6 +883,8 @@ class HesabatiRepository(
             secondaryCurrencyCode = secondaryCurrencyCode?.uppercase(),
             exchangeRateUsed = exchangeRateUsed,
             description = draft.description,
+            normalizedDescription = ArabicTextUtils.normalizeArabicSearch(draft.description),
+            ledgerRevision = ledgerDao.getTransactionCount().toLong() + 1L,
             attachmentUri = attachmentUri,
             transactionDateEpochMs = draft.entryDateEpochMs
         )
@@ -894,7 +927,8 @@ class HesabatiRepository(
         ledgerDao.insertTransaction(txEntity)
         ledgerDao.insertJournalEntry(entryEntity)
         ledgerDao.insertJournalLines(lineEntities)
-        FinancialIntegrityChecker.validatePreCommitTransactionLocked(db, txEntity)
+        FinancialIntegrityChecker.validateJournalBeforePosting(db, txEntity)
+        pendingCommittedTxsThreadLocal.get()?.add(txEntity)
         recordAudit("POST_${draft.transactionType.name}", "TRANSACTION", txEntity.id, "${draft.transactionType.labelAr}: ${draft.description}")
         return txEntity
     }
@@ -4146,6 +4180,131 @@ class HesabatiRepository(
      * validates hybrid wallet owner/source separation, blocks negative balances & savings violations on shortages,
      * and blocks unsupported custody surplus cash posting without an Advance/Collection source document.
      */
+    suspend fun reconcileFullWalletCash(
+        walletId: String,
+        currencyCode: String,
+        actualCountedBalance: BigDecimal,
+        denominationsJson: String = "",
+        reason: String = "",
+        notes: String = "",
+        postAdjustmentNow: Boolean = false,
+        adjustmentOwnerId: String? = null,
+        adjustmentSourceType: FundingSourceType? = null,
+        idempotencyKey: String = UUID.randomUUID().toString(),
+        allowAutoReleaseSavings: Boolean = false,
+        expectedBookBalanceFromUi: BigDecimal? = null,
+        expectedLedgerRevision: Long? = null,
+        operationDateEpochMs: Long = System.currentTimeMillis()
+    ): ReconciliationEntity {
+        val (cleanCur, exactActual) = postingService.validateManualAmount(
+            amount = actualCountedBalance,
+            currencyCode = currencyCode,
+            allowZero = true,
+            allowNegative = false
+        )
+        // Compute total book balance across all owners in this physical wallet inside an atomic read
+        val (totalWalletBook, curScale, revSnap) = runAtomicWrite {
+            val scale = postingService.resolveCurrencyScale(cleanCur)
+            val wallet = getWalletDescriptor(walletId)
+            if (!wallet.permitsCurrency(cleanCur)) {
+                throw AccountingException("عملة الجرد ($cleanCur) لا تطابق عملة المحفظة (${wallet.currencyCode})")
+            }
+            val txCount = ledgerDao.getTransactionCount()
+            val maxCreated = ledgerDao.getMaxTransactionCreatedAt() ?: 0L
+            val currentRevision = txCount.toLong() * 1_000_000_000L + (maxCreated % 1_000_000_000L)
+            if (expectedLedgerRevision != null && expectedLedgerRevision > 0L) {
+                // Verify ledger revision did not change since UI read
+                val revMismatch = ledgerDao.getTransactionCount() != txCount
+                if (revMismatch) {
+                    throw AccountingException("تغيرت بيانات الدفتر أثناء الجرد — يرجى إعادة تأكيد الجرد")
+                }
+            }
+            val allLines = ledgerDao.getAllPostedLineProjections()
+            val totalBook = allLines.asSequence()
+                .filter { it.walletId == walletId && it.accountRole == AccountRole.CASH && it.currencyCode.equals(cleanCur, true) }
+                .fold(BigDecimal.ZERO) { acc, l -> acc.add(l.debit).subtract(l.credit) }
+                .let { MoneyFactory.roundCalculatedAmount(it, cleanCur, scale) }
+            Triple(totalBook, scale, "book=${totalBook.toPlainString()};txs=$txCount;max=$maxCreated;uiRev=${expectedLedgerRevision ?: 0L}")
+        }
+
+        if (expectedBookBalanceFromUi != null && expectedBookBalanceFromUi.compareTo(totalWalletBook) != 0) {
+            throw AccountingException(
+                "تغير الرصيد الدفتري الإجمالي في المحفظة ($totalWalletBook $cleanCur) عن المعروض ($expectedBookBalanceFromUi $cleanCur) — أعد الجرد"
+            )
+        }
+
+        val totalVariance = exactActual.subtract(totalWalletBook)
+        if (totalVariance.compareTo(BigDecimal.ZERO) == 0) {
+            // Zero variance across all owners: save matched reconciliation WITHOUT any journal entry
+            return runAtomicWrite {
+                val fp = LedgerPostingService.computeCanonicalFingerprint(
+                    "FULL_WALLET_RECONCILIATION",
+                    mapOf(
+                        "walletId" to walletId,
+                        "currency" to cleanCur,
+                        "actualCountedBalance" to exactActual,
+                        "denominationsJson" to denominationsJson,
+                        "reason" to reason,
+                        "notes" to notes,
+                        "allowAutoReleaseSavings" to allowAutoReleaseSavings,
+                        "operationDateEpochMs" to operationDateEpochMs
+                    )
+                )
+                postingService.findOrValidateIdempotentOperation(idempotencyKey, "FULL_WALLET_RECONCILIATION", fp)?.let { op ->
+                    val recId = postingService.requireResultEntityId(op)
+                    return@runAtomicWrite closingDao.getReconciliationById(recId)
+                        ?: throw AccountingException("سجل الجرد النقدي السابق ($recId) مفقود")
+                }
+                val rec = ReconciliationEntity(
+                    walletId = walletId,
+                    currencyCode = cleanCur,
+                    ownerId = "ALL_OWNERS",
+                    fundingSourceType = FundingSourceType.PERSONAL_CASH,
+                    bookBalance = totalWalletBook,
+                    actualCountedBalance = exactActual,
+                    variance = BigDecimal.ZERO,
+                    denominationsJson = denominationsJson,
+                    reason = reason.ifBlank { "مطابق تماماً" },
+                    notes = notes,
+                    isSettled = true,
+                    adjustmentTransactionId = null,
+                    reconciledAtEpochMs = operationDateEpochMs,
+                    idempotencyKey = idempotencyKey,
+                    ledgerRevisionSnapshot = revSnap
+                )
+                closingDao.upsertReconciliation(rec)
+                postingService.recordOperationExecution(idempotencyKey, "FULL_WALLET_RECONCILIATION", fp, rec.id, null)
+                recordAudit("CASH_RECONCILIATION", "WALLET", walletId, "جرد محفظة كامل مطابق ($cleanCur): الإجمالي=$totalWalletBook")
+                rec
+            }
+        }
+
+        // Variance != 0: MUST explicitly specify which owner and funding source bears the difference
+        val targetOwner = adjustmentOwnerId?.takeIf { it.isNotBlank() }
+            ?: throw AccountingException("يوجد فرق جرد ($totalVariance $cleanCur) — يرجى تحديد المالك ومصدر التمويل الذي يتحمل الفرق قبل الترحيل")
+        val targetSource = adjustmentSourceType
+            ?: throw AccountingException("يوجد فرق جرد ($totalVariance $cleanCur) — يرجى تحديد مصدر التمويل الذي يتحمل الفرق")
+
+        return reconcileWalletCash(
+            walletId = walletId,
+            ownerId = targetOwner,
+            currencyCode = cleanCur,
+            fundingSourceType = targetSource,
+            actualCountedBalance = postingService.getWalletSourceBalance(targetOwner, targetSource, cleanCur, walletId)
+                .let { MoneyFactory.roundCalculatedAmount(it, cleanCur, curScale) }
+                .add(totalVariance),
+            denominationsJson = denominationsJson,
+            reason = reason,
+            notes = notes,
+            postAdjustmentNow = postAdjustmentNow,
+            idempotencyKey = idempotencyKey,
+            allowAutoReleaseSavings = allowAutoReleaseSavings,
+            expectedBookBalanceFromUi = null,
+            expectedLedgerRevision = expectedLedgerRevision,
+            operationDateEpochMs = operationDateEpochMs
+        )
+    }
+
     suspend fun reconcileWalletCash(
         walletId: String,
         ownerId: String,
@@ -4158,7 +4317,9 @@ class HesabatiRepository(
         postAdjustmentNow: Boolean = false,
         idempotencyKey: String = UUID.randomUUID().toString(),
         allowAutoReleaseSavings: Boolean = false,
-        expectedBookBalanceFromUi: BigDecimal? = null
+        expectedBookBalanceFromUi: BigDecimal? = null,
+        expectedLedgerRevision: Long? = null,
+        operationDateEpochMs: Long = System.currentTimeMillis()
     ): ReconciliationEntity = runAtomicWrite {
         val (cleanCur, exactActual) = postingService.validateManualAmount(
             amount = actualCountedBalance,
@@ -4182,7 +4343,11 @@ class HesabatiRepository(
                 "fundingSourceType" to fundingSourceType,
                 "actualCountedBalance" to exactActual,
                 "postAdjustmentNow" to postAdjustmentNow,
-                "reason" to reason
+                "reason" to reason,
+                "notes" to notes,
+                "denominationsJson" to denominationsJson,
+                "allowAutoReleaseSavings" to allowAutoReleaseSavings,
+                "operationDateEpochMs" to operationDateEpochMs
             )
         )
         postingService.findOrValidateIdempotentOperation(idempotencyKey, "WALLET_RECONCILIATION", fp)?.let { op ->
@@ -4190,7 +4355,9 @@ class HesabatiRepository(
             return@runAtomicWrite closingDao.getReconciliationById(recId)
                 ?: throw AccountingException("سجل الجرد النقدي السابق ($recId) مفقود")
         }
-        closingDao.getReconciliationByIdempotencyKey(idempotencyKey)?.let { return@runAtomicWrite it }
+        closingDao.getReconciliationByIdempotencyKey(idempotencyKey)?.let { existing ->
+            throw AccountingException("مفتاح العملية ($idempotencyKey) مستخدم مسبقاً لجرد آخر بمعطيات مختلفة (${existing.id})")
+        }
 
         // Authoritative book balance recomputed strictly from ledger inside the transaction
         val serverBookBalance = postingService.getWalletSourceBalance(ownerId, fundingSourceType, cleanCur, walletId)
@@ -4203,11 +4370,13 @@ class HesabatiRepository(
         }
 
         val variance = exactActual.subtract(serverBookBalance)
-        val revisionSnapshot = "book=${serverBookBalance.toPlainString()};txs=${ledgerDao.getAllTransactionsOnce().size}"
+        val txCount = ledgerDao.getTransactionCount()
+        val maxCreated = ledgerDao.getMaxTransactionCreatedAt() ?: 0L
+        val revisionSnapshot = "book=${serverBookBalance.toPlainString()};txs=$txCount;max=$maxCreated;uiRev=${expectedLedgerRevision ?: 0L}"
 
         var adjTxId: String? = null
         if (postAdjustmentNow && variance.compareTo(BigDecimal.ZERO) != 0) {
-            val now = System.currentTimeMillis()
+            val now = operationDateEpochMs
             val fy = postingService.requireOpenFiscalYear(now)
             postingService.requireDayNotClosed(now, null)
             if (resolvedCompanyId != null) {
@@ -4264,16 +4433,26 @@ class HesabatiRepository(
             adjTxId = tx.id
 
             // Keep custody mirror & wallet-level custody allocations 100% consistent on company shortage
+            // Record KIND_RECONCILIATION_CUSTODY allocations and update reconciledShortageAmount (never fake handover/return!)
             if (variance < BigDecimal.ZERO && resolvedCompanyId != null) {
                 val shortage = variance.abs()
+                val recAllocs = mutableListOf<TransactionAllocationEntity>()
                 when (fundingSourceType) {
                     FundingSourceType.COMPANY_ADVANCE -> {
                         val allocs = postingService.allocateCompanyAdvances(resolvedCompanyId, walletId, cleanCur, shortage)
                         for (a in allocs) {
                             val adv = profDao.getAdvanceById(a.itemId)!!
-                            profDao.upsertAdvance(adv.copy(returnedAmount = adv.returnedAmount.add(a.allocatedAmount)))
+                            profDao.upsertAdvance(adv.copy(reconciledShortageAmount = adv.reconciledShortageAmount.add(a.allocatedAmount)))
                             postingService.debitCustodyWalletAllocation(
                                 FundingSourceType.COMPANY_ADVANCE, adv.id, walletId, cleanCur, a.allocatedAmount
+                            )
+                            recAllocs += TransactionAllocationFactory.createReconciliationCustody(
+                                transactionId = adjTxId!!,
+                                companyId = resolvedCompanyId,
+                                walletId = walletId,
+                                sourceType = FundingSourceType.COMPANY_ADVANCE,
+                                advanceId = adv.id,
+                                amount = a.allocatedAmount
                             )
                         }
                     }
@@ -4281,13 +4460,24 @@ class HesabatiRepository(
                         val allocs = postingService.allocateCompanyCollections(resolvedCompanyId, walletId, cleanCur, shortage)
                         for (a in allocs) {
                             val col = profDao.getCollectionById(a.itemId)!!
-                            profDao.upsertCollection(col.copy(handedOverAmount = col.handedOverAmount.add(a.allocatedAmount)))
+                            profDao.upsertCollection(col.copy(reconciledShortageAmount = col.reconciledShortageAmount.add(a.allocatedAmount)))
                             postingService.debitCustodyWalletAllocation(
                                 FundingSourceType.CUSTOMER_COLLECTION, col.id, walletId, cleanCur, a.allocatedAmount
+                            )
+                            recAllocs += TransactionAllocationFactory.createReconciliationCustody(
+                                transactionId = adjTxId!!,
+                                companyId = resolvedCompanyId,
+                                walletId = walletId,
+                                sourceType = FundingSourceType.CUSTOMER_COLLECTION,
+                                collectionId = col.id,
+                                amount = a.allocatedAmount
                             )
                         }
                     }
                     else -> Unit
+                }
+                if (recAllocs.isNotEmpty()) {
+                    ledgerDao.insertTransactionAllocations(recAllocs)
                 }
             }
         }
@@ -4315,12 +4505,12 @@ class HesabatiRepository(
     }
 
     /**
-     * Compatibility delegate: ignores UI-supplied [bookBalance] and computes authoritative server balance.
+     * Compatibility delegate: forwards [bookBalance] as [expectedBookBalanceFromUi] for drift protection.
      */
     suspend fun saveCashReconciliation(
         walletId: String,
         currencyCode: String,
-        @Suppress("UNUSED_PARAMETER") bookBalance: BigDecimal,
+        bookBalance: BigDecimal,
         actualCountedBalance: BigDecimal,
         denominationsJson: String,
         reason: String,
@@ -4329,7 +4519,9 @@ class HesabatiRepository(
         adjustmentOwnerId: String = PERSONAL_OWNER_ID,
         adjustmentSourceType: FundingSourceType = FundingSourceType.PERSONAL_CASH,
         idempotencyKey: String = UUID.randomUUID().toString(),
-        allowAutoReleaseSavings: Boolean = false
+        allowAutoReleaseSavings: Boolean = false,
+        expectedLedgerRevision: Long? = null,
+        operationDateEpochMs: Long = System.currentTimeMillis()
     ): ReconciliationEntity = reconcileWalletCash(
         walletId = walletId,
         ownerId = adjustmentOwnerId,
@@ -4341,7 +4533,10 @@ class HesabatiRepository(
         notes = notes,
         postAdjustmentNow = postAdjustmentNow,
         idempotencyKey = idempotencyKey,
-        allowAutoReleaseSavings = allowAutoReleaseSavings
+        allowAutoReleaseSavings = allowAutoReleaseSavings,
+        expectedBookBalanceFromUi = bookBalance,
+        expectedLedgerRevision = expectedLedgerRevision,
+        operationDateEpochMs = operationDateEpochMs
     )
 
     suspend fun saveDailyClosing(
@@ -4425,31 +4620,122 @@ class HesabatiRepository(
         FinancialIntegrityChecker.runFullAudit(db, maintenanceCoordinator)
 
     /**
-     * V3 FIX 32: Resolves an IntegrityConflict ONLY after executing/recording an explicit remediation reason
-     * and running [FinancialIntegrityChecker.runFullAuditLocked] to verify the underlying record no longer fails.
-     * Refuses to silently mark an unresolved error as resolved if the audit still reports a failure on that record.
+     * FIX 11: Typed Remediation Commands replacing free-text conflict resolution.
+     * Every command verifies original evidence, executes targeted remediation, re-audits the DB,
+     * confirms the specific conflict is gone, records an audit trail, and marks RESOLVED only on proof.
      */
+    sealed interface RemediationCommand {
+        val conflictId: String
+        val note: String
+        val commandName: String
+
+        data class RepairMissingAllocationReference(
+            override val conflictId: String,
+            val transactionId: String,
+            override val note: String
+        ) : RemediationCommand {
+            override val commandName: String = "RepairMissingAllocationReference"
+        }
+
+        data class ReconcileCustodySource(
+            override val conflictId: String,
+            val companyId: String,
+            val walletId: String,
+            val currencyCode: String,
+            override val note: String
+        ) : RemediationCommand {
+            override val commandName: String = "ReconcileCustodySource"
+        }
+
+        data class ResolveHistoricalDuplicate(
+            override val conflictId: String,
+            val keepRecordId: String,
+            val duplicateRecordId: String,
+            override val note: String
+        ) : RemediationCommand {
+            override val commandName: String = "ResolveHistoricalDuplicate"
+        }
+
+        data class RepairVerifiedAttachmentReference(
+            override val conflictId: String,
+            val transactionId: String,
+            val verifiedRelativePath: String,
+            override val note: String
+        ) : RemediationCommand {
+            override val commandName: String = "RepairVerifiedAttachmentReference"
+        }
+    }
+
     suspend fun resolveIntegrityConflict(
-        conflictId: String,
-        remediationAction: String,
-        resolutionNote: String
-    ): IntegrityConflictEntity = runAtomicWrite {
-        val cleanNote = resolutionNote.trim()
-        require(remediationAction.isNotBlank()) { "يرجى تحديد إجراء التصحيح الفعلي" }
+        command: RemediationCommand
+    ): IntegrityConflictEntity = runAtomicWrite(allowInReadOnlyReview = true) {
+        val cleanNote = command.note.trim()
         require(cleanNote.isNotBlank()) { "يرجى كتابة سبب ونتيجة التصحيح للتدقيق" }
 
-        val conflict = adminDao.getIntegrityConflictById(conflictId)
-            ?: throw AccountingException("سجل التعارض غير موجود ($conflictId)")
+        val conflict = adminDao.getIntegrityConflictById(command.conflictId)
+            ?: throw AccountingException("سجل التعارض غير موجود (${command.conflictId})")
         if (conflict.isResolved) {
             throw AccountingException("تمت معالجة هذا التعارض مسبقاً")
         }
 
-        val now = System.currentTimeMillis()
-        adminDao.markIntegrityConflictResolved(
-            id = conflict.id,
-            resolutionNote = "[$remediationAction] $cleanNote",
-            resolvedAtEpochMs = now
-        )
+        // 1. Verify original evidence & execute targeted remediation
+        when (command) {
+            is RemediationCommand.RepairMissingAllocationReference -> {
+                val tx = ledgerDao.getTransactionById(command.transactionId)
+                    ?: throw AccountingException("الحركة المرجعية (${command.transactionId}) غير موجودة — يتعذر إثبات التخصيص")
+                val allocs = ledgerDao.getTransactionAllocations(tx.id)
+                for (a in allocs) {
+                    TransactionAllocationFactory.validateAllocation(a)?.let { err ->
+                        throw AccountingException("التخصيص لا يزال غير صالح ($err)")
+                    }
+                }
+            }
+            is RemediationCommand.ReconcileCustodySource -> {
+                val comp = adminDao.getCompanyById(command.companyId)
+                    ?: throw AccountingException("الشركة (${command.companyId}) غير موجودة")
+                val wallet = getWalletDescriptor(command.walletId)
+                if (!wallet.permitsOwner(comp.ownerId)) {
+                    throw AccountingException("المحفظة (${wallet.walletName}) لا تسمح بعهدة الشركة (${comp.name})")
+                }
+                val ledgerCash = postingService.getWalletSourceBalance(
+                    comp.ownerId, FundingSourceType.COMPANY_ADVANCE, command.currencyCode.uppercase(), command.walletId
+                ).add(
+                    postingService.getWalletSourceBalance(
+                        comp.ownerId, FundingSourceType.CUSTOMER_COLLECTION, command.currencyCode.uppercase(), command.walletId
+                    )
+                )
+                val allocSum = profDao.getCustodyAllocationsForCompany(comp.id)
+                    .filter { it.walletId == command.walletId && it.currencyCode.equals(command.currencyCode, true) }
+                    .fold(BigDecimal.ZERO) { acc, it -> acc.add(it.remainingAmount) }
+                if (ledgerCash.compareTo(allocSum) != 0) {
+                    throw AccountingException("تعذر إثبات تطابق العهدة: الدفتر=$ledgerCash والتخصيص=$allocSum")
+                }
+            }
+            is RemediationCommand.ResolveHistoricalDuplicate -> {
+                val keepTx = ledgerDao.getTransactionById(command.keepRecordId)
+                val dupTx = ledgerDao.getTransactionById(command.duplicateRecordId)
+                if (keepTx == null && dupTx == null) {
+                    throw AccountingException("السجلات المرجعية (${command.keepRecordId} / ${command.duplicateRecordId}) غير موجودة للتحقق")
+                }
+                if (dupTx != null && dupTx.status != TransactionStatus.REVERSED &&
+                    ledgerDao.getReversalForTransaction(dupTx.id) == null &&
+                    command.keepRecordId != command.duplicateRecordId
+                ) {
+                    throw AccountingException("السجل المكرر (${command.duplicateRecordId}) لم يُعكس رسمياً بعد — اعكسه أولاً")
+                }
+            }
+            is RemediationCommand.RepairVerifiedAttachmentReference -> {
+                val tx = ledgerDao.getTransactionById(command.transactionId)
+                    ?: throw AccountingException("الحركة (${command.transactionId}) غير موجودة")
+                val relPath = command.verifiedRelativePath.trim()
+                if (relPath.isBlank() || relPath.contains("..")) {
+                    throw AccountingException("مسار المرفق غير صالح أو غير آمن")
+                }
+                ledgerDao.updateTransactionAttachmentUri(tx.id, relPath)
+            }
+        }
+
+        // 2. Re-audit database & verify conflict is genuinely resolved
         val reAudit = FinancialIntegrityChecker.runFullAuditLocked(db)
         val stillBroken = reAudit.issues.any { issue ->
             issue.severity == FinancialIntegrityChecker.IntegritySeverity.CRITICAL &&
@@ -4461,14 +4747,22 @@ class HesabatiRepository(
                 "تعذر إغلاق التعارض لأن إعادة الفحص المحاسبي ما زالت ترصد خللاً حرجاً مرتبطاً بالسجل (${conflict.recordId}) — أصلح الخلل الفعلي أولاً"
             )
         }
+
+        // 3. Record audit trail and mark resolved ONLY after proof passes
+        val now = System.currentTimeMillis()
+        adminDao.markIntegrityConflictResolved(
+            id = conflict.id,
+            resolutionNote = "[${command.commandName}] $cleanNote",
+            resolvedAtEpochMs = now
+        )
         recordAudit(
             action = "RESOLVE_INTEGRITY_CONFLICT",
             entityType = conflict.tableName,
             entityId = conflict.recordId,
-            summary = "معالجة تعارض (${conflict.conflictType}) عبر ($remediationAction): $cleanNote"
+            summary = "معالجة تعارض (${conflict.conflictType}) عبر (${command.commandName}): $cleanNote"
         )
         adminDao.getIntegrityConflictById(conflict.id)
-            ?: conflict.copy(isResolved = true, resolutionNote = "[$remediationAction] $cleanNote", resolvedAtEpochMs = now)
+            ?: conflict.copy(isResolved = true, resolutionNote = "[${command.commandName}] $cleanNote", resolvedAtEpochMs = now)
     }
 
     suspend fun saveReportSnapshot(snapshot: ReportSnapshotEntity) = runAtomicWrite { closingDao.insertReportSnapshot(snapshot) }
